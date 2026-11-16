@@ -66,9 +66,35 @@ TTBufferMetadata InferOne(const TTBufferMetadata &metadata, bool *changed) {
     ThrowMalformed("buffer '" + buffer_id + "' has unknown kind '" + kind +
                    "'");
   }
+  // Bank distribution belongs to the Tensor ABI. A shared allocation is a
+  // Core-local stream candidate, and a fragment is a compute-local value.
+  // Neither is a bank-distributed Tensor, even when its tiles live in L1/DST.
+  ffi::String memory_layout = metadata->memory_layout;
+  ffi::String layout_origin = metadata->layout_origin;
+  if (kind != "tensor" &&
+      (!memory_layout.empty() || metadata->shard_spec.has_value() ||
+       layout_origin != "unset")) {
+    ThrowMalformed("buffer '" + buffer_id + "' of kind '" + kind +
+                   "' cannot carry Tensor bank-distribution metadata");
+  }
   if (metadata->shard_spec.has_value()) {
     ThrowUnsupported("sharded layout for buffer '" + buffer_id +
                      "' is not implemented in the Phase 1 basic path");
+  }
+  if (kind == "tensor") {
+    if (memory_layout.empty()) {
+      if (layout_origin != "unset")
+        ThrowMalformed("Tensor '" + buffer_id +
+                       "' has a layout origin without a memory layout");
+      memory_layout = "interleaved";
+      layout_origin = "inferred";
+    } else if (memory_layout != "interleaved") {
+      ThrowUnsupported("Tensor '" + buffer_id + "' memory layout '" +
+                       std::string(memory_layout) +
+                       "' requires a Tensor ABI and bank/shard mapping not "
+                       "implemented in the basic path; only interleaved is "
+                       "supported");
+    }
   }
   const size_t rank = metadata->buffer->shape.size();
   if (rank == 0) {
@@ -159,8 +185,6 @@ TTBufferMetadata InferOne(const TTBufferMetadata &metadata, bool *changed) {
                (element_extent + tile_extent - 1) / tile_extent));
   }
   *changed = true;
-  ffi::String memory_layout = "interleaved";
-  ffi::String layout_origin = "inferred";
 
   ffi::Optional<PrimExpr> block_count = metadata->dfb_block_count;
   ffi::String block_count_origin = metadata->block_count_origin;

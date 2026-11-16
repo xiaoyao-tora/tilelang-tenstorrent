@@ -534,7 +534,13 @@ class LogicalKernel(Node):
 
 @tvm_ffi.register_object("tl.tenstorrent.TTBufferMetadata")
 class TTBufferMetadata(Node):
-    """Typed Form-input metadata associated with a Buffer handle."""
+    """Typed Form-input metadata associated with a Buffer handle.
+
+    ``memory_layout`` describes Tensor bank distribution, independently of
+    row-major/tiled element encoding. Core-local DFB candidates and compute
+    fragments leave it empty and keep ``layout_origin="unset"``; their tile
+    geometry is represented by ``tile_shape`` and ``tile_grid_shape``.
+    """
 
     def __init__(
         self,

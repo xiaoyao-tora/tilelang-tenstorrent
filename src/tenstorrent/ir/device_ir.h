@@ -631,6 +631,9 @@ public:
   ffi::Optional<Integer> global_arg_index;
   ffi::Array<PrimExpr> tile_shape;
   ffi::Array<PrimExpr> tile_grid_shape;
+  /*! \brief Tensor bank distribution; empty for Core-local DFBs/fragments.
+   * This field does not describe row-major versus tiled element encoding.
+   */
   ffi::String memory_layout;
   ffi::Optional<ShardSpec> shard_spec;
   ffi::Optional<PrimExpr> dfb_block_count;

@@ -167,7 +167,8 @@ def test_basic_layout_infers_32x32_bfloat16_metadata_and_round_trips():
     for item in table:
         assert [int(value) for value in item.tile_shape] == [32, 32]
         assert [int(value) for value in item.tile_grid_shape] == [1, 1]
-        assert str(item.memory_layout) == "interleaved"
+        assert str(item.memory_layout) == ("interleaved" if item.kind == "tensor" else "")
+        assert str(item.layout_origin) == ("inferred" if item.kind == "tensor" else "unset")
         assert item.buffer.same_as(item.buffer)
         if item.buffer.span is None:
             assert item.source_span is None
