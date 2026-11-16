@@ -80,15 +80,16 @@ def broadcast_add(
 
 @T.prim_func
 def partial_copy_add(
-    A: T.Tensor((32, 32), T.bfloat16),
-    B: T.Tensor((32, 32), T.bfloat16),
-    C: T.Tensor((32, 32), T.bfloat16),
+    A: T.Tensor((64, 32), T.bfloat16),
+    B: T.Tensor((64, 32), T.bfloat16),
+    C: T.Tensor((64, 32), T.bfloat16),
 ):
     with T.Kernel(1, 1, threads=1):
-        a = _shared()
-        b = _shared()
-        c = _shared()
-        T.copy(A[0:16, 0:32], a[0:16, 0:32])
+        a = _shared(shape=(64, 32))
+        b = _shared(shape=(64, 32))
+        c = _shared(shape=(64, 32))
+        # Keep the partial transfer tile-aligned so dataflow remains the failure.
+        T.copy(A[0:32, 0:32], a[0:32, 0:32])
         T.copy(B, b)
         for i, j in T.Tiles(c):
             c[i, j] = a[i, j] + b[i, j]
@@ -205,6 +206,7 @@ def test_legalize_leaves_transaction_constraints_to_device_formation(func):
     # Compute instruction selection does not inspect surrounding copies or ABI.
     result = transform.LegalizeTenstorrentTileOps()(_normalized(func))
     assert sum(call.op.name == "tl.tt.tile_compute" for call in _calls(result["main"])) == 1
+    assert not any("tl.tt.compute_kind" in node.annotations for node in _nodes(result["main"], tirx.SBlock))
 
 
 def test_legalize_consumes_fill_tileop():
