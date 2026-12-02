@@ -17,11 +17,13 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
 - `workloads/`: the first-class kernel corpus shared by compiler-stage tests.
   Its registry records stable variants, capability tags, required stages, and
   architectures; workload modules contain no pytest assertions or generated IR.
-- `legacy/`: explicitly skipped tests for superseded Device IR and PipeNet
-  contracts. A skipped legacy test is migration debt, not active coverage.
 - `_support/`: reusable non-test modules. It currently contains the shared
-  Device IR traversal and NumPy reference models. Modules in this directory
-  must not use the `test_` prefix.
+  Device IR mutation/traversal helpers, round-trip validation, and NumPy
+  reference models. Modules in this directory must not use the `test_` prefix.
+
+Superseded Device IR, PipeNet, and versioned TTL-emitter tests are removed from
+active collection; Git history remains their archive. Environment-gated tests
+must correspond to a compiler or hardware path that is still supported.
 
 Run the dedicated suite from the repository root:
 
