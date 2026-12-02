@@ -14,6 +14,9 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
 - `codegen/`: TTL emission and optional TT-Lang boundary tests.
 - `hardware/`: gated end-to-end tests that execute compiled kernels through
   TTNN on a Tenstorrent device; see its README for environment requirements.
+- `workloads/`: the first-class kernel corpus shared by compiler-stage tests.
+  Its registry records stable variants, capability tags, required stages, and
+  architectures; workload modules contain no pytest assertions or generated IR.
 - `legacy/`: explicitly skipped tests for superseded Device IR and PipeNet
   contracts. A skipped legacy test is migration debt, not active coverage.
 - `_support/`: reusable non-test modules. It currently contains the shared
@@ -24,6 +27,13 @@ Run the dedicated suite from the repository root:
 
 ```bash
 python -m pytest -q testing/python/tenstorrent
+```
+
+Run the complete frontend-to-Device-IR workload matrix with:
+
+```bash
+python -m pytest -q \
+  testing/python/tenstorrent/lower/test_tilelang_tenstorrent_workload_corpus.py
 ```
 
 Changes to native Tenstorrent passes must be rebuilt before running the suite.
