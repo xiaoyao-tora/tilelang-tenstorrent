@@ -109,8 +109,9 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
 def _codegen_build_digest() -> str:
     directory = Path(__file__).resolve().parent
     digest = hashlib.sha256()
-    digest.update(b"contracts.py")
-    digest.update((directory.parent / "contracts.py").read_bytes())
+    for name in ("contracts.py", "ttlang_adapter.py"):
+        digest.update(name.encode())
+        digest.update((directory.parent / name).read_bytes())
     for name in (
         "artifact.py",
         "attributes.py",

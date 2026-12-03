@@ -28,6 +28,13 @@ digest. Normal compilation passes this object directly to the TT-Lang adapter.
 TTL text is available through `inspect_source()` for debugging only; the
 production handoff does not serialize and parse the module.
 
+On Wormhole B0, the adapter enables full-precision unpack for FP32 transpose
+inputs. It moves the long transpose initialization ahead of TT-Lang's tile
+and subblock loops when the input and output CBs are invariant and the loop
+only transposes and packs tiles. Repeating hardware setup in UNPACK can clear
+`SrcA_override` while MATH is still transposing the previous subblock.
+The adapter leaves user loops in place.
+
 The TileLang TT-Lang adapter verifies the received module and drives the pinned
 `ttl-to-ttkernel-pipeline` with the verifier enabled. It then uses the pinned
 TT-Lang Python compiler ABI to translate final TTKernel functions to C++,

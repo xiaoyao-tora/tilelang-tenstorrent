@@ -334,6 +334,54 @@ def _real_bindings():
     return load_bindings()
 
 
+@pytest.mark.parametrize(
+    "rows, cols, marker",
+    [(64, 96, "ttl.subblock_loop_stride"), (32, 160, "ttl.tile_loop_stride")],
+)
+def test_wormhole_fp32_transpose_init_precedes_compiler_loop(rows, cols, marker):
+    bindings = _real_bindings()
+    from ttl.passmanager import PassManager
+    from tilelang.tenstorrent import ttlang_adapter
+    from testing.python.tenstorrent.workloads.transpose_copy import make_transpose_copy
+
+    program = make_transpose_copy(rows, cols, dtype="float32")
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with artifact.context:
+        manager = PassManager.parse("builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context)
+        manager.run(artifact.operation)
+        inits = []
+
+        def collect(op):
+            if op.name == "ttkernel.transpose_wh_init":
+                inits.append(op)
+            return bindings.ir.WalkResult.ADVANCE
+
+        artifact.operation.walk(collect)
+        (init,) = inits
+        loop = init.parent
+        assert loop.name == "scf.for"
+        stride = loop.attributes[marker]
+        # The same body inside a user loop must keep its initialization.
+        del loop.attributes[marker]
+        ttlang_adapter._configure_wormhole_fp32_transpose(artifact.mlir_module, bindings)
+        assert init.parent == loop
+        loop.attributes[marker] = stride
+
+        # A second init can change hardware state between iterations.
+        with bindings.ir.InsertionPoint(init):
+            other_init = init.clone()
+        with pytest.raises(NotImplementedError, match="across ttkernel.transpose_wh_init"):
+            ttlang_adapter._configure_wormhole_fp32_transpose(artifact.mlir_module, bindings)
+        other_init.erase()
+
+        ttlang_adapter._configure_wormhole_fp32_transpose(artifact.mlir_module, bindings)
+        artifact.operation.verify()
+        assert init.block == loop.block and init.is_before_in_block(loop)
+        source = bindings.ir.IntegerAttr(init.operands[0].owner.attributes["arg_index"]).value
+        assert source in loop.parent.attributes["ttl.unpack_to_dest_fp32"]
+
+
 def test_real_current_add_emits_in_memory_ttl_and_compiles():
     _real_bindings()
     from ttl.passmanager import PassManager
