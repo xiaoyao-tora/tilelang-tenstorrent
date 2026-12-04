@@ -39,6 +39,7 @@ class TTLModuleMetadata:
     dependency_revisions: tuple[tuple[str, str], ...]
     source_map_summary: tuple[tuple[str, str, int, int], ...]
     build_digest: str
+    full_fp32_k_tiles: int | None = None
 
 
 def _static_int(value: Any, name: str) -> int:
@@ -51,6 +52,8 @@ def _static_int(value: Any, name: str) -> int:
 def build_module_metadata(device_mod) -> TTLModuleMetadata:
     attrs = device_mod.attrs
     grid = attrs["tt.launch_grid"]
+    launch_grid = (int(grid.x), int(grid.y))
+    target_arch = str(attrs["tt.target_arch"])
     tensors = tuple(
         TensorABI(
             global_arg_index=int(tensor.global_arg_index),
@@ -67,6 +70,7 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
     )
     precision = []
     source_map = []
+    full_fp32_k_tiles = None
     for function in device_mod.functions.values():
         span = function.span
         source_map.append(
@@ -87,6 +91,13 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
                 str(requirements.matmul_full_fp32),
             )
         )
+        # Each core executes the same compute function with its own local K extent.
+        # The adapter verifies that the resolved matmul covers that entire extent.
+        if target_arch == "wormhole_b0" and precision[-1].matmul_full_fp32 == "required" and len(requirements.accumulators) == 1:
+            (accumulator,) = requirements.accumulators
+            dtypes = (accumulator.input_dtype, accumulator.accumulation_dtype, accumulator.output_dtype)
+            if all(str(dtype) == "float32" for dtype in dtypes):
+                full_fp32_k_tiles = int(accumulator.full_k_tiles)
     build_digest = _codegen_build_digest()
     contract = {
         "device_ir": tvm.ir.save_json(device_mod),
@@ -95,14 +106,15 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
     }
     digest = hashlib.sha256(json.dumps(contract, sort_keys=True).encode("utf-8")).hexdigest()
     return TTLModuleMetadata(
-        target_arch=str(attrs["tt.target_arch"]),
-        launch_grid=(int(grid.x), int(grid.y)),
+        target_arch=target_arch,
+        launch_grid=launch_grid,
         tensor_abi=tensors,
         precision_policy=tuple(sorted(precision)),
         contract_digest=digest,
         dependency_revisions=(("tt-lang", TTLANG_REFERENCE_COMMIT),),
         source_map_summary=tuple(sorted(source_map)),
         build_digest=build_digest,
+        full_fp32_k_tiles=full_fp32_k_tiles,
     )
 
 

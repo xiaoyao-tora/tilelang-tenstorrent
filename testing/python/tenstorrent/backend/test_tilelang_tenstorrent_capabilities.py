@@ -202,6 +202,13 @@ def test_legacy_pipenet_capability_is_not_codegen_validated(arch, accumulation_d
     assert not capability.hardware_validated
 
 
+@pytest.mark.parametrize("arch, updates, mapped", [("wormhole_b0", 1, True), ("wormhole_b0", 2, False), ("blackhole", 1, False)])
+def test_multicore_fp32_fragment_mapping(arch, updates, mapped):
+    capability = gemm_capability("float32", "float32", "float32", arch=arch, ir_version=6, multicore=True, update_count=updates)
+    assert capability.device_lower
+    assert capability.ttl_mapping is mapped
+
+
 @pytest.mark.parametrize(
     "operation,query,reason",
     [

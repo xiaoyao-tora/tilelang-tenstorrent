@@ -473,17 +473,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         identifier = self.resource_id(call.args[0], "tl.tt.accumulator_ref")
         descriptor = self.accumulator_descriptors[identifier]
         accumulation = str(descriptor.accumulation_dtype)
-        if accumulation != "bfloat16" and (accumulation != "float32" or str(descriptor.input_dtype) != "bfloat16"):
-            raise NotImplementedError(
-                "TTL persistent accumulators require bfloat16 storage with "
-                "bfloat16 or float32 accumulation; got "
-                f"input={descriptor.input_dtype}, accumulation={accumulation}"
-            )
-        # FP32 accumulation keeps the recurrence in the destination; the
-        # kernel attribute fp32_dest_acc_en comes from the verified compute
-        # requirements. TT-Lang fuses the additive recurrence into DST when
-        # the loop body is the matmul/add pair, and otherwise materializes
-        # the tile, so no extra IR shape is imposed here.
+        if accumulation not in ("bfloat16", "float32"):
+            raise NotImplementedError("TTL accumulator GEMM does not support this input, accumulation, and output dtype combination")
         shape = [int(region.extent) // 32 for region in descriptor.accumulator_region.region]
         result_type = self.bindings.ir.RankedTensorType.get(
             shape,

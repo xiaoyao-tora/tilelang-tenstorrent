@@ -132,6 +132,21 @@ def _configure_wormhole_fp32_transpose(module, bindings):
             attrs[attr_name] = ir.DenseI32ArrayAttr.get(sorted(set(attrs[attr_name]) | transpose_buffers), module.context)
 
 
+def _verify_full_fp32_matmul(module, bindings, expected_k_tiles):
+    matmul_k_tiles = []
+
+    def visit(operation):
+        if operation.name == "ttkernel.matmul_block":
+            dimension = operation.operands[-1].owner
+            value = dimension.attributes["value"] if getattr(dimension, "name", None) == "arith.constant" else None
+            matmul_k_tiles.append(bindings.ir.IntegerAttr(value).value if value is not None else None)
+        return bindings.ir.WalkResult.ADVANCE
+
+    module.operation.walk(visit)
+    if matmul_k_tiles != [expected_k_tiles]:
+        raise NotImplementedError(f"TT-Lang could not keep all {expected_k_tiles} K tiles in one FP32 DST matmul")
+
+
 def _compile_prebuilt_module(
     ttl_api,
     module,
@@ -142,6 +157,7 @@ def _compile_prebuilt_module(
     compiler_options,
     bindings,
     precision_policy=(),
+    full_fp32_k_tiles=None,
     program_hash=None,
     verbose=False,
 ):
@@ -153,12 +169,12 @@ def _compile_prebuilt_module(
     unknown_policies = full_fp32_policies - {"required", "forbidden", "allowed"}
     if unknown_policies:
         raise ValueError("invalid matmul_full_fp32 policy: " + ", ".join(sorted(unknown_policies)))
-    if "required" in full_fp32_policies:
-        raise NotImplementedError(
-            "matmul_full_fp32=required needs a TT-Lang hard-require API and "
-            "resolved-schedule query; the current boolean is only a preference"
-        )
-    matmul_full_fp32 = False if "forbidden" in full_fp32_policies else compiler_options.matmul_full_fp32
+    if {"required", "forbidden"}.issubset(full_fp32_policies):
+        raise ValueError("conflicting matmul_full_fp32 policies: required and forbidden")
+    required = "required" in full_fp32_policies
+    if required and (full_fp32_k_tiles is None or target_arch != "wormhole_b0"):
+        raise NotImplementedError("matmul_full_fp32=required needs a TT-Lang hard-require API for this kernel")
+    matmul_full_fp32 = "forbidden" not in full_fp32_policies and (required or compiler_options.matmul_full_fp32)
 
     options = {
         "lower-to-emitc": False,
@@ -191,6 +207,8 @@ def _compile_prebuilt_module(
             manager = ttl_api.PassManager.parse(f"builtin.module({ttkernel_pipeline})", context=module.context)
             manager.enable_verifier(True)
             manager.run(module.operation)
+            if required:
+                _verify_full_fp32_matmul(module, bindings, full_fp32_k_tiles)
             _configure_wormhole_fp32_transpose(module, bindings)
         else:
             emitc_pipeline = f"{ttkernel_pipeline},{emitc_pipeline}"
@@ -200,6 +218,8 @@ def _compile_prebuilt_module(
     module.operation.verify()
 
     compute_kernels = [name for name, thread_type in ttl_api.get_ttkernel_names(module) if thread_type == "compute"]
+    if required and not compute_kernels:
+        raise RuntimeError("Cannot verify required FP32 DST because TT-Lang emitted no compute kernel")
     for policy in precision_policy:
         destination_width = policy.destination_width
         expected_width = destination_width_enabled(destination_width)
@@ -242,7 +262,7 @@ def compile_ttl_module(
 ):
     if not isinstance(artifact, TenstorrentTTLModuleNode):
         raise TypeError(f"TT-Lang adapter requires TenstorrentTTLModuleNode, got {type(artifact).__name__}")
-    if any(policy == "required" for _, _, policy in artifact.metadata.precision_policy):
+    if artifact.metadata.full_fp32_k_tiles is None and any(policy == "required" for _, _, policy in artifact.metadata.precision_policy):
         raise NotImplementedError(
             "matmul_full_fp32=required needs a TT-Lang hard-require API and "
             "resolved-schedule query; the current boolean is only a preference"
@@ -271,6 +291,7 @@ def compile_ttl_module(
             target_arch=metadata.target_arch,
             compiler_options=compiler_options,
             precision_policy=metadata.precision_policy,
+            full_fp32_k_tiles=metadata.full_fp32_k_tiles,
             program_hash=program_hash,
             verbose=verbose,
             bindings=bindings,

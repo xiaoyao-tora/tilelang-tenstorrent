@@ -40,10 +40,12 @@ The TileLang TT-Lang adapter verifies the received module and drives the pinned
 TT-Lang Python compiler ABI to translate final TTKernel functions to C++,
 resolve physical DFB and PipeNet runtime metadata, and return the existing
 `CompiledTTNNKernel`. The adapter checks the complete helper surface before
-mutating the module, so a TT-Lang ABI mismatch fails before compilation. A
-required full-FP32 matmul remains unsupported until TT-Lang exposes a
-hard-require API and a resolved-schedule query; the existing Boolean is a
-preference.
+mutating the module, so a TT-Lang ABI mismatch fails before compilation.
+On Wormhole B0, a single all-FP32 fragment accumulator is supported on
+single-core and multicore grids. TT-Lang treats full-FP32 matmul as a
+preference. The adapter verifies that one block matmul covers the entire
+local K extent and that the resolved compute kernels use 32-bit DST.
+Mixed-precision full-K requirements and split K updates remain unsupported.
 
 `TTNNKernelAdapter` connects the compiled object to TileLang JIT. Its initial
 runtime ABI accepts only device-resident, tiled `ttnn.Tensor` objects. It

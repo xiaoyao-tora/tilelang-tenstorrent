@@ -1,4 +1,4 @@
-"""Required full-K FP32 accumulation is unsupported without a hard compiler API."""
+"""Full-K FP32 accumulation requires a verifiable all-FP32 Wormhole schedule."""
 
 import pathlib
 import sys
@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from tilelang import tvm
-from tilelang.tenstorrent import codegen, lower_tenstorrent_ir
+from tilelang.tenstorrent import codegen, lower_tenstorrent_ir, ttlang_adapter
 from tilelang.tenstorrent import language as T
 
 TARGET = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
@@ -54,6 +54,26 @@ def test_mixed_gemm_rejects_unprovable_full_fp32():
     device = lower_tenstorrent_ir(tvm.IRModule({"main": mixed_gemm_program()}), TARGET)
     with pytest.raises(NotImplementedError, match="hard-require API"):
         codegen.build_ttl_without_compile(device, TARGET)
+
+
+def test_multicore_mixed_gemm_rejects_unprovable_full_fp32():
+    from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_composition import multicore_gemm_epilogue
+
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": multicore_gemm_epilogue()}), TARGET)
+    with pytest.raises(NotImplementedError, match="hard-require API"):
+        codegen.build_ttl_without_compile(device, TARGET)
+
+
+def test_all_fp32_fragment_rejects_split_k_updates():
+    pytest.importorskip("ttl")
+    from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_gemm_accumulators import program
+
+    frontend = program(input_dtype="float32", accum_dtype="float32", output_dtype="float32")
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": frontend}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    assert artifact.metadata.full_fp32_k_tiles == 2
+    with pytest.raises(NotImplementedError, match="all 2 K tiles in one FP32 DST matmul"):
+        ttlang_adapter.compile_ttl_module(artifact)
 
 
 def test_mixed_attention_rejects_unprovable_full_fp32():
