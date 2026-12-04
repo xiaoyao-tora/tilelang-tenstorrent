@@ -173,9 +173,13 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
     def value_for_dfb_operand(self, operand):
         identifier = self.dfb_id(operand)
         try:
-            return self.values[identifier]
+            value = self.values[identifier]
         except KeyError as error:
             raise RuntimeError(f"DFB stream {identifier} is used without an active wait") from error
+        descriptor = self.groups[identifier]
+        if str(descriptor.storage_format):
+            return self.bindings.ttl.typecast(self.type_converter.logical_block_type(descriptor), value)
+        return value
 
     def value_for_compute_operand(self, operand):
         identifier = self.compute_value_id(operand)
@@ -225,6 +229,9 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
     def store_and_publish(self, dfb_id: int, value) -> None:
         if dfb_id not in self.reserved:
             raise RuntimeError(f"DFB stream {dfb_id} is produced without a reservation")
+        storage_type = self.type_converter.block_type(self.groups[dfb_id])
+        if str(self.groups[dfb_id].storage_format) and value.type != storage_type:
+            value = self.bindings.ttl.typecast(storage_type, value)
         self.bindings.ttl.store(value, self.reserved.pop(dfb_id))
         self.bindings.ttl.cb_push(self.cbs[dfb_id])
         self.assembled.pop(dfb_id, None)
@@ -377,7 +384,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         elif kind == "gemm" and len(call.args) >= 3:
             if bool(int(call.annotations.get("tt.transpose_a", 0))):
                 raise NotImplementedError("TTL matmul does not support transpose_a")
-            value = self.bindings.ttl.matmul(
+            value = self._matmul_value(
                 result_type,
                 self.value_for_dfb_operand(call.args[1]),
                 self.value_for_dfb_operand(call.args[2]),
@@ -401,7 +408,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             one = self.bindings.ir.FloatAttr.get(self.bindings.ir.F32Type.get(self.context), 1.0)
             scaler = self.bindings.ttl.fill(scaler_type, one)
             value = self.bindings.ttl.reduce(
-                result_type,
+                self.type_converter.logical_block_type(self.groups[output]),
                 input_value,
                 scaler,
                 reduce_type,
@@ -409,7 +416,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             )
         elif kind == "transpose" and len(call.args) == 2:
             value = self.bindings.ttl.transpose(
-                result_type,
+                self.type_converter.logical_block_type(self.groups[output]),
                 self.value_for_dfb_operand(call.args[1]),
             )
         else:
@@ -430,12 +437,34 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             descriptor.dtype,
         ).emit(call.annotations["tt.expression"])
 
+    def _matmul_value(self, declared_type, lhs, rhs, transpose_rhs: bool):
+        """Emit a matmul whose result tile dtype equals its operand dtype.
+
+        TTL requires the result element type to match the operands, so a
+        differently typed consumer needs an explicit typecast. The destination
+        still accumulates in FP32 when the kernel enables it.
+        """
+        operand_type = lhs.type.element_type
+        matmul_type = self.bindings.ir.RankedTensorType.get(
+            list(map(int, declared_type.shape)),
+            operand_type,
+        )
+        value = self.bindings.ttl.matmul(
+            matmul_type,
+            lhs,
+            rhs,
+            transpose_rhs=transpose_rhs,
+        )
+        if str(operand_type) != str(declared_type.element_type):
+            value = self.bindings.ttl.typecast(declared_type, value)
+        return value
+
     def emit_compute_value_gemm(self, call) -> None:
         if bool(int(call.annotations["tt.transpose_a"])):
             raise NotImplementedError("TTL matmul does not support transpose_a")
         output = self.compute_value_id(call.args[0])
         descriptor = self.compute_value_descriptors[output]
-        result = self.bindings.ttl.matmul(
+        result = self._matmul_value(
             self.type_converter.value_type(descriptor),
             self.value_for_dfb_operand(call.args[1]),
             self.value_for_dfb_operand(call.args[2]),
@@ -449,8 +478,18 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
     def emit_accumulator_init(self, call) -> None:
         identifier = self.resource_id(call.args[0], "tl.tt.accumulator_ref")
         descriptor = self.accumulator_descriptors[identifier]
-        if str(descriptor.accumulation_dtype) != "bfloat16":
-            raise NotImplementedError("matmul_full_fp32=required remains unsupported until TT-Lang exposes a hard full-K schedule API")
+        accumulation = str(descriptor.accumulation_dtype)
+        if accumulation != "bfloat16" and (accumulation != "float32" or str(descriptor.input_dtype) != "bfloat16"):
+            raise NotImplementedError(
+                "TTL persistent accumulators require bfloat16 storage with "
+                "bfloat16 or float32 accumulation; got "
+                f"input={descriptor.input_dtype}, accumulation={accumulation}"
+            )
+        # FP32 accumulation keeps the recurrence in the destination; the
+        # kernel attribute fp32_dest_acc_en comes from the verified compute
+        # requirements. TT-Lang fuses the additive recurrence into DST when
+        # the loop body is the matmul/add pair, and otherwise materializes
+        # the tile, so no extra IR shape is imposed here.
         shape = [int(region.extent) // 32 for region in descriptor.accumulator_region.region]
         result_type = self.bindings.ir.RankedTensorType.get(
             shape,
@@ -507,6 +546,12 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         output = self.dfb_id(call.args[2])
         lhs = self.assembled.get(left, self.values.get(left))
         rhs = self.values[right]
+        if str(self.groups[left].storage_format):
+            logical_type = self.type_converter.logical_block_type(self.groups[left])
+            if lhs.type != logical_type:
+                lhs = self.bindings.ttl.typecast(logical_type, lhs)
+        if str(self.groups[right].storage_format):
+            rhs = self.bindings.ttl.typecast(self.type_converter.logical_block_type(self.groups[right]), rhs)
         reduction = str(getattr(call.args[3], "value", call.args[3]))
         operations = {
             "sum": self.bindings.ttl.add,

@@ -225,7 +225,7 @@ ffi::Array<TensorDescriptor> BuildTensorTable(
         metadata->tile_shape, metadata->tile_grid_shape, "dram",
         metadata->memory_layout, metadata->shard_spec,
         effects[expected_tensor_index], global_arg_index,
-        std::move(source_span)));
+        std::move(source_span), metadata->storage_format));
     ++expected_tensor_index;
   }
   if (expected_tensor_index != func->params.size()) {
@@ -577,7 +577,6 @@ public:
   }
 
   bool HasComputeValues() const { return compute_value_mode_; }
-  bool HasPrecisionRegions() const { return precision_regions_; }
   ffi::Array<ComputeValueDescriptor> ComputeValues() const { return values_; }
   void FinalizeComputeValues() {
     if (!compute_value_mode_ || IsPipeline())
@@ -617,7 +616,8 @@ public:
                                       ? resource.metadata->buffer_id
                                       : resource.storage_identity;
     return std::string(identity) + "|" + std::string(resource.producer) + "|" +
-           std::string(resource.consumer);
+           std::string(resource.consumer) + "|" +
+           std::string(resource.metadata->storage_format);
   }
   bool ResourceIsLive(int64_t id) const { return live_.count(id) != 0; }
   int64_t AccumulatorCount() const { return accumulators_.size(); }
@@ -984,7 +984,7 @@ public:
           resource.producer, domain, resource.consumer, domain,
           Integer(resource.transaction_count),
           RequireSourceSpan(metadata->source_span, frontend_->span,
-                            "DFB generation")));
+                            "DFB generation"), metadata->storage_format));
     }
     return result;
   }
@@ -2781,6 +2781,8 @@ private:
                                  int64_t occurrence, int64_t source_rank,
                                  const Span &span) {
     const Buffer &source = payload->buffer;
+    const TTBufferMetadata &payload_metadata =
+        RequireMetadata(metadata_, source, "collective payload");
     Buffer storage = decl_buffer(
         source->shape, source->dtype,
         "tt_collective_" + std::to_string(site) + "_" +
@@ -2797,7 +2799,8 @@ private:
         "collective.temp." + std::to_string(generated_collective_buffers_),
         storage, "logical_dfb_candidate", std::nullopt, tile_shape, tile_grid,
         "interleaved", std::nullopt, Integer(1), std::nullopt, std::nullopt,
-        "inferred", "inferred", "unset", "inferred", span);
+        "inferred", "inferred", "unset", "inferred", span,
+        payload_metadata->storage_format);
     metadata_.emplace(storage, metadata);
     return storage;
   }
@@ -2827,7 +2830,8 @@ private:
         "transport.temp." + name, storage, "logical_dfb_candidate",
         std::nullopt, metadata->tile_shape, metadata->tile_grid_shape,
         "interleaved", std::nullopt, metadata->dfb_block_count, std::nullopt,
-        std::nullopt, "inferred", "inferred", "unset", "inferred", span);
+        std::nullopt, "inferred", "inferred", "unset", "inferred", span,
+        metadata->storage_format);
     metadata_.emplace(storage, transport);
     cache.emplace(key, std::make_pair(storage, transport));
     return storage;
@@ -3415,6 +3419,22 @@ public:
 
   PrimExpr VisitExpr_(const CallNode *op) final {
     Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
+    if (call->op.same_as(tenstorrent::dfb_local_copy()) ||
+        call->op.same_as(tenstorrent::dfb_gather_copy()) ||
+        call->op.same_as(tenstorrent::dfb_collective_reduce())) {
+      auto site = call->annotations.Get("tt.communication_site");
+      if (site.has_value()) {
+        int64_t id = Downcast<Integer>(site.value())->value;
+        auto found = identities_->lower_bound({id, 0});
+        if (found != identities_->end() && found->first.first == id) {
+          auto annotations = call->annotations;
+          annotations.Set("tt.communication_pipe_net",
+                          Integer(found->second.first));
+          return Call(call->dtype, call->op, call->args, annotations,
+                      call->span);
+        }
+      }
+    }
     if (!call->op.same_as(tenstorrent::dfb_pipe_send_record()) &&
         !call->op.same_as(tenstorrent::dfb_pipe_recv_record()) &&
         !call->op.same_as(tenstorrent::dfb_pipe_wait_record()))
@@ -4357,6 +4377,7 @@ struct LogicalStreamPlan {
 bool SameLogicalStreamContract(const DFBStorageGroupDescriptor &stream,
                                const DFBDescriptor &resource) {
   return stream->element_dtype == resource->element_dtype &&
+        stream->storage_format == resource->storage_format &&
          ffi::StructuralEqual()(stream->tile_shape, resource->tile_shape) &&
          ffi::StructuralEqual()(stream->block_shape_in_tiles,
                                 resource->block_shape_in_tiles) &&
@@ -4399,7 +4420,7 @@ BuildLogicalStreamPlan(const ffi::Array<DFBDescriptor> &resources,
           resource->producer_slot, resource->producer_domain,
           resource->consumer_slot, resource->consumer_domain,
           resource->transaction_count_or_loop_relation, std::nullopt,
-          resource->source_span));
+          resource->source_span, resource->storage_format));
     } else if (!SameLogicalStreamContract(result.descriptors[stream_id],
                                           resource)) {
       ThrowMalformed("logical stream transactions disagree on capacity, "
@@ -4449,7 +4470,8 @@ void FinalizeLogicalStreamTransactionCounts(
                        stream->block_count, stream->producer_slot,
                        stream->producer_domain, stream->consumer_slot,
                        stream->consumer_domain, Integer(maxima[stream_id]),
-                       stream->storage_backing, stream->source_span));
+                       stream->storage_backing, stream->source_span,
+                       stream->storage_format));
   }
 }
 
@@ -4476,7 +4498,6 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
   ffi::String pipeline_wait_policy;
   ffi::Map<ffi::String, Integer> storage_groups;
   bool producer_forwarding = false;
-  bool precision_regions = false;
   CoreDomain shared_domain(CoreCoord(0, 0), CoreCoord(gx, gy));
   std::map<std::string, int64_t> logical_resource_ids;
   std::map<int64_t, std::string> resource_storage_keys;
@@ -4516,7 +4537,6 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
       ThrowUnsupported("all active Core bodies must retain their pipeline");
     }
     producer_forwarding |= planner.HasProducerForwarding();
-    precision_regions |= planner.HasPrecisionRegions();
     CoreDomain domain(CoreCoord(x, y), CoreCoord(x + 1, y + 1));
     PrimExpr transaction_relation =
         IndependentIterationCount(independent_loops);
@@ -4542,7 +4562,7 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
                               ? dfb->transaction_count_or_loop_relation
                               : dfb->transaction_count_or_loop_relation *
                                     transaction_relation,
-                          dfb->source_span));
+                          dfb->source_span, dfb->storage_format));
       } else if (resource_storage_keys.at(global_id) != storage_key) {
         ThrowMalformed("one logical DFB has inconsistent storage identity");
       }
@@ -4978,6 +4998,11 @@ void VerifyFormationOperations(const Stmt &body) {
         auto expr = expression.value().as<PrimExpr>();
         if (!expr.has_value())
           ThrowMalformed("tile_compute has invalid expression");
+        if (kind->value != "fill" &&
+            HasUnsupportedIntegerMaterialization(expr.value()))
+          ThrowUnsupported(
+              "integer literal materialization and casts involving "
+              "integer tiles are unsupported");
         FormationExpressionVerifier()(expr.value());
       } else if (kind->value == "elementwise" || kind->value == "fill" ||
                  kind->value == "typecast") {

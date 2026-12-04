@@ -34,9 +34,13 @@ _LOADS = (
 )
 
 
-def check_expression(expr):
+def check_expression(expr, scalar_dtype=None):
     """Check the complete expression before loading optional compiler bindings."""
-    if isinstance(expr, (tirx.IntImm, tirx.FloatImm, tirx.Var)):
+    if isinstance(expr, (tirx.IntImm, tirx.FloatImm)):
+        if str(scalar_dtype or expr.dtype) in _INTEGER_DTYPES:
+            raise NotImplementedError("TTL integer literal materialization is unsupported")
+        return
+    if isinstance(expr, tirx.Var):
         return
     dtype = str(expr.dtype)
     if dtype not in _FLOAT_DTYPES and dtype not in _INTEGER_DTYPES:
@@ -47,10 +51,14 @@ def check_expression(expr):
             "elementwise add, sub, mul and broadcast (ConvertTTLTileOpsToTTKernel.cpp:427,487)"
         )
     if isinstance(expr, tirx.Cast):
-        check_expression(expr.value)
+        if dtype in _INTEGER_DTYPES or (
+            str(expr.value.dtype) in _INTEGER_DTYPES and not isinstance(expr.value, tirx.IntImm)
+        ):
+            raise NotImplementedError("TTL casts involving integer tiles are unsupported")
+        check_expression(expr.value, expr.dtype)
     elif type(expr) in _BINARY:
-        check_expression(expr.a)
-        check_expression(expr.b)
+        check_expression(expr.a, expr.dtype)
+        check_expression(expr.b, expr.dtype)
     elif isinstance(expr, tirx.Call) and expr.op.name in _LOADS:
         return
     elif isinstance(expr, tirx.Call) and expr.op.name == "tl.tt.compute_broadcast":
@@ -122,9 +130,14 @@ class ExpressionEmitter:
                 raise NotImplementedError(
                     "pinned TT-Lang cannot lower BF16 broadcast in a kernel that requires 32-bit destination registers"
                 )
+            operand = self.emit(expr.args[0])
+            target_shape = tuple(int(extent) for extent in self.shape)
+            if tuple(int(extent) for extent in operand.type.shape) == target_shape:
+                # Identity broadcast: the operand already spans the result block.
+                return operand
             dims_attr = self.b.ir.DenseI64ArrayAttr.get([int(axis) for axis in expr.args[1:]])
             shape_attr = self.b.ir.DenseI64ArrayAttr.get(self.shape)
-            return ttl.block_broadcast(self.tensor_type(expr.dtype), self.emit(expr.args[0]), dims_attr, shape_attr)
+            return ttl.block_broadcast(self.tensor_type(expr.dtype), operand, dims_attr, shape_attr)
         operation = _UNARY[expr.op.name]
         value = self.emit(expr.args[0])
         if operation == "log2":

@@ -480,6 +480,23 @@ std::string ResourceContext(const IRModule &mod, const DFBDescriptor &dfb) {
          " source_span=" + SourceLocation(dfb->source_span) + ": ";
 }
 
+void VerifyStorageFormat(const ffi::String &format, DataType dtype,
+                         const ffi::Array<PrimExpr> &tile_shape,
+                         const std::string &label) {
+  if (format.empty())
+    return;
+  Check(format == "bfp_bf8" || format == "bfp_bf4",
+      label + " has unsupported storage_format `" + std::string(format) +
+          "`");
+  Check(dtype == DataType::BFloat(16),
+      label + " BFP storage_format requires logical bfloat16 dtype");
+  Check(tile_shape.size() == 2 && tirx::as_const_int(tile_shape[0]) &&
+            tirx::as_const_int(tile_shape[1]) &&
+            *tirx::as_const_int(tile_shape[0]) == 32 &&
+            *tirx::as_const_int(tile_shape[1]) == 32,
+      label + " BFP storage_format requires a 32x32 tile");
+}
+
 TensorTable VerifyTensorTable(const ffi::Array<TensorDescriptor> &tensors,
                               const CoreCoord &launch_grid,
                               bool general = false, bool require_span = true) {
@@ -493,6 +510,8 @@ TensorTable VerifyTensorTable(const ffi::Array<TensorDescriptor> &tensors,
           label + " duplicates a global_arg_index");
     VerifyPositiveShape(tensor->shape, label + " shape");
     VerifyPositiveShape(tensor->tile_shape, label + " tile_shape");
+    VerifyStorageFormat(tensor->storage_format, tensor->dtype,
+                        tensor->tile_shape, label);
     VerifyPositiveShape(tensor->tile_grid_shape, label + " tile_grid_shape");
     Check(general ? tensor->tile_shape.size() == 2
                   : tensor->tile_shape.size() == tensor->shape.size(),
@@ -542,6 +561,8 @@ DFBTable VerifyDFBTable(const ffi::Array<DFBDescriptor> &dfbs,
           label + " duplicates source_buffer_identity `" +
               std::string(dfb->source_buffer_identity) + "`");
     Check(!dfb->element_dtype.is_void(), label + " has a void dtype");
+    VerifyStorageFormat(dfb->storage_format, dfb->element_dtype,
+                        dfb->tile_shape, label);
     VerifyPositiveShape(dfb->tile_shape, label + " tile_shape");
     VerifyPositiveShape(dfb->block_shape_in_tiles,
                         label + " block_shape_in_tiles");
@@ -564,6 +585,8 @@ DFBTable VerifyDFBTable(const ffi::Array<DFBDescriptor> &dfbs,
       Check(tensors.count(tensor_index) != 0,
             label + " references missing Tensor " +
                 std::to_string(tensor_index));
+      Check(dfb->storage_format == tensors.at(tensor_index)->storage_format,
+            label + " Tensor backing storage_format mismatch");
       Check(backing->byte_offset.defined(),
             label + " Tensor backing has no byte_offset");
       if (const int64_t *byte_offset =
@@ -679,6 +702,8 @@ void VerifyDFBTensorContract(const DFBDescriptor &dfb,
             " effect must be `" + std::string(effect) + "`");
   Check(dfb->element_dtype == tensor->dtype,
         label + " dtype disagrees with its Tensor backing");
+  Check(dfb->storage_format == tensor->storage_format,
+        label + " storage_format disagrees with its Tensor backing");
   Check(ffi::StructuralEqual()(dfb->tile_shape, tensor->tile_shape),
         label + " tile_shape disagrees with its Tensor backing");
   Check(ffi::StructuralEqual()(dfb->producer_domain, dfb->consumer_domain),
@@ -1387,6 +1412,10 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
     Check(expression_value.has_value(), "scalar dfb_compute has no expression");
     auto expression = expression_value.value().as<PrimExpr>();
     Check(expression.has_value(), "scalar dfb_compute has invalid expression");
+    Check((kind == "fill" && !IsIntegerDType(output->element_dtype)) ||
+              !HasUnsupportedIntegerMaterialization(expression.value()),
+          "integer literal materialization and casts involving integer tiles "
+          "are unsupported");
     Check(expression.value().dtype() == output->element_dtype,
           "dfb_compute expression dtype disagrees with output");
     std::unordered_set<int64_t> used_ids;
@@ -2518,6 +2547,25 @@ int64_t CheckedProduct(int64_t left, int64_t right, const std::string &label) {
   return left * right;
 }
 
+int64_t PhysicalCapacityBytes(int64_t capacity, DataType dtype,
+                              const ffi::String &format,
+                              const ffi::Array<PrimExpr> &tile_shape,
+                              const ffi::Array<PrimExpr> &block_shape,
+                              const std::string &label) {
+  VerifyStorageFormat(format, dtype, tile_shape, label);
+  int64_t bytes = capacity;
+  if (format.empty()) {
+    for (const PrimExpr &extent : tile_shape)
+      bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
+    bytes = CheckedProduct(bytes, dtype.bytes(), label);
+  } else {
+    bytes = CheckedProduct(bytes, format == "bfp_bf8" ? 1088 : 576, label);
+  }
+  for (const PrimExpr &extent : block_shape)
+    bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
+  return bytes;
+}
+
 void VerifyLegacyL1Budget(const IRModule &mod, const DFBTable &dfbs) {
   auto budget = mod->GetAttr<Integer>(kL1CapacityBytesAttr);
   if (!budget.has_value())
@@ -2526,12 +2574,9 @@ void VerifyLegacyL1Budget(const IRModule &mod, const DFBTable &dfbs) {
   int64_t payload = 0;
   for (const auto &[id, dfb] : dfbs) {
     const std::string label = "DFB " + std::to_string(id) + " L1 payload";
-    int64_t bytes = RequireStaticInteger(dfb->block_count, label);
-    for (const PrimExpr &extent : dfb->tile_shape)
-      bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
-    for (const PrimExpr &extent : dfb->block_shape_in_tiles)
-      bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
-    bytes = CheckedProduct(bytes, dfb->element_dtype.bytes(), label);
+    int64_t bytes = PhysicalCapacityBytes(
+        RequireStaticInteger(dfb->block_count, label), dfb->element_dtype,
+        dfb->storage_format, dfb->tile_shape, dfb->block_shape_in_tiles, label);
     Check(payload <= std::numeric_limits<int64_t>::max() - bytes,
           "L1 payload byte sum overflows static arithmetic");
     payload += bytes;
@@ -2635,6 +2680,7 @@ PipelineResources VerifyPipelineResources(const IRModule &mod,
       DFBDescriptor dfb = dfbs.at(id);
       Check(ffi::StructuralEqual()(first->block_count, dfb->block_count) &&
                 first->element_dtype == dfb->element_dtype &&
+                first->storage_format == dfb->storage_format &&
                 ffi::StructuralEqual()(first->tile_shape, dfb->tile_shape) &&
                 ffi::StructuralEqual()(first->block_shape_in_tiles,
                                        dfb->block_shape_in_tiles) &&
@@ -2648,12 +2694,9 @@ PipelineResources VerifyPipelineResources(const IRModule &mod,
                                        dfb->tensor_backing),
             label + " generations disagree on capacity, layout, or slots");
     }
-    int64_t bytes = capacity;
-    for (const PrimExpr &extent : first->tile_shape)
-      bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
-    for (const PrimExpr &extent : first->block_shape_in_tiles)
-      bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
-    bytes = CheckedProduct(bytes, first->element_dtype.bytes(), label);
+    int64_t bytes = PhysicalCapacityBytes(
+        capacity, first->element_dtype, first->storage_format,
+        first->tile_shape, first->block_shape_in_tiles, label);
     Check(payload_bytes <= std::numeric_limits<int64_t>::max() - bytes,
           "L1 payload byte sum overflows static arithmetic");
     payload_bytes += bytes;
@@ -2758,7 +2801,8 @@ void VerifyGeneralProgram(const IRModule &mod, const TensorTable &tensors,
                                       dfb->block_count, dfb->tensor_backing,
                                       dfb->producer_slot, dfb->producer_domain,
                                       dfb->consumer_slot, dfb->consumer_domain,
-                                      Integer(1), dfb->source_span));
+                                      Integer(1), dfb->source_span,
+                                      dfb->storage_format));
     }
     VerifyGeneralProgram(iteration, tensors, local);
     return;
@@ -3249,6 +3293,8 @@ CurrentStoragePlan VerifyCurrentStoragePlan(const IRModule &mod,
           "storage group IDs must be dense and deterministic");
     Check(!group->element_dtype.is_void(),
           "storage group has a void element dtype");
+    VerifyStorageFormat(group->storage_format, group->element_dtype,
+                        group->tile_shape, "storage group");
     VerifyPositiveShape(group->tile_shape, "storage group tile shape");
     VerifyPositiveShape(group->block_shape_in_tiles,
                         "storage group block shape");
@@ -3272,23 +3318,19 @@ CurrentStoragePlan VerifyCurrentStoragePlan(const IRModule &mod,
       const TensorStorageBacking &backing = group->storage_backing.value();
       Check(tensors.count(backing->global_arg_index),
             "storage backing references a missing Tensor");
+      Check(group->storage_format ==
+            tensors.at(backing->global_arg_index)->storage_format,
+          "storage backing Tensor storage_format mismatch");
       int64_t offset = RequireStaticInteger(backing->byte_offset,
                                             "storage backing byte offset");
       int64_t size =
           RequireStaticInteger(backing->byte_size, "storage backing byte size");
       Check(offset >= 0 && size > 0,
             "storage backing byte range must be positive");
-      int64_t expected = capacity;
-      for (const PrimExpr &extent : group->tile_shape)
-        expected = CheckedProduct(expected,
-                                  RequireStaticInteger(extent, "tile extent"),
-                                  "storage backing byte size");
-      for (const PrimExpr &extent : group->block_shape_in_tiles)
-        expected = CheckedProduct(expected,
-                                  RequireStaticInteger(extent, "block extent"),
-                                  "storage backing byte size");
-      expected = CheckedProduct(expected, group->element_dtype.bytes(),
-                                "storage backing byte size");
+      int64_t expected = PhysicalCapacityBytes(
+          capacity, group->element_dtype, group->storage_format,
+          group->tile_shape, group->block_shape_in_tiles,
+          "storage backing byte size");
       Check(size == expected,
             "storage backing byte size must equal the complete DFB capacity");
     }
@@ -3308,6 +3350,8 @@ void VerifyCurrentL1Budget(
     std::set<CoreKey> cores;
     Check(dfbs.count(group_id),
           "logical stream descriptor references a missing DFB");
+      Check(group->storage_format == dfbs.at(group_id)->storage_format,
+          "storage group and DFB storage_format mismatch");
     auto uses = resource_cores.find(group_id);
     Check(uses != resource_cores.end() && !uses->second.empty(),
           "current Device stream has no body use: " +
@@ -3315,13 +3359,10 @@ void VerifyCurrentL1Budget(
     cores.insert(uses->second.begin(), uses->second.end());
     const std::string label =
         "current Device storage group " + std::to_string(group_id);
-    int64_t bytes =
-        RequireStaticInteger(group->block_count, label + " block_count");
-    for (const PrimExpr &value : group->tile_shape)
-      bytes = CheckedProduct(bytes, RequireStaticInteger(value, label), label);
-    for (const PrimExpr &value : group->block_shape_in_tiles)
-      bytes = CheckedProduct(bytes, RequireStaticInteger(value, label), label);
-    bytes = CheckedProduct(bytes, group->element_dtype.bytes(), label);
+    int64_t bytes = PhysicalCapacityBytes(
+        RequireStaticInteger(group->block_count, label + " block_count"),
+        group->element_dtype, group->storage_format, group->tile_shape,
+        group->block_shape_in_tiles, label);
     Check(total_payload <= std::numeric_limits<int64_t>::max() - bytes,
           "current Device L1 payload byte sum overflows");
     total_payload += bytes;
@@ -3403,16 +3444,9 @@ void VerifyMulticoreProgram(const IRModule &mod, const TensorTable &tensors,
     Check(RequireStaticInteger(dfb->transaction_count_or_loop_relation,
                                "DFB transaction count") == 1,
           "Phase 6 immutable DFB generation requires exactly one transaction");
-    int64_t bytes = capacity;
-    for (const PrimExpr &extent : dfb->tile_shape)
-      bytes = CheckedProduct(bytes, RequireStaticInteger(extent, "tile extent"),
-                             "Phase 6 L1 payload");
-    for (const PrimExpr &extent : dfb->block_shape_in_tiles)
-      bytes =
-          CheckedProduct(bytes, RequireStaticInteger(extent, "block extent"),
-                         "Phase 6 L1 payload");
-    bytes =
-        CheckedProduct(bytes, dfb->element_dtype.bytes(), "Phase 6 L1 payload");
+    int64_t bytes = PhysicalCapacityBytes(
+        capacity, dfb->element_dtype, dfb->storage_format, dfb->tile_shape,
+        dfb->block_shape_in_tiles, "Phase 6 L1 payload");
     Check(payload[core] <= std::numeric_limits<int64_t>::max() - bytes,
           "Phase 6 L1 payload byte sum overflows");
     payload[core] += bytes;
@@ -3522,7 +3556,9 @@ void VerifyMulticoreProgram(const IRModule &mod, const TensorTable &tensors,
             destination->producer_slot == "ncrisc",
         "Pipe source requires BRISC affinity or a forwarding NCRISC producer, "
         "and receiver requires NCRISC");
-    Check(source->element_dtype == destination->element_dtype &&
+      Check(source->storage_format == destination->storage_format,
+          "Pipe transfer payload storage_format mismatch");
+      Check(source->element_dtype == destination->element_dtype &&
               ffi::StructuralEqual()(source->tile_shape,
                                      destination->tile_shape) &&
               ffi::StructuralEqual()(source->block_shape_in_tiles,
@@ -4057,6 +4093,19 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   if (diagnostic_expansion.has_value()) {
     Check(diagnostic_expansion.value()->value == 1,
           "invalid current Device diagnostic expansion marker");
+    const auto groups = RequireModuleAttr<ffi::Array<DFBStorageGroupDescriptor>>(
+        mod, kDFBStorageGroupsAttr);
+    for (const DFBDescriptor &dfb :
+         RequireModuleAttr<ffi::Array<DFBDescriptor>>(mod, kDFBTableAttr)) {
+      Check(dfb.defined() && dfb->dfb_id >= 0 &&
+                static_cast<size_t>(dfb->dfb_id) < groups.size() &&
+                groups[dfb->dfb_id].defined(),
+            "expanded DFB references a missing storage group");
+      VerifyStorageFormat(dfb->storage_format, dfb->element_dtype,
+                          dfb->tile_shape, "expanded DFB");
+      Check(dfb->storage_format == groups[dfb->dfb_id]->storage_format,
+            "storage group and DFB storage_format mismatch");
+    }
     IRModule parameterized = ParameterizeCurrentDeviceTables(mod);
     VerifyCurrentDeviceModule(std::move(parameterized));
     return mod;
@@ -4214,6 +4263,56 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
            transport->contract == "collective") &&
               dfb_table.count(transport->payload_dfb_id),
           "transport descriptor has an invalid contract or payload DFB");
+    Check(!transport->payload_source_name.empty(),
+          "transport payload_source_name must not be empty");
+    Check(transport->group_begin.size() == 2 &&
+              transport->group_end.size() == 2,
+          "transport group must have two axes");
+    CoreCoordinateSubstituter bind_transport_core(transport->src_coord->x,
+                                                  transport->src_coord->y);
+    arith::Analyzer transport_analyzer;
+    for (size_t axis = 0; axis < 2; ++axis) {
+      PrimExpr begin = transport_analyzer.Simplify(
+          bind_transport_core.VisitExpr(transport->group_begin[axis]));
+      PrimExpr end = transport_analyzer.Simplify(
+          bind_transport_core.VisitExpr(transport->group_end[axis]));
+      Check(
+          transport_analyzer.CanProve(begin >= 0) &&
+              transport_analyzer.CanProve(begin < end) &&
+              transport_analyzer.CanProve(
+                  end <= Integer(axis == 0 ? launch_grid->x : launch_grid->y)),
+          "transport group is outside the launch grid");
+    }
+    if (transport->kind == "transfer") {
+      const auto *parameter = transport->parameter.as<StringImmNode>();
+      Check(parameter && parameter->value == transport->contract,
+            "transport transfer parameter must match its contract");
+      Check(transport->algorithm == (transport->contract == "collective"
+                                         ? "direct_multicast"
+                                         : "direct_p2p"),
+            "transport transfer algorithm disagrees with its contract");
+    } else if (transport->kind == "all_gather") {
+      const auto *axis = transport->parameter.as<IntImmNode>();
+      Check(transport->algorithm == "direct_all_to_all" && axis &&
+                axis->value >= 0 &&
+                axis->value < static_cast<int64_t>(
+                                  dfb_table.at(transport->payload_dfb_id)
+                                      ->block_shape_in_tiles.size()),
+            "transport all_gather has an invalid contract, algorithm or axis");
+    } else if (transport->kind == "all_reduce") {
+      const auto *reduction = transport->parameter.as<StringImmNode>();
+      Check(transport->algorithm == "root0_left_fold_broadcast" && reduction &&
+                reduction->value == "sum",
+            "transport all_reduce has an invalid contract, algorithm or "
+            "reduction");
+    } else {
+      Check(false, "transport has an unknown communication kind");
+    }
+    for (const PrimExpr &extent : transport->occurrence_extents) {
+      const auto *constant = extent.as<IntImmNode>();
+      Check(constant && constant->value > 0,
+            "transport occurrence extents must be positive static integers");
+    }
     Check(transport_records
               .emplace(std::make_pair(transport->pipe_net_id,
                                       transport->record_index),
@@ -4271,6 +4370,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   using RecordEndpointKey = std::tuple<int64_t, int64_t, int64_t, int64_t>;
   std::map<RecordKey, int64_t> record_send_counts;
   std::map<RecordEndpointKey, int64_t> record_receive_counts;
+  using CollectiveLocalKey = std::tuple<int64_t, int64_t, int64_t, bool>;
+  std::map<CollectiveLocalKey, int64_t> collective_local_counts;
+  std::map<CollectiveLocalKey, std::map<int64_t, int64_t>> collective_local_epochs;
   bool raw_resource_operand = false;
   const DeviceResourceAliases *current_resource_aliases = nullptr;
   std::function<void(const Stmt &, std::vector<Call> *, std::vector<int64_t> *,
@@ -4620,6 +4722,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               "Tensor transfer references missing DFB");
         const TensorDescriptor &tensor = tensor_table.at(tensor_id);
         const DFBDescriptor &dfb = dfb_table.at(dfb_id);
+        Check(tensor->storage_format == dfb->storage_format,
+              "Tensor transfer storage_format mismatch");
         Check(call->args.size() == 2,
               "current Tensor transfer requires Tensor/DFB operands only");
         auto starts_attr = call->annotations.Get("tt.starts");
@@ -5158,6 +5262,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               auto transport = transport_records.find({pipe_net, record});
               Check(transport != transport_records.end(),
                     "Pipe record operation references missing transport");
+              Check(dfb_table.count(id(call, 2)),
+                    "Pipe record operation references missing DFB");
+              Check(dfb_table.at(id(call, 2))->storage_format ==
+                        dfb_table.at(transport->second->payload_dfb_id)
+                            ->storage_format,
+                    "Pipe record payload storage_format mismatch");
               CoreCoord source = transport->second->src_coord;
               if (record_send) {
                 Check(source->x == x && source->y == y,
@@ -5190,8 +5300,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 call->annotations.Get("tt.communication_occurrence");
             auto kind = call->annotations.Get("tt.communication_local_kind");
             Check(site.has_value() && occurrence.has_value() &&
+                      site.value().as<IntImmNode>() &&
+                      occurrence.value().as<IntImmNode>() &&
                       kind.has_value() && kind.value().as<StringImm>(),
                   "local communication operation has no semantic identity");
+            Check(Downcast<Integer>(occurrence.value())->value >= 0,
+                  "local communication operation has a negative occurrence");
             int64_t communication_site = Downcast<Integer>(site.value())->value;
             Check(communication_site >= 0,
                   "local communication operation has a negative site");
@@ -5199,6 +5313,24 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
             Check((local_reduce && kind_name == "local_reduce") ||
                       (!local_reduce && kind_name == "local_copy"),
                   "local communication operation has the wrong semantic kind");
+            auto network = call->annotations.Get("tt.communication_pipe_net");
+            if (network.has_value()) {
+              const auto *net = network.value().as<IntImmNode>();
+              Check(net && net->value >= 0,
+                    "local communication has an invalid PipeNet identity");
+              auto &count =
+                  collective_local_counts[{net->value, x, y, local_reduce}];
+              Check(count <= std::numeric_limits<int64_t>::max() -
+                                 dynamic_multiplier,
+                    "local communication multiplicity overflows");
+              count += dynamic_multiplier;
+              int64_t epoch = Downcast<Integer>(occurrence.value())->value;
+              Check(epoch <= std::numeric_limits<int64_t>::max() - dynamic_multiplier,
+                    "local communication occurrence range overflows");
+              auto &epochs = collective_local_epochs[{net->value, x, y, local_reduce}];
+              ++epochs[epoch];
+              --epochs[epoch + dynamic_multiplier];
+            }
           };
           for (size_t call_index = 0; call_index < calls.size(); ++call_index) {
             const Call &call = calls[call_index];
@@ -5272,6 +5404,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                                                       "Tensor load ABI index");
                 Check(tensor_table.count(tensor),
                       "Tensor load references a missing Tensor");
+                Check(tensor_table.at(tensor)->storage_format ==
+                          dfb_table.at(resource)->storage_format,
+                      "Tensor transfer storage_format mismatch");
                 LocalKey key = producer_key(resource);
                 Check(copy_issues.emplace(key, std::make_pair(event, true))
                           .second,
@@ -5287,6 +5422,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                                                       "Tensor store ABI index");
                 Check(tensor_table.count(tensor),
                       "Tensor store references a missing Tensor");
+                Check(tensor_table.at(tensor)->storage_format ==
+                          dfb_table.at(resource)->storage_format,
+                      "Tensor transfer storage_format mismatch");
                 use(resource);
                 LocalKey key = consumer_key(resource);
                 Check(copy_issues.emplace(key, std::make_pair(event, false))
@@ -5468,6 +5606,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 }
               } else if (call->op.same_as(dfb_local_copy()) ||
                          call->op.same_as(dfb_gather_copy())) {
+                Check(dfb_table.at(id(call, 0))->storage_format ==
+                      dfb_table.at(id(call, 1))->storage_format,
+                      "raw DFB transfer storage_format mismatch");
                 use(id(call, 0));
                 produce(id(call, 1), event, /*partial=*/true);
               } else if (call->op.same_as(dfb_collective_reduce())) {
@@ -5518,6 +5659,108 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
     for (const auto &[id, accumulator] : current_accumulators)
       Check(accumulator_state[id] == 2,
             "accumulator lifetime is missing final materialization");
+  for (const auto &[key, transport] : transport_records) {
+    Check(record_send_counts[key] > 0, "transport record has no sender");
+    for (int64_t x = transport->dst_begin->x; x < transport->dst_end->x; ++x)
+      for (int64_t y = transport->dst_begin->y; y < transport->dst_end->y; ++y)
+        Check(record_receive_counts[{key.first, key.second, x, y}] ==
+                  record_send_counts[key],
+              "transport send/receive multiplicity mismatch");
+  }
+  using CollectiveGroupKey =
+      std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
+  using CollectiveEdge = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+  std::map<CollectiveGroupKey, std::map<CollectiveEdge, int64_t>>
+      collective_edges;
+  std::map<CollectiveGroupKey, PipeDescriptor> collective_prototypes;
+  for (const auto &[key, transport] : transport_records) {
+    if (transport->kind != "all_gather" && transport->kind != "all_reduce")
+      continue;
+    CoreCoordinateSubstituter bind(transport->src_coord->x,
+                                   transport->src_coord->y);
+    arith::Analyzer analyzer;
+    auto coordinate = [&](const PrimExpr &value) {
+      return RequireStaticInteger(analyzer.Simplify(bind.VisitExpr(value)),
+                                  "collective group coordinate");
+    };
+    CollectiveGroupKey group{key.first, coordinate(transport->group_begin[0]),
+                             coordinate(transport->group_begin[1]),
+                             coordinate(transport->group_end[0]),
+                             coordinate(transport->group_end[1])};
+    auto [prototype, inserted] =
+        collective_prototypes.emplace(group, transport);
+    Check(inserted ||
+              (prototype->second->kind == transport->kind &&
+               ffi::StructuralEqual()(prototype->second->parameter,
+                                      transport->parameter) &&
+               ffi::StructuralEqual()(prototype->second->occurrence_extents,
+                                      transport->occurrence_extents)),
+          "collective records disagree on their folded contract");
+    for (int64_t x = transport->dst_begin->x; x < transport->dst_end->x; ++x)
+      for (int64_t y = transport->dst_begin->y; y < transport->dst_end->y;
+           ++y) {
+        auto &count = collective_edges[group][{transport->src_coord->x,
+                                               transport->src_coord->y, x, y}];
+        Check(count <=
+                  std::numeric_limits<int64_t>::max() - record_send_counts[key],
+              "collective edge multiplicity overflows");
+        count += record_send_counts[key];
+      }
+  }
+  for (const auto &[group, prototype] : collective_prototypes) {
+    auto [pipe, bx, by, ex, ey] = group;
+    int64_t occurrences = 1;
+    for (const PrimExpr &extent : prototype->occurrence_extents) {
+      int64_t size =
+          RequireStaticInteger(extent, "collective occurrence extent");
+      Check(occurrences <= std::numeric_limits<int64_t>::max() / size,
+            "collective occurrence multiplicity overflows");
+      occurrences *= size;
+    }
+    std::map<CollectiveEdge, int64_t> expected;
+    for (int64_t sx = bx; sx < ex; ++sx)
+      for (int64_t sy = by; sy < ey; ++sy)
+        for (int64_t dx = bx; dx < ex; ++dx)
+          for (int64_t dy = by; dy < ey; ++dy) {
+            if (sx == dx && sy == dy)
+              continue;
+            if (prototype->kind == "all_gather" || (sx == bx && sy == by) ||
+                (dx == bx && dy == by))
+              expected[{sx, sy, dx, dy}] = occurrences;
+          }
+    Check(collective_edges.at(group) == expected,
+          "collective endpoint coverage or occurrence multiplicity mismatch");
+    int64_t group_size = (ex - bx) * (ey - by);
+    Check(occurrences <= std::numeric_limits<int64_t>::max() / group_size,
+          "collective local multiplicity overflows");
+    for (int64_t x = bx; x < ex; ++x)
+      for (int64_t y = by; y < ey; ++y) {
+        bool root = x == bx && y == by;
+        int64_t copies = prototype->kind == "all_gather"
+                             ? group_size * occurrences
+                             : (root ? occurrences : 0);
+        int64_t reductions = prototype->kind == "all_reduce" && root
+                                 ? (group_size - 1) * occurrences
+                                 : 0;
+        Check(collective_local_counts[{pipe, x, y, false}] == copies &&
+                  collective_local_counts[{pipe, x, y, true}] == reductions,
+              "collective local copy/reduce multiplicity mismatch");
+        for (bool reduce : {false, true}) {
+          int64_t per_epoch = (reduce ? reductions : copies) / occurrences;
+          int64_t active = 0, previous = 0;
+          for (const auto &[epoch, delta] :
+               collective_local_epochs[{pipe, x, y, reduce}]) {
+            Check(epoch <= occurrences &&
+                      (epoch == previous || active == per_epoch),
+                  "collective local occurrence coverage mismatch");
+            active += delta;
+            previous = epoch;
+          }
+          Check(active == 0 && (previous == occurrences || per_epoch == 0),
+                "collective local occurrence coverage mismatch");
+        }
+      }
+  }
   Check(
       !raw_resource_operand,
       "current Device body contains a raw resource ID instead of a kinded ref");
