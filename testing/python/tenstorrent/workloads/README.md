@@ -25,6 +25,9 @@ not claim either stage until the corresponding codegen or hardware test consumes
 it from the registry. Passing the base corpus does not establish physical L1/DFB
 allocation, numerical correctness, deadlock freedom, or performance.
 
+The [hardware suite](../hardware/README.md#recorded-hardware-results) records
+13 passing cases on Wormhole B0 for its own test matrix.
+
 Generated `.tirx` files do not belong here. Parser compatibility fixtures, when
 needed, belong under `device_ir/fixtures/`; ad hoc exports belong under `build/`.
 

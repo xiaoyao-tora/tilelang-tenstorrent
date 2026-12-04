@@ -13,7 +13,8 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
 - `backend/`: target registration, capabilities, and lazy backend imports.
 - `codegen/`: TTL emission and optional TT-Lang boundary tests.
 - `hardware/`: gated end-to-end tests that execute compiled kernels through
-  TTNN on a Tenstorrent device; see its README for environment requirements.
+  TTNN. The [recorded Wormhole B0 run](hardware/README.md#recorded-hardware-results)
+  passed all 13 cases with experimental SUMMA enabled.
 - `workloads/`: the first-class kernel corpus shared by compiler-stage tests.
   Its registry records stable variants, capability tags, required stages, and
   architectures; workload modules contain no pytest assertions or generated IR.

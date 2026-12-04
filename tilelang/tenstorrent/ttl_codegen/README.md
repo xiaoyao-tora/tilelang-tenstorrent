@@ -48,3 +48,7 @@ and delegates Program construction and execution to
 Frontend construction, Device Lower, initial TTL verification, TT-Lang
 compile-only, TTNN runtime execution, hardware numerics and performance remain
 separate validation levels.
+
+The [hardware suite](../../../testing/python/tenstorrent/hardware/README.md#recorded-hardware-results)
+records 13 passing cases on Wormhole B0 through the TTNN adapter, including the
+opt-in 2x2 BF16 SUMMA case.

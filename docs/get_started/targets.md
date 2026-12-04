@@ -67,8 +67,10 @@ contract and emits explicit structured accumulator operations. Single-Core
 [Device IR v7](../compiler_internals/tenstorrent_compute_values.md) supports immutable
 fragment values, mixed shared/fragment elementwise computation, old/new versions,
 GEMM epilogues and exact-dtype materialization. TTL mapping covers a restricted
-subset; required full-K FP32 GEMM schedules and hardware execution validation
-remain unavailable.
+subset, and required full-K FP32 GEMM schedules remain unsupported.
+
+All 13 hardware test cases passed on Wormhole B0 through the TTNN path, including
+the opt-in 2x2 BF16 SUMMA case. Blackhole silicon validation is pending.
 
 Tenstorrent's language facade exposes inter-Core communication topology under `T.comm`:
 
