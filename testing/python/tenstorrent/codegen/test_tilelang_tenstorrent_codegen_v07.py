@@ -334,21 +334,94 @@ def _real_bindings():
     return load_bindings()
 
 
+@pytest.mark.parametrize("consumer", ["gemm", "add"])
+def test_wormhole_fp32_transpose_rejects_shared_unpack(consumer):
+    _real_bindings()
+    from tilelang.tenstorrent import language as T, ttlang_adapter
+
+    @T.prim_func
+    def main(a: T.Tensor((32, 32), "float32"), out: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            x = T.alloc_shared((32, 32), "float32")
+            xt = T.alloc_shared((32, 32), "float32")
+            y = T.alloc_shared((32, 32), "float32")
+            T.copy(a, x)
+            T.transpose(x, xt)
+            if consumer == "gemm":
+                T.gemm(x, xt, y, clear_accum=True)
+            else:
+                for i, j in T.Tiles(y):
+                    y[i, j] = x[i, j] + xt[i, j]
+            T.copy(y, out)
+
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": main}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with pytest.raises(NotImplementedError, match=r"FP32 transpose.*CB 0.*incompatible.*ttkernel\."):
+        ttlang_adapter.compile_ttl_module(artifact)
+
+
+def test_wormhole_fp32_transpose_checks_physical_cb_reuse(monkeypatch):
+    _real_bindings()
+    from ttl import ttl_api
+    from ttl.compiler_options import CompilerOptions
+    from tilelang.tenstorrent import language as T, ttlang_adapter
+
+    @T.prim_func
+    def main(a: T.Tensor((32, 32), "float32"), b: T.Tensor((32, 32), "float32"), out: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            x = T.alloc_shared((32, 32), "float32")
+            y = T.alloc_shared((32, 32), "float32")
+            c = T.alloc_shared((32, 32), "float32")
+            d = T.alloc_shared((32, 32), "float32")
+            e = T.alloc_shared((32, 32), "float32")
+            et = T.alloc_shared((32, 32), "float32")
+            T.copy(a, x)
+            T.copy(b, y)
+            T.gemm(x, y, c, clear_accum=True)
+            T.gemm(c, y, d, clear_accum=True)
+            T.gemm(d, y, e, clear_accum=True)
+            T.transpose(e, et)
+            T.copy(et, out)
+
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": main}), TARGET)
+
+    def compile_with_reuse(reuse):
+        artifact = codegen.build_ttl_without_compile(device, TARGET)
+        return ttlang_adapter.compile_ttl_module(artifact, compiler_options=CompilerOptions(reuse_user_dfbs=reuse))
+
+    def inspect(module, *args, **kwargs):
+        return ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc")
+
+    monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
+    # The pinned allocator can reuse c for e. Only c is a matmul input.
+    with pytest.raises(NotImplementedError, match=r"FP32 transpose.*CB 2.*incompatible.*ttkernel\."):
+        compile_with_reuse(True)
+    assert "transpose_wh_tile(" in compile_with_reuse(False)
+
+
 @pytest.mark.parametrize(
-    "rows, cols, marker",
-    [(64, 96, "ttl.subblock_loop_stride"), (32, 160, "ttl.tile_loop_stride")],
+    "rows, cols, strips, options, marker, depth",
+    [
+        (64, 96, 1, "", "ttl.subblock_loop_stride", 1),
+        (32, 160, 1, "", "ttl.tile_loop_stride", 1),
+        (160, 160, 1, "", "ttl.tile_loop_stride", 2),
+        (160, 160, 2, "", "ttl.tile_loop_stride", 2),
+        (192, 192, 1, "", "ttl.subblock_loop_stride", 2),
+        (64, 96, 1, "maximize-dst=false", "ttl.tile_loop_stride", 2),
+        (64, 128, 1, "subblock-sync=true", "ttl.subblock_loop_stride", 1),
+    ],
 )
-def test_wormhole_fp32_transpose_init_precedes_compiler_loop(rows, cols, marker):
+def test_wormhole_fp32_transpose_init_precedes_compiler_loop(rows, cols, strips, options, marker, depth):
     bindings = _real_bindings()
     from ttl.passmanager import PassManager
     from tilelang.tenstorrent.ttkernel_passes import run_wormhole_passes
-    from testing.python.tenstorrent.workloads.transpose_copy import make_transpose_copy
+    from testing.python.tenstorrent.e2e.transpose_copy.kernel import make_transpose_copy
 
-    program = make_transpose_copy(rows, cols, dtype="float32")
+    program = make_transpose_copy(rows, cols * strips, block_cols=cols, dtype="float32")
     device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
     artifact = codegen.build_ttl_without_compile(device, TARGET)
     with artifact.context:
-        manager = PassManager.parse("builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context)
+        manager = PassManager.parse(f"builtin.module(ttl-to-ttkernel-pipeline{{lower-to-emitc=false {options}}})", context=artifact.context)
         manager.run(artifact.operation)
         inits = []
 
@@ -359,27 +432,43 @@ def test_wormhole_fp32_transpose_init_precedes_compiler_loop(rows, cols, marker)
 
         artifact.operation.walk(collect)
         (init,) = inits
-        loop = init.parent
-        assert loop.name == "scf.for"
-        stride = loop.attributes[marker]
+        innermost = init.parent
+        assert innermost.name == "scf.for"
+        stride = innermost.attributes[marker]
         # The same body inside a user loop must keep its initialization.
-        del loop.attributes[marker]
+        del innermost.attributes[marker]
         run_wormhole_passes(artifact.mlir_module, bindings)
-        assert init.parent == loop
-        loop.attributes[marker] = stride
+        assert init.parent == innermost
+        innermost.attributes[marker] = stride
 
-        # A second init can change hardware state between iterations.
-        with bindings.ir.InsertionPoint(init):
-            other_init = init.clone()
-        with pytest.raises(NotImplementedError, match="across ttkernel.transpose_wh_init"):
+        # Every crossed level must be nonempty and free of reconfiguration.
+        child = init
+        for _ in range(depth):
+            loop = child.parent
+            assert loop.name == "scf.for" and marker in loop.attributes
+            upper = loop.operands[1]
+            loop.operands[1] = loop.operands[0]
             run_wormhole_passes(artifact.mlir_module, bindings)
-        other_init.erase()
+            assert init.parent == innermost
+            loop.operands[1] = upper
+
+            with bindings.ir.InsertionPoint(child):
+                other_init = init.clone()
+            other_init.move_after(child)
+            with pytest.raises(NotImplementedError, match="across ttkernel.transpose_wh_init"):
+                run_wormhole_passes(artifact.mlir_module, bindings)
+            other_init.erase()
+            child = loop
 
         run_wormhole_passes(artifact.mlir_module, bindings)
         artifact.operation.verify()
         assert init.block == loop.block and init.is_before_in_block(loop)
+        function = loop.parent
+        if strips > 1:
+            assert function.name == "scf.for" and marker not in function.attributes
+            function = function.parent
         source = bindings.ir.IntegerAttr(init.operands[0].owner.attributes["arg_index"]).value
-        assert source in loop.parent.attributes["ttl.unpack_to_dest_fp32"]
+        assert source in function.attributes["ttl.unpack_to_dest_fp32"]
 
 
 @pytest.mark.parametrize("size", [32, 64])

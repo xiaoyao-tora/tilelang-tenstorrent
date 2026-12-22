@@ -18,7 +18,8 @@ def run_wormhole_passes(module, bindings, *, full_fp32_k_tiles=None):
             bf16_buffers.add(index)
     if not fp32_buffers:
         return
-    _configure_fp32_transpose(module, ir, fp32_buffers)
+    for function in module.body.operations:
+        _configure_fp32_transpose(function, ir, fp32_buffers)
     if bf16_buffers:
         _reconfigure_fp32_to_bf16_pack(module, bindings, fp32_buffers, bf16_buffers)
 
@@ -54,77 +55,129 @@ def _reconfigure_fp32_to_bf16_pack(module, bindings, fp32_buffers, bf16_buffers)
         bindings.ttkernel.pack_reconfig_data_format(init.operands[1], loc=init.location, ip=ir.InsertionPoint(init))
 
 
-def _hoist_fp32_transpose_init(init, ir):
-    """Run the long init once per compiler-generated transpose loop."""
-    loop = init.parent
-    if loop.name != "scf.for" or not any(key in loop.attributes for key in ("ttl.subblock_loop_stride", "ttl.tile_loop_stride")):
-        return
+def _check_transpose_loop_body(child, init):
+    """Only cross a single transpose loop nest without intervening reconfiguration."""
+    source, destination = init.operands
+    for view in child.block.operations:
+        op = view.operation
+        if op == child or op.name.startswith("arith.") or op.name in ("affine.linearize_index", "scf.yield"):
+            continue
+        if child == init:
+            if op.name in (
+                "ttkernel.tile_regs_acquire",
+                "ttkernel.tile_regs_commit",
+                "ttkernel.tile_regs_wait",
+                "ttkernel.tile_regs_release",
+            ):
+                continue
+            if op.name == "ttkernel.transpose_wh_tile" and op.operands[0] == source:
+                continue
+            if op.name in ("ttkernel.pack_tile", "ttkernel.pack_tile_block") and op.operands[1] == destination:
+                continue
+            # With subblock sync, the packer reserves and publishes each subblock.
+            if op.name in ("ttkernel.cb_reserve_back", "ttkernel.cb_push_back") and op.operands[0] == destination:
+                continue
+        raise NotImplementedError(f"Cannot hoist Wormhole FP32 transpose initialization across {op.name}")
 
+
+def _hoist_fp32_transpose_init(init, ir):
+    """Run the long init once per compiler-generated transpose loop nest."""
     # Repeating unpack hardware setup can clear SrcA_override while MATH
     # is still transposing the previous subblock's FP32 high and low halves.
-    # Only move across a nonempty loop with the same CBs as its common init.
-    bounds = [operand.owner for operand in loop.operands[:3]]
-    if any(getattr(op, "name", None) != "arith.constant" for op in bounds):
-        raise NotImplementedError("Wormhole FP32 transpose requires static tile loop bounds")
-    lower, upper, step = (ir.IntegerAttr(op.attributes["value"]).value for op in bounds)
-    if lower >= upper or step <= 0:
+    # Follow the common init across compiler loops only, never a user loop.
+    outer = init
+    while outer.parent.name == "scf.for" and any(
+        key in outer.parent.attributes for key in ("ttl.subblock_loop_stride", "ttl.tile_loop_stride")
+    ):
+        bounds = [operand.owner for operand in outer.parent.operands[:3]]
+        if any(getattr(op, "name", None) != "arith.constant" for op in bounds):
+            raise NotImplementedError("Wormhole FP32 transpose requires static tile loop bounds")
+        lower, upper, step = (ir.IntegerAttr(op.attributes["value"]).value for op in bounds)
+        if lower >= upper or step <= 0:
+            return
+        _check_transpose_loop_body(outer, init)
+        outer = outer.parent
+    if outer == init:
         return
+
     previous = None
-    for view in loop.block.operations:
-        if view.operation == loop:
+    for view in outer.block.operations:
+        if view.operation == outer:
             break
         previous = view.operation
     if previous is None or previous.name != "ttkernel.init_sfpu" or list(previous.operands) != list(init.operands):
         raise NotImplementedError("Wormhole FP32 transpose requires matching loop-invariant input and output CBs")
+    init.move_before(outer)
 
-    source, destination = init.operands
-    for view in init.block.operations:
-        op = view.operation
-        if op == init or op.name.startswith("arith."):
-            continue
-        if op.name in (
-            "affine.linearize_index",
-            "scf.yield",
-            "ttkernel.tile_regs_acquire",
-            "ttkernel.tile_regs_commit",
-            "ttkernel.tile_regs_wait",
-            "ttkernel.tile_regs_release",
+
+def _verify_transpose_unpack(cb, index):
+    # UnpackToDestFp32 applies to a physical CB for the entire kernel. A
+    # matmul or FPU op can produce that CB but cannot unpack it into SrcA/B.
+    for use in cb.uses:
+        name = use.owner.name
+        if name in (
+            "ttkernel.cb_wait_front",
+            "ttkernel.cb_pop_front",
+            "ttkernel.cb_reserve_back",
+            "ttkernel.cb_push_back",
+            "ttkernel.pack_tile",
+            "ttkernel.pack_tile_block",
+            "ttkernel.pack_waited_tile",
+            "ttkernel.pack_reconfig_data_format",
+            "ttkernel.init_sfpu",
+            "ttkernel.copy_tile_init",
+            "ttkernel.copy_tile",
+            "ttkernel.transpose_wh_init",
+            "ttkernel.transpose_wh_tile",
         ):
             continue
-        if op.name == "ttkernel.transpose_wh_tile" and op.operands[0] == source:
+        if use.operand_number == 1 and name in ("ttkernel.unary_op_init_common", "ttkernel.unary_bcast_init"):
             continue
-        if op.name in ("ttkernel.pack_tile", "ttkernel.pack_tile_block") and op.operands[1] == destination:
+        if use.operand_number == 2 and name in (
+            "ttkernel.binary_op_init_common",
+            "ttkernel.mm_init",
+            "ttkernel.mm_block_init",
+            "ttkernel.reduce_init",
+        ):
             continue
-        raise NotImplementedError(f"Cannot hoist Wormhole FP32 transpose initialization across {op.name}")
-    init.move_before(loop)
+        raise NotImplementedError(
+            f"Wormhole FP32 transpose requires UnpackToDestFp32 on CB {index}, incompatible with {name} operand {use.operand_number}"
+        )
 
 
-def _configure_fp32_transpose(module, ir, fp32_buffers):
+def _configure_fp32_transpose(function, ir, fp32_buffers):
     """Preserve FP32 input to transpose on the pinned TT-Lang revision."""
-    attr_name = "ttl.unpack_to_dest_fp32"
-    for function in module.body.operations:
-        transpose_buffers = set()
-        transpose_inits = []
+    transpose_buffers = set()
+    transpose_inits = []
+    arguments = []
 
-        def visit(operation, transpose_buffers=transpose_buffers, transpose_inits=transpose_inits):
-            if operation.name not in ("ttkernel.transpose_wh_tile", "ttkernel.transpose_wh_init"):
-                return ir.WalkResult.ADVANCE
+    def visit(operation):
+        if operation.name == "ttkernel.get_compile_time_arg_val":
+            arguments.append(operation.results[0])
+        elif operation.name in ("ttkernel.transpose_wh_tile", "ttkernel.transpose_wh_init"):
             index = _cb_index(operation.operands[0], ir)
             if index in fp32_buffers:
                 if operation.name == "ttkernel.transpose_wh_init":
                     transpose_inits.append(operation)
                 else:
                     transpose_buffers.add(index)
-            return ir.WalkResult.ADVANCE
+        return ir.WalkResult.ADVANCE
 
-        function.operation.walk(visit)
-        for init in transpose_inits:
-            _hoist_fp32_transpose_init(init, ir)
-        if transpose_buffers:
-            # The pinned compiler selects FP32 DST but omits the transpose input
-            # from its unpack set. The TT-Metal transpose needs both settings.
-            attrs = function.attributes
-            attrs[attr_name] = ir.DenseI32ArrayAttr.get(sorted(set(attrs[attr_name]) | transpose_buffers), module.context)
+    function.operation.walk(visit)
+    if not transpose_buffers:
+        return
+    # Distinct logical DFBs and even distinct SSA handles may share a CB.
+    for cb in arguments:
+        index = _cb_index(cb, ir)
+        if index in transpose_buffers:
+            _verify_transpose_unpack(cb, index)
+    for init in transpose_inits:
+        _hoist_fp32_transpose_init(init, ir)
+    # The pinned compiler selects FP32 DST but omits the transpose input
+    # from its unpack set. The TT-Metal transpose needs both settings.
+    attr = "ttl.unpack_to_dest_fp32"
+    unpack = set(function.attributes[attr]) | transpose_buffers
+    function.attributes[attr] = ir.DenseI32ArrayAttr.get(sorted(unpack), function.context)
 
 
 def _verify_full_fp32_matmul(module, bindings, expected_k_tiles):

@@ -43,12 +43,20 @@ production handoff does not serialize and parse the module.
 
 On the default Wormhole B0 path, the adapter runs the checks and rewrites in
 [`ttkernel_passes.py`](../ttkernel_passes.py) after TT-Lang schedules TTKernel
-operations and before EmitC lowering. The transpose pass enables full-precision
-unpack for FP32 inputs. It moves the long transpose initialization ahead of TT-Lang's tile
-and subblock loops when the input and output CBs are invariant and the loop
-only transposes and packs tiles. Repeating hardware setup in UNPACK can clear
-`SrcA_override` while MATH is still transposing the previous subblock.
-The pass leaves user loops in place.
+operations and before EmitC lowering. Before enabling FP32 transpose unpack,
+the adapter checks every use of the physical input CB in the compute kernel.
+A GEMM or FPU operation can write the transpose input. Reading that same CB
+through SrcA/B conflicts with `UnpackToDestFp32` and stops compilation.
+This also applies when the allocator reuses one physical CB for distinct
+logical DFBs.
+
+The transpose pass moves the long initialization ahead of consecutive
+TT-Lang tile and subblock loops. Each loop must be statically nonempty,
+the input and output CBs must match the common initialization, and the nest
+must contain only the transpose, its indexing, packing and synchronization.
+The pass never moves initialization across a user loop. Repeated hardware
+setup in UNPACK can clear `SrcA_override` while MATH is still transposing
+the previous subblock.
 
 When a compute stage pushes an FP32 CB and the next `init_sfpu` consumes it
 to produce BF16, the pack pass inserts `ttkernel.pack_reconfig_data_format`
