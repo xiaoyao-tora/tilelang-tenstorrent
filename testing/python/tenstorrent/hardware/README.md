@@ -14,7 +14,7 @@ environment is unavailable.
 
 Previous Wormhole B0 runs covered the cases in the table below. The shared
 GEMM tests, eight full-K GEMM workloads, revised repeated launches, six
-reduction workloads, 14 collective cases, five loop cases, two runtime cases
+reduction workloads, 14 collective cases, seven loop cases, two runtime cases
 and five communication and attention cases still await device validation.
 
 | Coverage | Passed cases |
@@ -89,10 +89,16 @@ Run with pytest-timeout enabled and record timeouts separately from mismatches.
 [Loop tests](test_loops.py) compare both outputs of a five-iteration,
 three-stage pipeline under each wait policy. The shared-state cases
 check each update and the last result after the loop with one and two
-blocks. A nested fragment case sums six distinct input tiles. All five
-cases use exact FP32 integer references, NaN-filled output tensors and a
-120-second timeout. These checks cover completion and values. They do
-not measure transfer overlap.
+blocks. A nested fragment case sums six distinct input tiles.
+
+Two additional loop cases check signed page selection and conversion of
+the loop index to an FP32 tile. The serial loop starts at 1 and the
+three-stage pipeline starts at −1. Each stores five separate output tiles.
+Distinct row and column values identify the pages selected by
+`(2 - k) % 3` and `(k - 2) // 3 + 1` before adding `float(k)`.
+All seven cases use exact FP32 integer references, NaN-filled outputs and
+a 120-second timeout. They check completion and values. Transfer overlap
+requires separate measurement.
 
 [Program cache](test_program_cache.py) checks that new Tensor addresses
 reuse a TT-Metal program and a dtype change creates a new entry. The
@@ -109,7 +115,7 @@ BF16 inputs. Its temporary tolerances of 0.02 absolute and 0.03 relative
 come from the rounded CPU reference at seed 17. Keep the measured error
 and any row reduction fallback warnings separate for each architecture.
 
-Run the 55 default cases covering TTNN tensor transfers, single-core
+Run the 57 default cases covering TTNN tensor transfers, single-core
 correctness, shared and full-K GEMM, repeated launches, reduction workloads,
 collectives, loops, runtime checks and attention.
 
