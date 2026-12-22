@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 from tvm import tirx
 
+from .pipeline import emit_transfer_window
 from .resources import ResourceResolutionError, stream_selector
 
 
@@ -123,7 +124,13 @@ class TTLStatementEmitterMixin:
             self.emit_sblock(statement)
             return
         if isinstance(statement, tirx.For):
-            self.emit_for(statement)
+            if "tt.pipeline_stages" in statement.annotations:
+                with self.scalar.pipeline_indices(statement):
+                    if self.function.attrs["tt.kernel_slot"] == "ncrisc" and emit_transfer_window(self, statement):
+                        return
+                    self.emit_for(statement, rebase=int(statement.min) < 0)
+            else:
+                self.emit_for(statement)
             return
         if isinstance(statement, tirx.IfThenElse):
             self.emit_if(statement)
@@ -288,8 +295,10 @@ class TTLStatementEmitterMixin:
         self.next_private_cb += 1
         return cb
 
-    def emit_for(self, statement) -> None:
-        lower = self.scalar.emit(statement.min)
+    def emit_for(self, statement, *, rebase=False) -> None:
+        # The pinned compiler lowers SCF indices to size_t. Never use a
+        # negative starting index as the unsigned loop counter.
+        lower = self.scalar.index_constant(0) if rebase else self.scalar.emit(statement.min)
         upper = self.bindings.arith.addi(lower, self.scalar.emit(statement.extent))
         step = self.scalar.index_constant(1)
         carried_bindings = self._loop_carried_bindings(statement.body)
@@ -315,7 +324,10 @@ class TTLStatementEmitterMixin:
         outer_values = set(self.values)
         try:
             with self._isolated_transient_state(), self.bindings.ir.InsertionPoint(operation.body):
-                self.scalar_values[statement.loop_var] = operation.induction_variable
+                index = operation.induction_variable
+                if rebase:
+                    index = self.bindings.arith.addi(index, self.scalar.emit(statement.min))
+                self.scalar_values[statement.loop_var] = index
                 for (name, identifier), initial, cb in zip(carried_bindings, carried, state_cbs, strict=True):
                     value = self.bindings.ttl.cb_wait(initial.type, cb)
                     getattr(self, name)[identifier] = self.bindings.ttl.attach_cb(initial.type, value, cb)

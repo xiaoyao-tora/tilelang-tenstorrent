@@ -1,0 +1,145 @@
+"""A delayed window reads ahead and drains old outputs without reusing a live CB."""
+
+import importlib.util
+import operator
+from pathlib import Path
+import re
+
+import pytest
+from tilelang import tvm
+from tilelang.tenstorrent import codegen, language as T, lower_tenstorrent_ir
+from tilelang.tenstorrent.ttl_codegen.bindings import TTLANG_REVISION
+
+from testing.python.tenstorrent._support.loop_cases import make_pipeline
+from testing.python.tenstorrent.hardware.utils import compile_kernel
+
+
+def _index(value, iv=None, iteration=0):
+    if iv is not None and value == iv:
+        return iteration
+    op = value.owner
+    if op.name == "arith.constant":
+        return int(op.attributes["value"])
+    if op.name in ("arith.floordivsi", "arith.remsi"):
+        lhs, rhs = (_index(arg, iv, iteration) for arg in op.operands)
+        assert lhs >= 0 and rhs > 0, "the generated size_t operation must preserve signed TIR semantics"
+        return lhs // rhs if op.name == "arith.floordivsi" else lhs % rhs
+    arithmetic = {"arith.addi": operator.add, "arith.subi": operator.sub, "arith.muli": operator.mul}
+    return arithmetic[op.name](*(_index(arg, iv, iteration) for arg in op.operands))
+
+
+def _check_phase(loop, reads, writes):
+    begin, end, step = map(_index, loop.operands)
+    assert begin >= 0 and step == 1 and end - begin == max(len(reads), len(writes))
+    ops = [op.operation for op in loop.body.operations]
+    copies = [op for op in ops if op.name == "ttl.copy"]
+    assert len(copies) == sum(op.name == "ttl.wait" for op in ops) == 2 * (bool(reads) + bool(writes))
+    streams = set()
+    for copy in copies:
+        load = copy.operands[0].owner.name == "ttl.tensor_slice"
+        tensor, cb = copy.operands if load else reversed(list(copy.operands))
+        assert cb.owner.name == "ttl.bind_cb" and cb not in streams
+        streams.add(cb)
+        # Each transfer owns a unique CB acquisition and completion in the same phase.
+        acquire, release = ("ttl.cb_reserve", "ttl.cb_push") if load else ("ttl.cb_wait", "ttl.cb_pop")
+        (first,) = [i for i, op in enumerate(ops) if op.name == acquire and op.operands[0] == cb]
+        (last,) = [i for i, op in enumerate(ops) if op.name == release and op.operands[0] == cb]
+        (wait,) = [i for i, op in enumerate(ops) if op.name == "ttl.wait" and op.operands[0] == copy.result]
+        assert first < ops.index(copy) < wait < last
+        # The scalar indices are affine in these fixtures. Check both ends
+        # of every phase, including the final write after the last load.
+        expected = reads if load else writes
+        offset = tensor.owner.operands[1]
+        assert _index(offset, loop.induction_variable, begin) == expected[0]
+        assert _index(offset, loop.induction_variable, end - 1) == expected[-1]
+
+
+def _check_barriers(kernel, delayed):
+    # The pinned compiler may coalesce barriers of the same direction.
+    path = next(path for path, _ in kernel.adapter.compiled_kernel.kernel_paths if "ncrisc" in str(path))
+    events = re.findall(r"\.(async_read_barrier|async_write_barrier|async_read|async_write|push_back|pop_front)\(", Path(path).read_text())
+    pending = set()
+    for event in events:
+        if event in ("async_read", "async_write"):
+            pending.add(event)
+        elif event.endswith("_barrier"):
+            pending.remove(event.removesuffix("_barrier"))
+        else:
+            assert ("async_read" if event == "push_back" else "async_write") not in pending
+    assert not pending
+    assert events.count("push_back") == events.count("async_read") > 0
+    assert events.count("pop_front") == events.count("async_write") > 0
+    # In the steady phase at least one output issues before the read fence.
+    assert any(a == "async_read" and b == "async_write" for a, b in zip(events, events[1:])) == delayed
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("policy", ["delayed", "conservative"])
+@pytest.mark.parametrize("stages,extent,start", [(1, 5, 0), (8, 1, 0), (8, 3, 4), (3, 5, -2), (3, 5, 0), (32, 1024, 0)])
+def test_pipeline_wait_schedule(arch, policy, stages, extent, start, monkeypatch):
+    if importlib.util.find_spec("ttl") is None:
+        pytest.skip(f"requires pinned TT-Lang compiler {TTLANG_REVISION}")
+    program = make_pipeline(policy, stages, extent, start)
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    artifact = codegen.build_ttl_without_compile(device, target)
+    lag = min(stages, extent) - 1 if policy == "delayed" else 0
+    with artifact.context:
+        assert artifact.operation.verify()
+        ncrisc = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
+        loops = [op for op in ncrisc.body.blocks[0].operations if op.operation.name == "scf.for"]
+        phases = [(range(lag, extent), range(extent - lag))]
+        if lag:
+            phases.insert(0, (range(lag), ()))
+            phases.append(((), range(extent - lag, extent)))
+        for loop, (reads, writes) in zip(loops, phases, strict=True):
+            _check_phase(loop, reads, writes)
+
+    if importlib.util.find_spec("ttnn") is None:
+        pytest.skip("public TTNN JIT requires the ttnn package")
+    monkeypatch.setenv("TTLANG_COMPILE_ONLY", "1")
+    monkeypatch.setenv("TILELANG_DISABLE_CACHE", "1")
+    _check_barriers(compile_kernel(program, arch), bool(lag))
+
+
+@pytest.mark.parametrize("policy", ["delayed", "conservative"])
+def test_negative_index_division_and_ordered_writes(policy):
+    if importlib.util.find_spec("ttl") is None:
+        pytest.skip(f"requires pinned TT-Lang compiler {TTLANG_REVISION}")
+
+    @T.prim_func
+    def program(A: T.Tensor((96, 32), "float32"), C: T.Tensor((160, 32), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 32), "float32")
+            b = T.alloc_shared((32, 32), "float32")
+            for k in T.Pipelined(-2, 3, num_stages=3, annotations={"tt.pipeline_wait_policy": policy}):
+                T.copy(A[(k % 3) * 32 : (k % 3 + 1) * 32, :], a)
+                T.copy(A[(k // 3 + 1) * 32 : (k // 3 + 2) * 32, :], b)
+                T.copy(a, C[(k + 2) * 32 : (k + 3) * 32, :])
+                T.copy(b, C[(k + 2) * 32 : (k + 3) * 32, :])
+
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    artifact = codegen.build_ttl_without_compile(device, target)
+    reads, writes = [], []
+    with artifact.context:
+        ncrisc = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
+        loops = [op for op in ncrisc.body.blocks[0].operations if op.operation.name == "scf.for"]
+        for loop in loops:
+            begin, end, step = map(_index, loop.operands)
+            for iteration in range(begin, end, step):
+                pending = None
+                for child in loop.body.operations:
+                    op = child.operation
+                    if op.name == "ttl.copy":
+                        if op.operands[0].owner.name == "ttl.tensor_slice":
+                            reads.append(_index(op.operands[0].owner.operands[1], loop.induction_variable, iteration))
+                        else:
+                            assert pending is None, "same-output writes must be serialized"
+                            writes.append(_index(op.operands[1].owner.operands[1], loop.induction_variable, iteration))
+                            pending = op.result
+                    elif op.name == "ttl.wait" and pending is not None and op.operands[0] == pending:
+                        pending = None
+                assert pending is None
+    assert reads == [page for k in range(-2, 3) for page in (k % 3, k // 3 + 1)]
+    assert writes == [page for page in range(5) for _ in range(2)]

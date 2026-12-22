@@ -4603,7 +4603,11 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   struct EventContext {
     int64_t multiplicity;
     size_t loop;
+    int64_t pipeline_depth{0};
   };
+  // All slots of the same bounded pipeline must use the same window,
+  // independent of any extra capacity supplied by the user.
+  std::tuple<int64_t, int64_t, int64_t, std::string> pipeline_contract{};
   std::vector<EventContext> event_contexts;
   std::vector<size_t> loop_parents{0};
   auto check_multiplicity = [](const LocalKey &key, const char *operation,
@@ -4673,10 +4677,43 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               loop_parents.push_back(current_loop);
               current_loop = loop_parents.size() - 1;
             }
+            size_t first = event_contexts.size();
             collect_calls(
                 loop->body, calls, current_loop, core_x, core_y, bindings,
                 CheckedProduct(multiplier, extent,
                                "Device operation dynamic multiplicity"));
+            if (loop->annotations.count(kPipelineStagesAttr) ||
+                loop->annotations.count("tt.pipeline_wait_policy")) {
+              auto stages = loop->annotations.Get(kPipelineStagesAttr);
+              auto policy = loop->annotations.Get("tt.pipeline_wait_policy");
+              Check(loop->kind == ForKind::kSerial && !loop->thread_binding &&
+                        stages.has_value() && policy.has_value() &&
+                        loop->annotations.size() == 2,
+                    "pipeline loop requires stages and a wait policy");
+              auto count = stages.value().as<int64_t>();
+              auto mode = policy.value().as<ffi::String>();
+              Check(count && count.value() >= 1 && count.value() <= 32 &&
+                        extent >= 1 && extent <= 1024,
+                    "pipeline loop requires stages in [1,32] and extent in "
+                    "[1,1024]");
+              Check(mode && (mode.value() == "delayed" ||
+                             mode.value() == "conservative"),
+                    "invalid pipeline wait policy");
+              auto contract = std::make_tuple(
+                  count.value(), extent,
+                  RequireStaticInteger(loop->min, "pipeline minimum"),
+                  std::string(mode.value()));
+              Check(!std::get<0>(pipeline_contract) ||
+                        pipeline_contract == contract,
+                    "pipeline loop contracts disagree across slots");
+              pipeline_contract = contract;
+              for (size_t i = first; i < event_contexts.size(); ++i) {
+                Check(!event_contexts[i].pipeline_depth,
+                      "nested pipeline loops are unsupported");
+                event_contexts[i].pipeline_depth =
+                    std::min(count.value(), extent);
+              }
+            }
           }
         } else if (const auto *branch = stmt.as<IfThenElseNode>()) {
           CoreCoordinateSubstituter bind_core(core_x, core_y);
@@ -5343,7 +5380,15 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               continue;
             int64_t resource = RequireStaticInteger(
                 call->args[0], "reserved DFB transaction identity");
-            int64_t count = event_contexts[first_event + index].multiplicity;
+            const auto &context = event_contexts[first_event + index];
+            if (context.pipeline_depth) {
+              Check(dfb_table.count(resource) &&
+                        RequireStaticInteger(
+                            dfb_table.at(resource)->block_count,
+                            "pipeline capacity") >= context.pipeline_depth,
+                    "DFB capacity insufficient for pipeline depth");
+            }
+            int64_t count = context.multiplicity;
             Check(block_reservations[resource] <=
                       std::numeric_limits<int64_t>::max() - count,
                   "Device DFB transaction count overflows");
@@ -6312,6 +6357,26 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       check_multiplicity(key, "release",
                          event_contexts[release_events.at(key)].multiplicity,
                          event_contexts[reserve_events.at(key)].multiplicity);
+  }
+  // Check pipeline membership after verifying the lexical lifecycle. A
+  // missing wait or release must keep its own diagnostic.
+  if (std::get<0>(pipeline_contract)) {
+    for (const auto &[key, reservation] : reserve_events) {
+      int64_t depth = event_contexts[reservation].pipeline_depth;
+      auto same_window = [&](int64_t event) {
+        Check(event_contexts[event].pipeline_depth == depth,
+              "DFB operations disagree on pipeline membership");
+      };
+      same_window(producer_events.at(key));
+      same_window(release_events.at(key));
+      if (auto found = wait_events.find(key); found != wait_events.end())
+        for (int64_t event : found->second)
+          same_window(event);
+      if (auto found = copy_issues.find(key); found != copy_issues.end()) {
+        same_window(found->second.first);
+        same_window(copy_completions.at(key));
+      }
+    }
   }
   VerifyCurrentL1Budget(mod, dfb_table, resource_cores, storage);
   compute_values.Finish();

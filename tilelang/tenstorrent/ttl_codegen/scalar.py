@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from tvm import tirx
+from contextlib import contextmanager
+
+from tvm import arith as tvm_arith, ir, tirx
 
 
 class ScalarEmitter:
@@ -10,6 +12,35 @@ class ScalarEmitter:
         self.function = function_emitter
         self.bindings = function_emitter.bindings
         self.context = function_emitter.context
+        self._bounds = None
+
+    @contextmanager
+    def pipeline_indices(self, loop):
+        previous = self._bounds
+        try:
+            self._bounds = tvm_arith.Analyzer()
+            self._bounds.bind(loop.loop_var, ir.Range.from_min_extent(loop.min, loop.extent))
+            yield
+        finally:
+            self._bounds = previous
+
+    def _pipeline_division(self, expression, operation):
+        # TT-Lang lowers index division and remainder to size_t. Add a
+        # multiple of d so even the smallest dividend is nonnegative.
+        bounds = self._bounds.const_int_bound(expression.a)
+        if not isinstance(expression.b, tirx.IntImm) or int(expression.b) <= 0:
+            raise NotImplementedError("pipeline indexing requires a positive static divisor")
+        divisor = int(expression.b)
+        bias = max(0, -(bounds.min_value // divisor))
+        if bounds.max_value + bias * divisor >= 1 << 32:
+            raise NotImplementedError("pipeline division exceeds the device index range")
+        numerator = self.emit(expression.a)
+        if bias:
+            numerator = self.bindings.arith.addi(numerator, self.index_constant(bias * divisor))
+        result = operation(numerator, self.index_constant(divisor))
+        if bias and isinstance(expression, tirx.FloorDiv):
+            result = self.bindings.arith.subi(result, self.index_constant(bias))
+        return result
 
     def index_constant(self, value: int):
         return self.bindings.arith.ConstantOp(self.bindings.ir.IndexType.get(self.context), int(value)).result
@@ -48,6 +79,8 @@ class ScalarEmitter:
         }
         operation = binary.get(type(expression))
         if operation is not None:
+            if self._bounds is not None and isinstance(expression, (tirx.FloorDiv, tirx.FloorMod)):
+                return self._pipeline_division(expression, operation)
             return operation(self.emit(expression.a), self.emit(expression.b))
         predicates = {
             tirx.EQ: arith.CmpIPredicate.eq,

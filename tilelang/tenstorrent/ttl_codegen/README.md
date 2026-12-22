@@ -19,6 +19,18 @@ PipeNet record regions. Resource aliases and inline kinded references are
 resolved from the current Device body. The emitter uses descriptor families
 for typed lookup.
 
+Device pipeline loops retain `tt.pipeline_stages` and
+`tt.pipeline_wait_policy`. For N iterations and S stages, the delayed
+NCRISC schedule reads D-1 iterations ahead, where D is the smaller of N
+and S. It primes the input CBs, issues independent reads and older output
+writes before fencing them, then drains the remaining outputs. Each read
+completes before publication and each write completes before release.
+A CB has at most one outstanding copy because the next reserve needs an
+advanced write pointer. Repeated writes to the same Tensor stay ordered.
+Conservative, single-stage and one-direction transfers keep one loop.
+This scheduling test establishes issue order only. Device overlap and
+throughput still need measurement.
+
 For a Core-affine DFB ID, the emitter guards each reachable static binding
 over the verified Core domain. Each branch contains a complete load, receive
 or gather-copy transaction. The CB operands trace directly to `ttl.bind_cb`

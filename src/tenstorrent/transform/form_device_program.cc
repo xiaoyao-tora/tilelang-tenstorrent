@@ -1044,6 +1044,13 @@ private:
   }
 
   void AppendStructuredLoop(const For &source, StructuredSlotScope scope) {
+    // A pipeline owns a lexical loop in each participating slot. Keep the
+    // requested stages separate from capacity (which may be overprovisioned).
+    ffi::Map<ffi::String, ffi::Any> annotations;
+    if (source->annotations.count("num_stages")) {
+      annotations.Set(kPipelineStagesAttr, pipeline_stages_);
+      annotations.Set("tt.pipeline_wait_policy", pipeline_wait_policy_);
+    }
     auto wrap = [&](ffi::Array<Stmt> body) -> Stmt {
       if (body.empty())
         return Evaluate(Integer(0), source->span);
@@ -1051,7 +1058,7 @@ private:
       Var variable = source->loop_var.copy_with_suffix("");
       sequence = Substitute(sequence, {{source->loop_var, variable}});
       return For(variable, source->min, source->extent, source->kind,
-                 std::move(sequence), std::nullopt, {}, source->step,
+                 std::move(sequence), std::nullopt, annotations, source->step,
                  source->span);
     };
     if (!scope.compute.empty())
