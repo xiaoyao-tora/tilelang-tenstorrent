@@ -519,10 +519,12 @@ public:
 
   GeneralDataflowPlanner(const PrimFunc &frontend,
                          const ffi::Array<TTBufferMetadata> &metadata,
+                         bool row_col_schedule,
                          TransferKeys *transfers = nullptr, int64_t x = 0,
                          int64_t y = 0,
                          TransportBufferCache *transport_buffers = nullptr)
-      : transfers_(transfers), core_x_(x), core_y_(y), frontend_(frontend),
+      : row_col_schedule_(row_col_schedule), transfers_(transfers), core_x_(x),
+        core_y_(y), frontend_(frontend),
         metadata_(IndexBufferMetadata(metadata)),
         transport_buffers_(transport_buffers),
         tensor_reads_(frontend->params.size(), false),
@@ -792,11 +794,7 @@ public:
       for (int64_t input : inputs[id])
         mark(input);
     };
-    VisitDeviceCalls(Body(transfer_), [&](const Call &typed) {
-      const CallNode *call = typed.get();
-      if (call->op.same_as(tenstorrent::dfb_to_tensor_nd()))
-        mark(*as_const_int(call->args[0]));
-    });
+    VisitTensorExports(mark);
     for (const PipeEndpoint &endpoint : endpoints_)
       mark(endpoint.dfb_id);
     for (int64_t id : observable_resources_)
@@ -847,14 +845,17 @@ public:
     unknown_accesses_.clear();
   }
 
-  void PlanImpl(const Stmt &stmt) {
+  void PlanImpl(const Stmt &stmt, ffi::Optional<Stmt> previous = std::nullopt) {
     if (++statement_count_ > 65536) {
       ThrowUnsupported(
           "structured control-flow planning exceeds 65536 statements");
     }
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
-      for (const Stmt &child : seq->seq)
-        PlanImpl(child);
+      ffi::Optional<Stmt> sibling;
+      for (const Stmt &child : seq->seq) {
+        PlanImpl(child, sibling);
+        sibling = child;
+      }
       return;
     }
     if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
@@ -921,10 +922,10 @@ public:
       collected_calls_->push_back(call);
       return;
     }
-    PlanCall(call);
+    PlanCall(call, previous);
   }
 
-  void PlanCall(Call call) {
+  void PlanCall(Call call, ffi::Optional<Stmt> previous = std::nullopt) {
     if ((IsPipeline() || transfers_) && !call->span.defined())
       call.CopyOnWrite()->span =
           RequireSourceSpan(call->span, frontend_->span, "pipeline operation");
@@ -932,7 +933,7 @@ public:
                        call->op.same_as(tenstorrent::pipe_recv()))) {
       PlanPipe(call);
     } else if (transfers_ && call->op.same_as(tenstorrent::transfer())) {
-      PlanHighLevelTransfer(call);
+      PlanHighLevelTransfer(call, previous);
     } else if (transfers_ && call->op.same_as(tenstorrent::all_gather())) {
       PlanAllGather(call);
     } else if (transfers_ && call->op.same_as(tenstorrent::all_reduce())) {
@@ -1705,6 +1706,35 @@ private:
       *body = {released};
   }
 
+  ffi::Array<Stmt> *DMStatements(const ffi::String &slot) {
+    return slot == "brisc" ? PipeStatements() : TransferStatements();
+  }
+
+  void VisitTensorExports(const std::function<void(int64_t)> &mark) const {
+    VisitDeviceCalls(Body(row_col_schedule_ ? pipe_ : transfer_),
+                     [&](const Call &call) {
+                       if (call->op.same_as(dfb_to_tensor_nd()))
+                         mark(*as_const_int(call->args[0]));
+                     });
+  }
+
+  void ExportTensor(int64_t resource, int64_t tensor, const BufferRegion &dst,
+                    const Span &span) {
+    ffi::String slot = row_col_schedule_ ? "brisc" : "ncrisc";
+    resources_[resource].consumer = slot;
+    auto *body = DMStatements(slot);
+    Wait(body, resource, span);
+    ffi::Array<PrimExpr> args{Integer(resource), Integer(tensor)};
+    for (const Range &range : dst->region) {
+      args.push_back(range->min);
+      args.push_back(range->extent);
+    }
+    body->push_back(MakeDeviceCall(dfb_to_tensor_nd(), args, span));
+    if (transfers_)
+      body->push_back(
+          MakeDeviceCall(dfb_copy_wait(), {Integer(resource)}, span));
+  }
+
   void AddReleases(ffi::Array<Stmt> *body, const ffi::String &slot) {
     AddStructuredReleases(body, slot);
   }
@@ -2333,18 +2363,7 @@ private:
       tensor_writes_[tensor] = true;
       output_id = MakeValueStorage(storage_shape, call->span,
                                    TensorBacking(tensor, Integer(0)));
-      resources_[output_id].consumer = "ncrisc";
-      Wait(TransferStatements(), output_id, call->span);
-      ffi::Array<PrimExpr> args{Integer(output_id), Integer(tensor)};
-      for (const Range &range : output->region) {
-        args.push_back(range->min);
-        args.push_back(range->extent);
-      }
-      TransferStatements()->push_back(
-          MakeDeviceCall(dfb_to_tensor_nd(), args, call->span));
-      if (transfers_)
-        TransferStatements()->push_back(
-            MakeDeviceCall(dfb_copy_wait(), {Integer(output_id)}, call->span));
+      ExportTensor(output_id, tensor, output, call->span);
     } else {
       output_id = Write(output->buffer, "trisc");
     }
@@ -2387,11 +2406,7 @@ private:
         mark(*as_const_int(call->args[2]));
       }
     });
-    VisitDeviceCalls(Body(transfer_), [&](const Call &typed) {
-      const CallNode *call = typed.get();
-      if (call->op.same_as(dfb_to_tensor_nd()))
-        mark(*as_const_int(call->args[0]));
-    });
+    VisitTensorExports(mark);
     for (const PipeEndpoint &endpoint : endpoints_)
       mark(endpoint.dfb_id);
     auto keep = [&](const Call &typed) {
@@ -2569,21 +2584,11 @@ private:
           "inferred", call->span);
       int64_t tensor = metadata->global_arg_index.value()->value;
       output_id = resources_.size();
-      resources_.push_back({output_metadata, "trisc", "ncrisc",
-                            TensorBacking(tensor, Integer(0))});
+      resources_.push_back(
+          {output_metadata, "trisc", "", TensorBacking(tensor, Integer(0))});
       resources_.back().generation = generations_[storage->data]++;
       tensor_writes_[tensor] = true;
-      Wait(TransferStatements(), output_id, call->span);
-      ffi::Array<PrimExpr> args{Integer(output_id), Integer(tensor)};
-      for (const Range &range : output->region) {
-        args.push_back(range->min);
-        args.push_back(range->extent);
-      }
-      TransferStatements()->push_back(
-          MakeDeviceCall(tenstorrent::dfb_to_tensor_nd(), args, call->span));
-      if (transfers_)
-        TransferStatements()->push_back(MakeDeviceCall(
-            tenstorrent::dfb_copy_wait(), {Integer(output_id)}, call->span));
+      ExportTensor(output_id, tensor, output, call->span);
     } else {
       ThrowMalformed("accumulator must materialize to shared DFB or Tensor");
     }
@@ -2671,7 +2676,6 @@ private:
       int64_t input = Read(copy->src, "trisc");
       int64_t output =
           Write(copy->src, "trisc", TensorBacking(tensor, Integer(0)), false);
-      resources_[output].consumer = "ncrisc";
       Wait(ComputeStatements(), input, call->span);
       Reserve(ComputeStatements(), output, call->span);
       ffi::Map<ffi::String, ffi::ObjectRef> annotations{
@@ -2687,24 +2691,36 @@ private:
           Call(DataType::Void(), tenstorrent::dfb_compute(),
                {Integer(output), Integer(input)}, annotations, call->span),
           call->span));
-      Wait(TransferStatements(), output, call->span);
-      ffi::Array<PrimExpr> args{Integer(output), Integer(tensor)};
-      for (const Range &range : destination->region) {
-        args.push_back(range->min);
-        args.push_back(range->extent);
-      }
-      TransferStatements()->push_back(
-          MakeDeviceCall(tenstorrent::dfb_to_tensor_nd(), args, call->span));
-      if (transfers_)
-        TransferStatements()->push_back(MakeDeviceCall(
-            tenstorrent::dfb_copy_wait(), {Integer(output)}, call->span));
+      ExportTensor(output, tensor, destination, call->span);
       return;
     }
     ThrowUnsupported("Copy must connect Tensor and DFB; shared Copy requires "
                      "compute legalization");
   }
 
-  void PlanHighLevelTransfer(const Call &call) {
+  // Prove the load executes on the sender in this iteration. All core
+  // planners must reach the same decision about the physical destination set.
+  bool FollowsPanelLoad(ffi::Optional<Stmt> previous, const Buffer &panel,
+                        int64_t sx, int64_t sy) const {
+    if (!previous.has_value())
+      return false;
+    Stmt stmt = previous.value();
+    if (auto branch = stmt.as<IfThenElse>()) {
+      if (!is_one(CoreProofEvaluator(sx, sy)(branch.value()->condition)))
+        return false;
+      stmt = branch.value()->then_case;
+    }
+    auto eval = stmt.as<Evaluate>();
+    if (!eval.has_value())
+      return false;
+    auto op = eval.value()->value.as<Call>();
+    if (!op.has_value() || !op.value()->op.same_as(Copy::Get()))
+      return false;
+    Copy load = Downcast<Copy>(ParseOperator(op.value()));
+    return load->src.scope() == "global" && load->dst.same_as(panel);
+  }
+
+  void PlanHighLevelTransfer(const Call &call, ffi::Optional<Stmt> previous) {
     if (call->args.size() != 10)
       ThrowMalformed("high-level transfer arity mismatch");
     int64_t sx = RequireCurrentCoreInteger(call->args[2], "transfer source x");
@@ -2733,6 +2749,38 @@ private:
                                Integer(ey)};
     ffi::Map<ffi::String, ffi::ObjectRef> annotations{
         {"tt.pipe_record", record}};
+    // A source-inclusive line broadcast can use one DM for both endpoints.
+    // Preserve other topologies' endpoint placement.
+    const bool includes_source = bx <= sx && sx < ex && by <= sy && sy < ey;
+    bool row = ey - by == 1 && ex - bx > 1;
+    bool column = ex - bx == 1 && ey - by > 1;
+    if (row_col_schedule_ && contract->value == "collective" &&
+        includes_source && (row || column)) {
+      // A boundary source can multicast to a single remote-only rectangle.
+      // When the same panel is both operands, its local definition already
+      // has the logical broadcast result on the source core.
+      BufferRegion src =
+          NormalizeToAccessRegion(call->args[0], kAccessRead).region;
+      BufferRegion dst =
+          NormalizeToAccessRegion(call->args[1], kAccessWrite).region;
+      const int axis = row ? 0 : 1;
+      const int64_t coord = row ? sx : sy;
+      if (!IsPipeline() && src->buffer.same_as(dst->buffer) &&
+          FollowsPanelLoad(previous, src->buffer, sx, sy) &&
+          (coord == record[5 + axis]->value ||
+           coord + 1 == record[7 + axis]->value)) {
+        FullRegion(src);
+        FullRegion(dst);
+        if (coord == record[5 + axis]->value)
+          record.Set(5 + axis, Integer(coord + 1));
+        else
+          record.Set(7 + axis, Integer(coord));
+        PlanLineBroadcast(call, record, source, row ? "ncrisc" : "brisc", true);
+        return;
+      }
+      PlanLineBroadcast(call, record, source, row ? "ncrisc" : "brisc");
+      return;
+    }
     if (source) {
       Call endpoint(DataType::Void(), tenstorrent::pipe_send(),
                     {call->args[0], Integer(0)}, annotations, call->span);
@@ -3064,11 +3112,7 @@ private:
                                 send ? kAccessRead : kAccessWrite)
             .region;
     FullRegion(region);
-    // Each endpoint's lexical occurrence names the same K-stage transaction.
-    // Separate source/receiver counters also handle self-delivery.
-    auto occurrence_key =
-        std::make_tuple(record[0]->value, record[1]->value, send);
-    int64_t occurrence = occurrences_[occurrence_key]++;
+    int64_t occurrence = NextOccurrence(record, send);
     // Source-inclusive delivery reuses the current source generation as the
     // private BRISC send staging transaction; its destination path creates a
     // new NCRISC-produced generation for uniform compute. Other sends retain a
@@ -3097,6 +3141,77 @@ private:
       id = Write(region->buffer, "ncrisc");
       Reserve(TransferStatements(), id, call->span);
     }
+    auto *body = send ? PipeStatements() : TransferStatements();
+    Stmt completion =
+        IssuePipeEndpoint(record, occurrence, send, id, body, call->span);
+    body->push_back(completion);
+  }
+
+  void PlanLineBroadcast(const Call &call, const ffi::Array<Integer> &record,
+                         bool source, const ffi::String &slot,
+                         bool reuse_local = false) {
+    // On a loopback core, retain the send generation before defining the
+    // receive generation: src and dst may refer to the same logical buffer.
+    auto *body = DMStatements(slot);
+    int64_t payload = -1;
+    if (source) {
+      BufferRegion src =
+          NormalizeToAccessRegion(call->args[0], kAccessRead).region;
+      FullRegion(src);
+      auto current = current_.find(src->buffer->data);
+      if (current == current_.end())
+        ThrowMalformed("line broadcast has no current source generation");
+      if (!tensor_load_args_.count(current->second) ||
+          !resources_[current->second].consumer.empty())
+        ThrowUnsupported("row_col line broadcast requires an unconsumed "
+                         "Tensor-loaded source panel");
+      if (slot == "brisc")
+        MoveTensorLoadToPipe(current->second);
+      if (reuse_local) {
+        payload = current->second;
+        // Defer publication of this reservation until its multicast completes.
+        auto eval = Downcast<Evaluate>(body->back());
+        Call wait = Downcast<Call>(eval->value);
+        ICHECK(wait->op.same_as(dfb_copy_wait()) &&
+               is_const_int(wait->args[0], payload));
+        wait.CopyOnWrite()->annotations.Set("tt.forward_reserved", Integer(1));
+        body->Set(body->size() - 1, Evaluate(wait, eval->span));
+        Stmt completion =
+            IssuePipeEndpoint(record, NextOccurrence(record, true), true,
+                              payload, body, call->span);
+        body->push_back(completion);
+        return;
+      }
+      payload = Read(src->buffer, slot);
+    }
+    BufferRegion dst =
+        NormalizeToAccessRegion(call->args[1], kAccessWrite).region;
+    FullRegion(dst);
+    int64_t received = Write(dst->buffer, slot);
+    Reserve(body, received, call->span);
+    Stmt recv_wait = IssuePipeEndpoint(record, NextOccurrence(record, false),
+                                       false, received, body, call->span);
+    if (source) {
+      Wait(body, payload, call->span);
+      Stmt send_wait = IssuePipeEndpoint(record, NextOccurrence(record, true),
+                                         true, payload, body, call->span);
+      body->push_back(send_wait);
+    }
+    // The receive must be posted before sending, but waiting for it before
+    // issuing the send would deadlock on the local loopback.
+    body->push_back(recv_wait);
+  }
+
+  int64_t NextOccurrence(const ffi::Array<Integer> &record, bool send) {
+    return occurrences_[std::make_tuple(record[0]->value, record[1]->value,
+                                        send)]++;
+  }
+
+  Stmt IssuePipeEndpoint(const ffi::Array<Integer> &record, int64_t occurrence,
+                         bool send, int64_t id, ffi::Array<Stmt> *body,
+                         const Span &span) {
+    // Separate counters keep the occurrence of a loopback send and receive
+    // aligned.
     int64_t bx = send ? record[5]->value : core_x_;
     int64_t by = send ? record[6]->value : core_y_;
     int64_t ex = send ? record[7]->value : core_x_ + 1;
@@ -3127,21 +3242,18 @@ private:
         if (found != transfers_->end() && found->second != transfer)
           ThrowMalformed("communication transfer identity is not stable");
         (*transfers_)[key] = transfer;
-        // BRISC owns source work and NCRISC owns destination work. Neither
-        // endpoint forwards one generation to multiple consumer slots.
-        endpoints_.push_back({transfer, occurrence, record, x, y, id, send,
-                              false, 1, call->span});
+        endpoints_.push_back(
+            {transfer, occurrence, record, x, y, id, send, false, 1, span});
       }
     }
     int64_t site = record[0]->value, record_index = record[1]->value;
-    auto *body = send ? PipeStatements() : TransferStatements();
     body->push_back(MakeCommunicationDeviceCall(
         send ? tenstorrent::dfb_pipe_send_record()
              : tenstorrent::dfb_pipe_recv_record(),
-        {Integer(site), Integer(record_index), Integer(id)}, site, call->span));
-    body->push_back(MakeCommunicationDeviceCall(
+        {Integer(site), Integer(record_index), Integer(id)}, site, span));
+    return MakeCommunicationDeviceCall(
         tenstorrent::dfb_pipe_wait_record(),
-        {Integer(site), Integer(record_index), Integer(id)}, site, call->span));
+        {Integer(site), Integer(record_index), Integer(id)}, site, span);
   }
 
   std::vector<Call> *collected_calls_{nullptr};
@@ -3171,6 +3283,7 @@ private:
   int64_t generated_collective_buffers_{0};
   std::unordered_set<int64_t> observable_resources_;
   bool has_producer_forwarding_{false};
+  bool row_col_schedule_;
   TransportBufferCache *transport_buffers_{nullptr};
   TransportBufferCache local_transport_buffers_;
   std::unordered_map<int64_t, ffi::Array<PrimExpr>> tensor_load_args_;
@@ -4100,6 +4213,7 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
       std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
   std::map<RecordTransferKey, bool> record_sends;
   std::set<RecordTransferKey> record_receives;
+  std::set<StorageLocalKey> reserved_for_send;
 
   auto add_edge = [&](int64_t source, int64_t destination) {
     if (source != destination)
@@ -4151,8 +4265,12 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
           int64_t resource = static_arg(call, 0);
           copy_completions[key(resource)] = event;
           auto issue = copy_issues.find(key(resource));
-          if (issue != copy_issues.end() && issue->second.second)
-            result.producers[key(resource)] = event;
+          if (issue != copy_issues.end() && issue->second.second) {
+            if (call->annotations.count("tt.forward_reserved"))
+              reserved_for_send.insert(key(resource));
+            else
+              result.producers[key(resource)] = event;
+          }
         } else if (call->op.same_as(tenstorrent::dfb_compute())) {
           result.producers[key(static_arg(call, 0))] = event;
         } else if (call->op.same_as(tenstorrent::accumulator_materialize()) ||
@@ -4198,7 +4316,10 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
             const DFBDescriptor &descriptor = descriptors.at(resource);
             bool forwarding = slot == descriptor->producer_slot &&
                               descriptor->tensor_backing.has_value();
-            record_sends[transfer_key] = forwarding;
+            // Different cores can feed this same logical stream from
+            // either a Tensor or a Pipe. Use the local reservation protocol.
+            record_sends[transfer_key] =
+                forwarding || reserved_for_send.count(key(resource));
           } else {
             record_receives.insert(transfer_key);
           }
@@ -4209,9 +4330,11 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
           RecordTransferKey transfer_key{core_body.x, core_body.y, pipe_net,
                                          record, resource};
           auto sent = record_sends.find(transfer_key);
-          if (sent != record_sends.end() && sent->second)
+          if (sent != record_sends.end() && sent->second) {
+            if (reserved_for_send.erase(key(resource)))
+              result.producers[key(resource)] = event;
             forwarding_completions[key(resource)].push_back(event);
-          else if (record_receives.count(transfer_key))
+          } else if (record_receives.count(transfer_key))
             result.producers[key(resource)] = event;
         }
       }
@@ -4492,6 +4615,15 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
                               const Stmt &kernel_body, const Var &core_x_var,
                               const Var &core_y_var,
                               const ffi::Array<TTBufferMetadata> &metadata) {
+  auto schedule =
+      frontend->GetAttr<ffi::String>("tt.dm_schedule").value_or("endpoint");
+  if (schedule != "endpoint" && schedule != "row_col")
+    ThrowMalformed("tt.dm_schedule must be endpoint or row_col");
+  auto accumulation =
+      frontend->GetAttr<ffi::String>(kGemmAccumulationAttr).value_or("default");
+  if (accumulation != "default" && accumulation != "dst")
+    ThrowMalformed("tt.gemm_accumulation must be default or dst");
+  const bool row_col_schedule = schedule == "row_col";
   ffi::Map<GlobalVar, BaseFunc> functions;
   ffi::Array<ffi::String> order;
   std::array<std::vector<DeviceCoreBody>, 3> shared_bodies;
@@ -4526,14 +4658,17 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
   TransportBufferCache transport_buffers;
   for (int64_t index = 0; index < gx * gy; ++index) {
     int64_t x = index / gy, y = index % gy;
-    GeneralDataflowPlanner planner(frontend, metadata, &transfer_keys, x, y,
-                                   &transport_buffers);
+    GeneralDataflowPlanner planner(frontend, metadata, row_col_schedule,
+                                   &transfer_keys, x, y, &transport_buffers);
     std::vector<For> independent_loops =
         FindIndependentLoops(symbolic_kernel_body);
     planner.Plan(IndependentLoopBody(independent_loops, symbolic_kernel_body));
     planner.EliminateDeadWrites();
     planner.FinalizeMulticore();
     if (planner.IsPipeline()) {
+      if (accumulation == "dst")
+        ThrowUnsupported(
+            "tt.gemm_accumulation=dst requires T.serial, not T.Pipelined");
       if (pipeline_extent &&
           (pipeline_extent != planner.PipelineExtent() ||
            pipeline_stages != planner.PipelineStages() ||
@@ -4899,19 +5034,23 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
         compute ? ffi::Optional<Integer>(std::nullopt)
                 : ffi::Optional<Integer>(Integer(slot == "ncrisc" ? 0 : 1)),
         tensor_indices,
-        compute            ? "general"
-        : slot == "ncrisc" ? "tensor_io"
-                           : "transport",
+        compute || row_col_schedule ? "general"
+        : slot == "ncrisc"          ? "tensor_io"
+                                    : "transport",
         slot_body);
     ffi::String symbol = operation + "_" + slot;
     functions.Set(GlobalVar(symbol), func);
     order.push_back(symbol);
   }
   ffi::Array<ffi::String> tensor_effects;
-  for (int effect : effects)
+  for (int effect : effects) {
+    if (row_col_schedule && effect == 3)
+      ThrowUnsupported("row_col requires separate input and output Tensors; "
+                       "inout access needs cross-slot memory ordering");
     tensor_effects.push_back(effect == 3   ? "inout"
                              : effect == 2 ? "output"
                                            : "input");
+  }
   auto tensors = BuildTensorTable(frontend, metadata, tensor_effects, true);
   ffi::Map<ffi::String, ffi::Any> attrs{
       {"tt.ir_stage", ffi::String("device")},
@@ -4923,6 +5062,10 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
       {kDFBStorageGroupsAttr, stream_plan.descriptors},
       {"tt.transport_table", pipes},
       {kKernelOrderAttr, order}};
+  if (row_col_schedule)
+    attrs.Set("tt.dm_schedule", schedule);
+  if (accumulation == "dst")
+    attrs.Set(kGemmAccumulationAttr, accumulation);
   if (!accumulators.empty())
     attrs.Set(kAccumulatorTableAttr, accumulators);
   if (!compute_values.empty())

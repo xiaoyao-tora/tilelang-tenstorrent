@@ -14,6 +14,7 @@ from typing import Any
 from tilelang import tvm
 
 from ..contracts import PrecisionPolicy, TTLANG_REFERENCE_COMMIT
+from .dst import DstGemm, analyze_dst_gemm
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +40,22 @@ class TTLModuleMetadata:
     dependency_revisions: tuple[tuple[str, str], ...]
     source_map_summary: tuple[tuple[str, str, int, int], ...]
     build_digest: str
+    dst_gemm: DstGemm | None = None
     full_fp32_k_tiles: int | None = None
+
+    def validate_precision_policy(self) -> None:
+        """Reject unprovable hard requirements before loading TT-Lang."""
+        if self.dst_gemm is not None:
+            if self.full_fp32_k_tiles is not None:
+                raise ValueError("Explicit DST GEMM and ordinary full-K matmul plans are mutually exclusive")
+            return
+        if self.target_arch == "wormhole_b0" and self.full_fp32_k_tiles is not None:
+            return
+        if any(policy.matmul_full_fp32 == "required" for policy in self.precision_policy):
+            raise NotImplementedError(
+                "matmul_full_fp32=required needs a TT-Lang hard-require API and "
+                "resolved-schedule query; the current boolean is only a preference"
+            )
 
 
 def _static_int(value: Any, name: str) -> int:
@@ -70,6 +86,7 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
     )
     precision = []
     source_map = []
+    dst_gemm = analyze_dst_gemm(device_mod)
     full_fp32_k_tiles = None
     for function in device_mod.functions.values():
         span = function.span
@@ -93,7 +110,12 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
         )
         # Each core executes the same compute function with its own local K extent.
         # The adapter verifies that the resolved matmul covers that entire extent.
-        if target_arch == "wormhole_b0" and precision[-1].matmul_full_fp32 == "required" and len(requirements.accumulators) == 1:
+        if (
+            dst_gemm is None
+            and target_arch == "wormhole_b0"
+            and precision[-1].matmul_full_fp32 == "required"
+            and len(requirements.accumulators) == 1
+        ):
             (accumulator,) = requirements.accumulators
             dtypes = (accumulator.input_dtype, accumulator.accumulation_dtype, accumulator.output_dtype)
             if all(str(dtype) == "float32" for dtype in dtypes):
@@ -114,6 +136,7 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
         dependency_revisions=(("tt-lang", TTLANG_REFERENCE_COMMIT),),
         source_map_summary=tuple(sorted(source_map)),
         build_digest=build_digest,
+        dst_gemm=dst_gemm,
         full_fp32_k_tiles=full_fp32_k_tiles,
     )
 
@@ -128,6 +151,8 @@ def _codegen_build_digest() -> str:
         "artifact.py",
         "attributes.py",
         "bindings.py",
+        "dst.py",
+        "verify_dst.py",
         "expression.py",
         "function.py",
         "module.py",

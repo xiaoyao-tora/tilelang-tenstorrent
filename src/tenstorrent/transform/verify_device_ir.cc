@@ -4087,6 +4087,142 @@ void VerifyMulticoreProgram(const IRModule &mod, const TensorTable &tensors,
   }
 }
 
+// A Device loop can summarize many occurrences in one verifier event.
+// Match their FIFO ranges without enumerating runtime iterations.
+struct PipeScheduleEvent {
+  int64_t event;
+  int64_t count;
+};
+
+void AddPipeScheduleEdges(const std::vector<PipeScheduleEvent> &before,
+                          const std::vector<PipeScheduleEvent> &after,
+                          std::vector<std::vector<int64_t>> *successors) {
+  size_t i = 0, j = 0;
+  int64_t used_before = 0, used_after = 0;
+  while (i < before.size() && j < after.size()) {
+    (*successors)[before[i].event].push_back(after[j].event);
+    int64_t matched =
+        std::min(before[i].count - used_before, after[j].count - used_after);
+    used_before += matched;
+    used_after += matched;
+    if (used_before == before[i].count) {
+      ++i;
+      used_before = 0;
+    }
+    if (used_after == after[j].count) {
+      ++j;
+      used_after = 0;
+    }
+  }
+  Check(i == before.size() && j == after.size(),
+        "Pipe record send/receive multiplicity disagrees");
+}
+
+// Only this complete TRISC transaction may hold DST across a K reduction.
+// The general verifier below also checks resource identities, DFB lifetimes
+// and the total K contribution on each Core.
+void VerifyDstReduction(const Stmt &body) {
+  auto is_call = [](const Stmt &stmt, const Op &op) {
+    const auto *eval = stmt.as<EvaluateNode>();
+    const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+    return call && call->op.same_as(op);
+  };
+  const auto *outer = body.as<SeqStmtNode>();
+  Check(outer && outer->seq.size() == 4 &&
+            is_call(outer->seq[0], accumulator_init()) &&
+            is_call(outer->seq[2], dfb_reserve()) &&
+            is_call(outer->seq[3], accumulator_materialize()),
+        "tt.gemm_accumulation=dst requires one zero initialization, a serial "
+        "K loop and one final output without intermediate consumers");
+  const auto *loop = outer->seq[1].as<ForNode>();
+  Check(loop && loop->kind == ForKind::kSerial && loop->annotations.empty() &&
+            as_const_int(loop->min) && as_const_int(loop->extent) &&
+            *as_const_int(loop->extent) > 0,
+        "tt.gemm_accumulation=dst requires a positive static serial K loop");
+  const auto *stage = loop->body.as<SeqStmtNode>();
+  Check(stage && stage->seq.size() == 5 && is_call(stage->seq[0], dfb_wait()) &&
+            is_call(stage->seq[1], dfb_wait()) &&
+            is_call(stage->seq[2], gemm_update()) &&
+            is_call(stage->seq[3], dfb_release()) &&
+            is_call(stage->seq[4], dfb_release()),
+        "tt.gemm_accumulation=dst requires exactly one GEMM update from "
+        "two DFB panels per K stage");
+}
+
+// Subtract only after proving the extent fits, so a malformed start cannot
+// overflow an end-coordinate calculation.
+bool IsTensorSliceInBounds(int64_t start, int64_t extent, int64_t dimension) {
+  return start >= 0 && extent > 0 && extent <= dimension &&
+         start <= dimension - extent;
+}
+
+// A resident reduction owns a disjoint, complete output block on each Core.
+// Match materializations to stores independently of slot visitation order.
+class DstOutputs {
+public:
+  void Materialize(CoreKey core, int64_t resource) {
+    Check(materialized_.emplace(core, resource).second,
+          "DST GEMM requires a single materialization per Core");
+  }
+
+  void Store(CoreKey core, int64_t resource, const TensorDescriptor &tensor,
+             const Call &call, const DFBDescriptor &dfb, int64_t count) {
+    Check(count == 1 && stored_.emplace(core, resource).second,
+          "DST GEMM requires a single output write per Core");
+    const size_t rank = tensor->shape.size();
+    Check(rank >= 2 && call->args.size() == 2 + 2 * rank &&
+              dfb->block_shape_in_tiles.size() == 2,
+          "DST GEMM requires a rank-2 output block");
+    std::vector<int64_t> origin{tensor->global_arg_index};
+    // collect_calls has substituted this Core's coordinates into every axis.
+    for (size_t axis = 0; axis < rank; ++axis) {
+      int64_t start = RequireStaticInteger(call->args[2 + 2 * axis],
+                                           "DST GEMM output start");
+      int64_t extent = RequireStaticInteger(call->args[3 + 2 * axis],
+                                            "DST GEMM output extent");
+      int64_t dimension = RequireStaticInteger(tensor->shape[axis],
+                                               "DST GEMM output dimension");
+      Check(IsTensorSliceInBounds(start, extent, dimension),
+            "DST GEMM output region exceeds Tensor bounds on axis " +
+                std::to_string(axis) + " at Core (" +
+                std::to_string(core.first) + ", " +
+                std::to_string(core.second) + ")");
+      if (axis >= rank - 2) {
+        Check(start % 32 == 0 && extent % 32 == 0 &&
+                  is_const_int(dfb->block_shape_in_tiles[axis - (rank - 2)],
+                               extent / 32),
+              "DST GEMM requires a full tile-aligned output");
+      } else {
+        Check(extent == 1, "DST GEMM requires a rank-2 output block");
+      }
+      origin.push_back(start);
+    }
+    for (int64_t row = 0;
+         row < RequireStaticInteger(dfb->block_shape_in_tiles[0], "DST rows");
+         ++row) {
+      for (int64_t col = 0;
+           col <
+           RequireStaticInteger(dfb->block_shape_in_tiles[1], "DST columns");
+           ++col) {
+        auto tile = origin;
+        tile[tile.size() - 2] = tile[tile.size() - 2] / 32 + row;
+        tile.back() = tile.back() / 32 + col;
+        Check(tiles_.insert(tile).second,
+              "DST GEMM does not support Split-K or overlapping Core outputs");
+      }
+    }
+  }
+
+  void Verify(size_t cores) const {
+    Check(materialized_.size() == cores && materialized_ == stored_,
+          "DST GEMM must write each accumulator directly to its final Tensor");
+  }
+
+private:
+  std::map<CoreKey, int64_t> materialized_, stored_;
+  std::set<std::vector<int64_t>> tiles_;
+};
+
 IRModule VerifyCurrentDeviceModule(IRModule mod) {
   auto diagnostic_expansion =
       mod->GetAttr<Integer>("tt.current_device_table_expansion");
@@ -4187,6 +4323,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       VerifyDFBTable(dfbs, tensor_table, launch_grid, true, false);
   auto accumulators =
       mod->GetAttr<ffi::Array<AccumulatorDescriptor>>(kAccumulatorTableAttr);
+  auto accumulation =
+      mod->GetAttr<ffi::String>(kGemmAccumulationAttr).value_or("default");
+  Check(accumulation == "default" || accumulation == "dst",
+        "tt.gemm_accumulation must be default or dst");
+  const bool dst = accumulation == "dst";
+  DstOutputs dst_outputs;
+  if (dst)
+    Check(accumulators.has_value() &&
+              accumulators.value().size() ==
+                  static_cast<size_t>(launch_grid->x * launch_grid->y),
+          "tt.gemm_accumulation=dst requires one accumulator per Core");
   std::map<CurrentComputeKey, int64_t> current_accumulator_ids;
   std::map<int64_t, AccumulatorDescriptor> current_accumulators;
   if (accumulators.has_value()) {
@@ -4202,6 +4349,38 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           current_accumulators.emplace(accumulator->accumulator_id, accumulator)
               .second,
           "duplicate accumulator descriptor ID");
+      if (dst) {
+        const auto &region = accumulator->accumulator_region;
+        Check(
+            region.defined() && region->buffer.defined() &&
+                region->buffer.scope() == "local.fragment" &&
+                region->buffer->dtype == accumulator->accumulation_dtype &&
+                region->region.size() == 2 &&
+                region->buffer->shape.size() == 2 &&
+                IsSupportedAccumulatorDTypeTriple(
+                    accumulator->input_dtype, accumulator->accumulation_dtype,
+                    accumulator->output_dtype),
+            "tt.gemm_accumulation=dst requires one rank-2 accumulator fragment "
+            "with supported GEMM precision");
+        int64_t slots = 1;
+        for (size_t axis = 0; axis < 2; ++axis) {
+          int64_t extent = RequireStaticInteger(region->region[axis]->extent,
+                                                "DST fragment extent");
+          Check(is_zero(region->region[axis]->min) && extent > 0 &&
+                    extent % 32 == 0 &&
+                    is_const_int(region->buffer->shape[axis], extent) &&
+                    slots <=
+                        std::numeric_limits<int64_t>::max() / (extent / 32),
+                "tt.gemm_accumulation=dst requires a full 32x32 tile-aligned "
+                "fragment");
+          slots *= extent / 32;
+        }
+        int64_t capacity =
+            accumulator->accumulation_dtype == DataType::Float(32) ? 4 : 8;
+        Check(slots <= capacity,
+              "tt.gemm_accumulation=dst requires " + std::to_string(slots) +
+                  " DST tiles, available " + std::to_string(capacity));
+      }
       VerifyDomain(accumulator->core_domain, launch_grid,
                    "accumulator core domain");
       Check(
@@ -4368,6 +4547,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   std::vector<std::pair<int64_t, DataType>> value_exports;
   using RecordKey = std::pair<int64_t, int64_t>;
   using RecordEndpointKey = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+  std::map<RecordKey, std::vector<PipeScheduleEvent>> pipe_sends;
+  std::map<RecordEndpointKey, std::vector<PipeScheduleEvent>> pipe_posts,
+      pipe_completions;
   std::map<RecordKey, int64_t> record_send_counts;
   std::map<RecordEndpointKey, int64_t> record_receive_counts;
   using CollectiveLocalKey = std::tuple<int64_t, int64_t, int64_t, bool>;
@@ -4747,9 +4929,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           const PrimExpr &extent = extents[axis];
           if (as_const_int(start) && as_const_int(extent) &&
               as_const_int(tensor->shape[axis]))
-            Check(*as_const_int(start) >= 0 && *as_const_int(extent) > 0 &&
-                      *as_const_int(start) + *as_const_int(extent) <=
-                          *as_const_int(tensor->shape[axis]),
+            Check(IsTensorSliceInBounds(*as_const_int(start),
+                                        *as_const_int(extent),
+                                        *as_const_int(tensor->shape[axis])),
                   "Tensor transfer slice is out of bounds");
         }
       }
@@ -4808,6 +4990,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       Check(realize->block->name_hint == "tt_device_core_work",
             "shared slot dispatch must realize tt_device_core_work");
       CoreDomain domain = work_domain(realize->block);
+      if (dst && compute) {
+        const SBlock &block = realize->block;
+        Check(!predicate.has_value() && is_one(realize->predicate) &&
+                  realize->iter_values.empty() && block->iter_vars.empty() &&
+                  block->reads.empty() && block->writes.empty() &&
+                  !block->init.defined() && block->alloc_buffers.empty() &&
+                  block->match_buffers.empty(),
+              "tt.gemm_accumulation=dst requires unconditional canonical TRISC "
+              "work");
+        VerifyDstReduction(realize->block->body);
+      }
       VerifyDomain(domain, launch_grid, "Core work domain");
       for (int64_t x = 0; x < launch_grid->x; ++x) {
         for (int64_t y = 0; y < launch_grid->y; ++y) {
@@ -5134,6 +5327,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           std::map<std::pair<int64_t, int64_t>, bool> sent_transfers;
           std::set<std::pair<int64_t, int64_t>> received_transfers;
           using RecordTransferKey = std::tuple<int64_t, int64_t, int64_t>;
+          std::set<LocalKey> reserved_for_send;
           std::map<RecordTransferKey, bool> sent_records;
           std::set<RecordTransferKey> received_records;
           std::map<int64_t, int64_t> next_producer_transaction;
@@ -5425,6 +5619,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 Check(tensor_table.at(tensor)->storage_format ==
                           dfb_table.at(resource)->storage_format,
                       "Tensor transfer storage_format mismatch");
+                if (dst)
+                  dst_outputs.Store({x, y}, resource, tensor_table.at(tensor),
+                                    call, dfb_table.at(resource),
+                                    call_multipliers[call_index]);
                 use(resource);
                 LocalKey key = consumer_key(resource);
                 Check(copy_issues.emplace(key, std::make_pair(event, false))
@@ -5443,7 +5641,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                       "DFB copy completion has no matching issue");
                 Check(copy_completions.emplace(key, event).second,
                       "DFB transaction has multiple copy completions");
-                if (issue->second.second) {
+                if (call->annotations.count("tt.forward_reserved")) {
+                  Check(issue->second.second &&
+                            active_producer_transaction.count(resource),
+                        "forwarding requires a completed Tensor load");
+                  reserved_for_send.insert(key);
+                } else if (issue->second.second) {
                   produce(resource, event);
                 }
               } else if (call->op.same_as(dfb_compute())) {
@@ -5481,6 +5684,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 use(id(call, 0));
                 use(id(call, 1));
                 int64_t transpose_a = id(call, 3), transpose_b = id(call, 4);
+                if (dst)
+                  Check(!transpose_a && !transpose_b,
+                        "tt.gemm_accumulation=dst does not support transposes");
                 Check((transpose_a == 0 || transpose_a == 1) &&
                           (transpose_b == 0 || transpose_b == 1),
                       "GEMM transpose flags must be Boolean");
@@ -5517,6 +5723,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                           current_accumulators.at(accumulator)->full_k_tiles,
                       "materialization must follow all full-K updates");
                 accumulator_state[accumulator] = 2;
+                if (dst)
+                  dst_outputs.Materialize({x, y}, id(call, 1));
                 produce(id(call, 1), event);
               } else if (call->op.same_as(dfb_pipe_send())) {
                 int64_t transfer = id(call, 0);
@@ -5569,12 +5777,15 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                     active_producer_transaction.count(resource);
                 if (forwarding) {
                   auto &entry = state(producer_key(resource));
-                  Check(entry.produced,
+                  Check(entry.produced ||
+                            reserved_for_send.count(producer_key(resource)),
                         "record forwarding must follow Tensor copy completion");
                 } else {
                   use(resource);
                 }
                 RecordTransferKey record{id(call, 0), id(call, 1), resource};
+                pipe_sends[{id(call, 0), id(call, 1)}].push_back(
+                    {event, call_multipliers[call_index]});
                 Check(sent_records.emplace(record, forwarding).second,
                       "Pipe record is sent more than once in one Core work "
                       "item");
@@ -5582,6 +5793,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 int64_t resource = id(call, 2);
                 state(producer_key(resource));
                 RecordTransferKey record{id(call, 0), id(call, 1), resource};
+                pipe_posts[{id(call, 0), id(call, 1), x, y}].push_back(
+                    {event, call_multipliers[call_index]});
                 Check(received_records.insert(record).second,
                       "Pipe record is received more than once in one Core work "
                       "item");
@@ -5590,10 +5803,14 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 RecordTransferKey record{id(call, 0), id(call, 1), resource};
                 auto sent = sent_records.find(record);
                 if (sent != sent_records.end() && sent->second) {
-                  forwarding_completions[producer_key(resource)].push_back(
-                      event);
+                  LocalKey key = producer_key(resource);
+                  if (reserved_for_send.erase(key))
+                    produce(resource, event);
+                  forwarding_completions[key].push_back(event);
                   sent_records.erase(sent);
                 } else if (received_records.count(record)) {
+                  pipe_completions[{id(call, 0), id(call, 1), x, y}].push_back(
+                      {event, call_multipliers[call_index]});
                   produce(resource, event);
                   received_records.erase(record);
                 } else if (sent != sent_records.end()) {
@@ -5649,12 +5866,16 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               Fail(OperationContext(func, Evaluate(call)) + error.what());
             }
           }
+          Check(reserved_for_send.empty(),
+                "forwarded reservation requires a completed Pipe send");
           Check(sent_records.empty() && received_records.empty(),
                 "Pipe record issue is missing a matching completion wait");
         }
       }
     });
   }
+  if (dst)
+    dst_outputs.Verify(launch_grid->x * launch_grid->y);
   if (!compute_values.Enabled())
     for (const auto &[id, accumulator] : current_accumulators)
       Check(accumulator_state[id] == 2,
@@ -5764,6 +5985,15 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   Check(
       !raw_resource_operand,
       "current Device body contains a raw resource ID instead of a kinded ref");
+  // A sender may block until every destination posts. Each receiver may
+  // complete only after the send. Together with slot order these edges
+  // expose both local loopback and cross-Core wait-for cycles.
+  for (const auto &[endpoint, posts] : pipe_posts) {
+    const auto &[net, record, x, y] = endpoint;
+    const auto &sends = pipe_sends[{net, record}];
+    AddPipeScheduleEdges(posts, sends, &event_successors);
+    AddPipeScheduleEdges(sends, pipe_completions[endpoint], &event_successors);
+  }
   for (const auto &[key, waits] : wait_events) {
     auto producer = producer_events.find(key);
     Check(producer != producer_events.end(),

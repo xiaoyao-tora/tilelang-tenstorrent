@@ -11,6 +11,7 @@ from .contracts import PrecisionPolicy, destination_width_enabled
 from .ttkernel_passes import run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
+from .ttl_codegen.verify_dst import bind_dst_gemm, verify_dst_gemm
 
 
 _REQUIRED_TTL_API = (
@@ -60,6 +61,7 @@ def _compile_prebuilt_module(
     compiler_options,
     bindings,
     precision_policy=(),
+    dst_gemm=None,
     full_fp32_k_tiles=None,
     program_hash=None,
     verbose=False,
@@ -75,9 +77,19 @@ def _compile_prebuilt_module(
     if {"required", "forbidden"}.issubset(full_fp32_policies):
         raise ValueError("conflicting matmul_full_fp32 policies: required and forbidden")
     required = "required" in full_fp32_policies
-    if required and (full_fp32_k_tiles is None or target_arch != "wormhole_b0"):
-        raise NotImplementedError("matmul_full_fp32=required needs a TT-Lang hard-require API for this kernel")
-    matmul_full_fp32 = "forbidden" not in full_fp32_policies and (required or compiler_options.matmul_full_fp32)
+    if dst_gemm is not None:
+        expected = PrecisionPolicy(
+            dst_gemm.symbol,
+            "bits32_required" if dst_gemm.fp32 else "bits16_required",
+            "required" if dst_gemm.fp32 else "forbidden",
+        )
+        if precision_policy != (expected,):
+            raise ValueError("DST GEMM requires a matching hard destination and full-K precision policy")
+        matmul_full_fp32 = dst_gemm.fp32
+    else:
+        if required and (full_fp32_k_tiles is None or target_arch != "wormhole_b0"):
+            raise NotImplementedError("matmul_full_fp32=required needs a TT-Lang hard-require API for this kernel")
+        matmul_full_fp32 = "forbidden" not in full_fp32_policies and (required or compiler_options.matmul_full_fp32)
 
     options = {
         "lower-to-emitc": False,
@@ -101,22 +113,37 @@ def _compile_prebuilt_module(
         "specialize-cores": compiler_options.specialize_cores,
     }
     option_string = " ".join(f"{name}={str(value).lower() if isinstance(value, bool) else value}" for name, value in options.items())
-    ttkernel_pipeline = f"ttl-to-ttkernel-pipeline{{{option_string}}}"
+
+    def run(pipeline):
+        manager = ttl_api.PassManager.parse(f"builtin.module({pipeline})", context=module.context)
+        manager.enable_verifier(True)
+        with module.context.attach_diagnostic_handler(ttl_api._forward_mlir_warning):
+            manager.run(module.operation)
+        module.operation.verify()
+
     # The pinned LLVM form-expressions rewrite indexes duplicate operands
     # incorrectly. EmitC translation also accepts the unformed operations.
-    emitc_pipeline = "lower-affine,convert-ttkernel-to-emitc,canonicalize"
-    with module.context.attach_diagnostic_handler(ttl_api._forward_mlir_warning):
-        if target_arch == "wormhole_b0":
-            manager = ttl_api.PassManager.parse(f"builtin.module({ttkernel_pipeline})", context=module.context)
-            manager.enable_verifier(True)
-            manager.run(module.operation)
-            run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles if required else None)
-        else:
-            emitc_pipeline = f"{ttkernel_pipeline},{emitc_pipeline}"
-        manager = ttl_api.PassManager.parse(f"builtin.module({emitc_pipeline})", context=module.context)
-        manager.enable_verifier(True)
-        manager.run(module.operation)
-    module.operation.verify()
+    lower = f"ttl-to-ttkernel-pipeline{{{option_string}}}"
+    emit = "convert-ttkernel-to-emitc,canonicalize"
+    if dst_gemm is not None:
+        # Split the expanded pass list at the last point where ttl.bind_cb
+        # still exists. Let the pinned compiler resolve all pass options.
+        expanded = str(ttl_api.PassManager.parse(f"builtin.module({lower},lower-affine)", context=module.context))
+        passes = expanded.removeprefix("builtin.module(").removesuffix(")")
+        boundary = passes.find(",convert-ttl-to-ttkernel{")
+        if boundary < 0 or "ttl-finalize-dfb-indices" not in passes[:boundary]:
+            raise RuntimeError("TT-Lang pipeline is missing the DST GEMM allocation boundary")
+        run(passes[:boundary])
+        bound_gemm = bind_dst_gemm(module, dst_gemm)
+        run(passes[boundary + 1 :])
+        verify_dst_gemm(ttl_api, module, bound_gemm)
+        run(emit)
+    elif target_arch == "wormhole_b0":
+        run(lower)
+        run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles if required else None)
+        run(f"lower-affine,{emit}")
+    else:
+        run(f"{lower},lower-affine,{emit}")
 
     compute_kernels = [name for name, thread_type in ttl_api.get_ttkernel_names(module) if thread_type == "compute"]
     if required and not compute_kernels:
@@ -163,11 +190,8 @@ def compile_ttl_module(
 ):
     if not isinstance(artifact, TenstorrentTTLModuleNode):
         raise TypeError(f"TT-Lang adapter requires TenstorrentTTLModuleNode, got {type(artifact).__name__}")
-    if artifact.metadata.full_fp32_k_tiles is None and any(policy == "required" for _, _, policy in artifact.metadata.precision_policy):
-        raise NotImplementedError(
-            "matmul_full_fp32=required needs a TT-Lang hard-require API and "
-            "resolved-schedule query; the current boolean is only a preference"
-        )
+    metadata = artifact.metadata
+    metadata.validate_precision_policy()
     bindings = load_bindings()
     ttl_api = importlib.import_module("ttl.ttl_api")
     missing = [name for name in _REQUIRED_TTL_API if not hasattr(ttl_api, name)]
@@ -182,7 +206,6 @@ def compile_ttl_module(
             artifact,
             compiler_options=compiler_options,
         )
-    metadata = artifact.metadata
     with artifact.exclusive_mutation() as module:
         return _compile_prebuilt_module(
             ttl_api,
@@ -192,6 +215,7 @@ def compile_ttl_module(
             target_arch=metadata.target_arch,
             compiler_options=compiler_options,
             precision_policy=metadata.precision_policy,
+            dst_gemm=metadata.dst_gemm,
             full_fp32_k_tiles=metadata.full_fp32_k_tiles,
             program_hash=program_hash,
             verbose=verbose,

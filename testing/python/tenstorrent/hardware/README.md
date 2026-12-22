@@ -12,7 +12,8 @@ environment is unavailable.
 
 ## Recorded hardware results
 
-A Wormhole B0 run passed all 13 cases, including the opt-in 2x2 BF16 SUMMA case.
+The Wormhole B0 runs covered the default tests, the original SUMMA
+schedules and DST-resident SUMMA.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -21,12 +22,14 @@ A Wormhole B0 run passed all 13 cases, including the opt-in 2x2 BF16 SUMMA case.
 | BF16 and FP32 Sum and Max reductions | 4 |
 | FP32 elementwise chain | 1 |
 | Repeated launch with a reused kernel and output tensor | 1 |
-| Experimental 2x2 BF16 SUMMA | 1 |
+| Original BF16 SUMMA across 13 shapes and two schedules | 26 |
+| DST SUMMA, rounding and input precision | 92 |
+| DST GEMM with B-first loads and broadcasts | 18 |
 
 The suite checks launch, numerical correctness, and completion for these
-cases. Blackhole silicon validation and performance measurements are pending.
-Required full-K FP32 matmul and dynamic DFB family selection remain capability
-gates.
+cases. Blackhole silicon validation is pending.
+Full-K FP32 fragment accumulation requires the explicit DST strategy.
+Dynamic DFB family selection remains unsupported.
 
 ## Environment
 
@@ -58,8 +61,8 @@ python -m pytest -v testing/python/tenstorrent/hardware \
   --timeout-method=thread
 ```
 
-Set `TILELANG_TT_RUN_EXPERIMENTAL_SUMMA=1` to run the experimental multi-core
-SUMMA case. The test uses a subprocess so that a native compiler or device
+Set `TILELANG_TT_RUN_EXPERIMENTAL_SUMMA=1` to run the original multi-core
+SUMMA suite. The test uses a subprocess so that a native compiler or device
 failure can be reported by pytest:
 
 ```bash
@@ -68,3 +71,76 @@ python -m pytest -v \
   testing/python/tenstorrent/hardware/test_multicore_summa.py \
   --timeout-method=thread
 ```
+
+
+### SUMMA data movement schedules
+
+The opt-in SUMMA test runs 13 shape/grid configurations with both `endpoint` and `row_col`. Select a schedule with
+`-k endpoint` or `-k row_col`. Both passed the 64³ BF16 numerical test on
+Wormhole B0 with TT-Lang `4ca4b89d` and TT-Metal `ea042c4a`.
+
+The initial loopback implementation at commit `31d2a761` produced the following results.
+
+| BF16 GEMM | Core grid | Endpoint cycles | Row/col cycles | Cycle reduction |
+| --- | --- | ---: | ---: | ---: |
+| 128³ | 2×2 | 11,229 | 8,862 | 21.1% |
+| 256³ | 4×4 | 20,329.5 | 14,587 | 28.2% |
+
+Both runs used 64×64×64 blocks, BF16 accumulation, interleaved DRAM inputs
+and a preallocated output. Each schedule ran 12 synchronized launches with
+`TT_METAL_DEVICE_PROFILER=1`. The table gives the median over the last ten
+launches, measured from the earliest kernel start to the latest kernel end
+across participating cores in the device profiler CSV. The output correlation
+with the BF16-rounded PyTorch FP32 reference exceeded 0.9999 in each run.
+
+### Local panel reuse on Wormhole B0
+
+All 26 numerical tests passed. Each test compares the complete device result
+against PyTorch and checks the relative norm error on every core's output block.
+The table compares fresh runs of endpoint and row/column loopback at
+`31d2a761` against row/column with local reuse. Shapes are M × N × K,
+grids are columns × rows. The final column gives the percentage of loopback cycles saved.
+Each run used device-resident BF16 inputs (seed 29), BF16 accumulation and a
+preallocated output. For each of 12 synchronized launches, group device kernel
+zone timestamps by run host ID. Subtract the earliest start from the latest
+end across all participating BRISC, NCRISC and TRISC threads. Discard the
+first two launches and take the median of the remaining ten spans. The
+single-core case has no broadcast and serves as a control.
+
+| Shape | Grid | Endpoint | Row/col loopback | Row/col local | Reduction |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 64×64×64 | 2×2 | 7764.5 | 5556 | 4754.5 | 14.4% |
+| 32×32×96 | 1×1 | 5524.5 | 5478 | 5490.5 | -0.2% |
+| 32×256×160 | 4×1 | 10476.5 | 11050.5 | 10501 | 5.0% |
+| 256×32×160 | 1×4 | 11335.5 | 9989 | 9854.5 | 1.3% |
+| 64×96×32 | 3×2 | 5171.5 | 4188.5 | 3676 | 12.2% |
+| 64×320×192 | 5×2 | 13773 | 11028.5 | 9514.5 | 13.7% |
+| 320×64×192 | 2×5 | 13126 | 9393.5 | 8758.5 | 6.8% |
+| 128×128×128 | 2×2 | 11244.5 | 8860.5 | 8325 | 6.0% |
+| 128×128×128 | 4×2 | 9614 | 6875.5 | 6385 | 7.1% |
+| 128×128×128 | 2×4 | 9733 | 7754 | 7407 | 4.5% |
+| 256×256×256 | 4×4 | 20225 | 14565.5 | 14270.5 | 2.0% |
+| 96×192×1024 | 3×3 | 53153 | 35420 | 32817.5 | 7.3% |
+| 512×512×256 | 8×8 | 40306.5 | 23735.5 | 23454 | 1.2% |
+
+[Per-launch cycles, block sizes, stage counts and numerical correlations](summa_wormhole_cycles.csv)
+
+### DST-resident SUMMA
+
+Run the DST suite with the pinned TT-Lang and TTNN environment and the
+checkout on `PYTHONPATH`.
+
+```bash
+TILELANG_TT_RUN_EXPERIMENTAL_SUMMA=1 python -m pytest -q -s \
+  testing/python/tenstorrent/hardware/test_summa_dst.py
+```
+
+The suite covers the 13 shapes above, a 32-stage reduction, the eight-tile
+BF16 boundary, two input-precision probes, and adversarial rounding checks.
+The B-first cases cover single-core and multicore GEMMs on square and
+rectangular matrices. The square inputs distinguish `A @ B` from `B @ A`.
+Each case launches twice, compares repeated outputs and releases its cached
+PipeNet allocations. Lines beginning with `DST_METRICS` contain the full
+matrix PCC, one relative L2 error per core, and maximum absolute error.
+See [SUMMA measurements](../../../../benchmark/tenstorrent/summa_dst.md)
+for the results and profiler workflow.

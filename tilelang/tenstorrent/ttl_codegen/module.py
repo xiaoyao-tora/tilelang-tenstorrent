@@ -23,11 +23,7 @@ def emit_ttl(device_mod) -> TenstorrentTTLModuleNode:
     """Emit and verify one initial TTL module from Lower-produced Device IR."""
 
     metadata = build_module_metadata(device_mod)
-    if metadata.full_fp32_k_tiles is None and any(policy == "required" for _, _, policy in metadata.precision_policy):
-        raise NotImplementedError(
-            "matmul_full_fp32=required needs a TT-Lang hard-require API and "
-            "resolved-schedule query; the current boolean is only a preference"
-        )
+    metadata.validate_precision_policy()
     bindings = load_bindings()
     ir = bindings.ir
     context = ir.Context()
@@ -50,7 +46,7 @@ def emit_ttl(device_mod) -> TenstorrentTTLModuleNode:
                     function = functions[name]
                 except KeyError as error:
                     raise RuntimeError(f"Device kernel order references missing function {name!r}") from error
-                emitter.emit(function)
+                emitter.emit(function, metadata.dst_gemm)
         module.operation.verify()
     return TenstorrentTTLModuleNode(
         context,

@@ -23,9 +23,13 @@ operand emitter when that API cannot preserve direct `ttl.bind_cb` provenance.
 
 On a single row of cores, a broadcast schedule can select PipeNet x by
 `core_x()` when each network has exactly one record from core x to the
-entire row. The emitter verifies that mapping before emitting static
-`ttl.pipenet_foreach_src` regions. Each sender runs just its own region.
-All-gather can then copy each received shard directly to a tensor slice.
+entire row including itself. The emitter verifies that mapping before
+expanding sends and waits into static PipeNet regions. Each sender runs
+just its own `ttl.pipenet_foreach_src` region. The `row_col` schedule uses
+the same `pipe_region` helper to restore the enclosing receive region
+after a nested send and its wait.
+
+All-gather can copy each received shard directly to a tensor slice.
 Assembly into a shared DFB via `tl.tt.dfb_gather_copy` is unsupported.
 Codegen rejects it because a generic `tensor.insert_slice` result would
 lose the DFB association required by `ttl.store`.
@@ -37,7 +41,7 @@ digest. Normal compilation passes this object directly to the TT-Lang adapter.
 TTL text is available through `inspect_source()` for debugging only; the
 production handoff does not serialize and parse the module.
 
-On Wormhole B0, the adapter runs the checks and rewrites in
+On the default Wormhole B0 path, the adapter runs the checks and rewrites in
 [`ttkernel_passes.py`](../ttkernel_passes.py) after TT-Lang schedules TTKernel
 operations and before EmitC lowering. The transpose pass enables full-precision
 unpack for FP32 inputs. It moves the long transpose initialization ahead of TT-Lang's tile
@@ -58,11 +62,18 @@ TT-Lang Python compiler ABI to translate final TTKernel functions to C++,
 resolve physical DFB and PipeNet runtime metadata, and return the existing
 `CompiledTTNNKernel`. The adapter checks the complete helper surface before
 mutating the module, so a TT-Lang ABI mismatch fails before compilation.
-On Wormhole B0, a single all-FP32 fragment accumulator is supported on
-single-core and multicore grids. TT-Lang treats full-FP32 matmul as a
-preference. The adapter verifies that one block matmul covers the entire
-local K extent and that the resolved compute kernels use 32-bit DST.
-Mixed-precision full-K requirements and split K updates remain unsupported.
+
+Explicit `tt.gemm_accumulation="dst"` takes precedence on Wormhole B0 and
+Blackhole. The adapter records physical CB bindings before TTKernel
+conversion and verifies the K loops, operands, DST precision and final
+pack after affine lowering. This supports multiple serial K stages and
+FP32 accumulation with BF16 storage. A failed check stops compilation.
+
+With the default strategy, `matmul_full_fp32=required` reaches initial TTL
+only for a single all-FP32 fragment on Wormhole B0, on one or more cores.
+The adapter rejects split K updates by requiring exactly one static
+`ttkernel.matmul_block` covering the full local K tile count. It also
+checks that the resolved compute kernels use 32-bit DST.
 
 `TTNNKernelAdapter` connects the compiled object to TileLang JIT. Its initial
 runtime ABI accepts only device-resident, tiled `ttnn.Tensor` objects. It

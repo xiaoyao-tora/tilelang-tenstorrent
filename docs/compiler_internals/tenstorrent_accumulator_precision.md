@@ -106,11 +106,48 @@ and returns an in-memory `TenstorrentTTLModuleNode` that owns the MLIR context
 and Module. `inspect_source()` is a debug view; normal compilation does not
 serialize and parse the Module.
 
-The current emitter maps shared-grid Tensor/DFB operations, SCF control flow,
-compute values, PipeNet records and BF16 GEMM. A required full-K FP32 GEMM
-remains gated until the pinned compiler exposes a hard-require policy and a
-resolved-schedule query. No fallback silently materializes an FP32 accumulator
-into BF16 between updates.
+With `tt.gemm_accumulation="dst"`, program formation retains the selected
+strategy on the Device module. The strategy contributes to the serialized
+Device contract and program hash. Each core must execute an unconditional
+TRISC reduction with no hidden block state. The Device verifier substitutes
+the core coordinates and checks every output axis against its tensor extent
+before checking tile ownership across cores. Disjoint blocks may cover a
+subset of the tensor.
+
+The TRISC emitter reserves the output DFB and creates one `ttl.dst_section`.
+Each iteration waits on both inputs, calls `ttl.tile_matmul_block` with
+destination index zero and releases the input panels. After the loop,
+`ttl.tile_store` packs the numbered slots into the reserved output in row-major
+order. The data movement functions use the existing schedule.
+
+The operands of `gemm_update` determine the left and right panels. Each
+must be waited on once before the update and released once afterwards.
+The emitter preserves the order of the waits and releases independently.
+Before conversion to TTKernel erases `ttl.bind_cb`, the adapter records
+each logical `dfb_id` and the allocator's physical `cb_index`. It uses
+the physical index to identify the corresponding TTKernel SSA value.
+This allows B-first loads while detecting swapped operands even when the
+two panels have identical types and shapes.
+
+After affine lowering and before EmitC, the adapter verifies the compute function, physical CB types,
+destination width, acquisition, both K loop bounds and strides, matmul
+operands, final pack coverage, release and publication. Unit-trip loops can
+fold away. Any unexpected operation, including an intermediate pack, reload,
+clear or Packer L1 reconfiguration, fails verification. An explicit `"dst"`
+request always uses this verification path. A failed check stops compilation.
+
+With `"default"`, initial TTL generation accepts `matmul_full_fp32=required`
+only on Wormhole B0 with one fragment accumulator and FP32 inputs,
+accumulation and output. It records the full local K tile count in
+`full_fp32_k_tiles`. Before affine lowering the adapter checks that the
+TTKernel module contains exactly one `ttkernel.matmul_block` whose constant
+K operand equals that count. It also checks the resolved 32-bit DST setting.
+Multiple K updates can reach initial TTL and fail the adapter check. For
+example, four stages of two K tiles require a single block matmul covering
+eight tiles under `"default"`. The explicit DST verifier instead checks the
+four iterations and the two tiles per iteration.
+
+See [frontend usage and limits](../developer_guide/tenstorrent_frontend.md#dst-resident-gemm).
 
 Verified destination width maps to compute function `fp32_dest_acc_en`:
 32-bit sets `true`, 16-bit sets `false`, unconstrained omits the attribute.

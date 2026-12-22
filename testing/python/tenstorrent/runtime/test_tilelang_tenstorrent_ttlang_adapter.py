@@ -119,7 +119,7 @@ def test_prebuilt_module_compile_runs_verified_pipeline_and_packages(monkeypatch
     )
 
     assert result == "compiled"
-    assert module.operation.verify_count == 2
+    assert module.operation.verify_count == 3
     assert manager.verifier is True
     assert manager.ran is module.operation
     assert "ttl-to-ttkernel-pipeline" in pipelines[0][0]

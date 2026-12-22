@@ -102,10 +102,11 @@ pipeline owns physical CB allocation, sync insertion and tile scheduling.
 BF16 broadcasts cannot share a Kernel requiring 32-bit DST on the supported
 architectures and fail before the optional compiler is imported.
 
-BF16 single-update GEMM has a restricted mapping. FP32/full-K and multiple
-update GEMM remain fail-closed at the TTL boundary: the pinned compiler's
-same-tile-type matmul and stateful accumulation lowering do not provide a
-validated lossless schedule for those programs. Logical Device numerical tests
+BF16 single-update GEMM has a restricted mapping. Full-K FP32 GEMM
+requires a verified DST schedule or a single all-FP32 fragment lowered
+to one full-K block matmul on Wormhole B0. See the
+[precision contract](tenstorrent_accumulator_precision.md#initial-ttl-generation)
+for the limits on multiple K updates. Logical Device numerical tests
 are separate from real TTL compile-only tests; absent compiler bindings cause
 the latter to skip, not to pass using substitute builders. Hardware execution
 and a production TTNN adapter are outside this implementation.
