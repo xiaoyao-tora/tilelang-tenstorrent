@@ -129,6 +129,13 @@ def _calls(body, bindings=None, core=None, *, collapse_resource_refs=True):
     elif isinstance(body, tirx.Evaluate) and int(body.value) == 0:
         return
     elif isinstance(body, tirx.IfThenElse):
+        if core is not None:
+            predicate = _specialize_expr(body.condition, bindings, core)
+            assert isinstance(predicate, tirx.IntImm), "unresolved Device core guard"
+            branch = body.then_case if int(predicate) else body.else_case
+            if branch is not None:
+                yield from _calls(branch, bindings, core, collapse_resource_refs=collapse_resource_refs)
+            return
         yield from _calls(
             body.then_case,
             bindings,
@@ -418,20 +425,25 @@ def interpret(mod, inputs, seed=0):
     """Execute value, DFB, and point-delivery contracts independently of lowering."""
     mod = D.expand_current_device_tables(mod)
     tensors = [np.array(value, copy=True) for value in inputs]
-    values, dfbs, deliveries, accumulators, loop_states = {}, {}, {}, {}, {}
+    deliveries = {}
     record_deliveries, record_receive_cursors = {}, {}
-    pending = {}
-    occupied = set()
     groups = {int(group.storage_group_id): int(group.storage_group_id) for group in mod.attrs.get("tt.dfb_storage_groups", [])}
     accumulator_info = {int(a.accumulator_id): a for a in mod.attrs.get("tt.accumulator_table", [])}
     random = np.random.default_rng(seed)
     value_info = {int(value.value_id): value for value in mod.attrs.get("tt.compute_value_table", [])}
     dfb_info = {int(dfb.dfb_id): dfb for dfb in mod.attrs["tt.dfb_table"]}
-    streams = [list(_calls(func.body)) for func in mod.functions.values()]
+    # DFB stream IDs are shared by the program, but storage and outstanding
+    # transfers belong to a single core across its three slot functions.
+    grid = mod.attrs.get("tt.launch_grid")
+    cores = [(x, y) for y in range(int(grid.y)) for x in range(int(grid.x))] if grid is not None else [None]
+    local = {core: ({}, {}, set(), {}) for core in cores}
+    compute = {core: ({}, {}, {}) for core in cores}
+    jobs = [(core, func.body) for core in cores for func in mod.functions.values()]
+    streams = [list(_calls(body, core=core)) for core, body in jobs]
     explicit_release = any(call.op.name == "tl.tt.dfb_release" for stream in streams for call in stream)
     cursors = [0] * len(streams)
     value_owners = {
-        int(call.args[0]): index
+        (jobs[index][0], int(call.args[0])): index
         for index, stream in enumerate(streams)
         for call in stream
         if call.op.name in ("tl.tt.compute_value", "tl.tt.compute_value_gemm")
@@ -467,24 +479,31 @@ def interpret(mod, inputs, seed=0):
 
     for _ in range(10000):
         if all(cursor == len(stream) for cursor, stream in zip(cursors, streams)):
-            assert not pending, "Copies remain incomplete"
-            if explicit_release:
-                assert not occupied, "DFB reservations remain live"
-            return tensors, values
+            for _, pending, occupied, gathers in local.values():
+                assert not pending, "Copies remain incomplete"
+                assert not gathers, "Incomplete AllGather result"
+                if explicit_release:
+                    assert not occupied, "DFB reservations remain live"
+            results = {core: state[0] for core, state in compute.items()}
+            return tensors, results[cores[0]] if len(cores) == 1 else results
         advanced = False
         for index in random.permutation(len(streams)):
             stream = streams[index]
             if cursors[index] == len(stream):
                 continue
+            core = jobs[index][0]
+            dfbs, pending, occupied, gathers = local[core]
+            values, accumulators, loop_states = compute[core]
             call = stream[cursors[index]]
-            name, args = call.op.name, list(map(int, call.args))
+            name = call.op.name
+            args = [str(arg.value) if isinstance(arg, tirx.StringImm) else int(arg) for arg in call.args]
             if name == "tl.tt.compute_precision":
                 assert args[0] in (0, 1)
                 precision[index] = args[0]
                 # Compute-local values cannot survive a destination precision
                 # transition. Only explicit DFB snapshots can reload them.
                 for identifier in list(values):
-                    if value_owners[identifier] == index:
+                    if value_owners[core, identifier] == index:
                         del values[identifier]
             if name == "tl.tt.dfb_wait" and args[0] not in dfbs:
                 continue
@@ -537,6 +556,20 @@ def interpret(mod, inputs, seed=0):
                 cursor = record_receive_cursors.get(cursor_key, 0)
                 dfbs[args[2]] = record_deliveries[key][cursor].copy()
                 record_receive_cursors[cursor_key] = cursor + 1
+            elif name == "tl.tt.dfb_local_copy":
+                src, dst = args
+                dfbs[dst] = dfbs[src].copy()
+            elif name == "tl.tt.dfb_gather_copy":
+                src, dst, axis, rank, size = args
+                parts = gathers.setdefault(dst, [])
+                assert rank == len(parts), "AllGather must publish in source rank order"
+                parts.append(dfbs[src].copy())
+                if len(parts) == size:
+                    dfbs[dst] = np.concatenate(gathers.pop(dst), axis=axis)
+            elif name == "tl.tt.dfb_collective_reduce":
+                lhs, rhs, dst, op = args
+                combine = {"sum": np.add, "max": np.maximum, "min": np.minimum}[op]
+                dfbs[dst] = _round(combine(dfbs[lhs], dfbs[rhs]), dfb_info[dst].element_dtype)
             elif name in ("tl.tt.compute_value", "tl.tt.dfb_compute"):
                 attrs = call.annotations
                 kind = str(attrs["tt.compute_kind"].value)
