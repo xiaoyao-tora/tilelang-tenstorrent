@@ -60,9 +60,9 @@ folded PipeNet contract. The original `tt.communication_site` remains a frontend
 site identity, not a dense PipeNet ID. Singleton collectives have no transport
 records and retain their local site identity.
 
-Pinned TT-Lang codegen rejects `matmul_full_fp32=required` until a hard-require
-API and resolved-schedule query can prove the full-K accumulation contract.
-It does not map this requirement to the compiler's boolean preference.
+TileLang accepts `matmul_full_fp32=required` only for
+[verified DST-resident GEMM](tenstorrent_accumulator_precision.md#initial-ttl-generation).
+The pinned compiler's boolean preference alone cannot prove the full-K contract.
 Dynamic DFB family-row selection remains unsupported by the TTL emitter;
 collectives using that representation can pass Device verification but fail
 codegen explicitly, for both ordinary BF16 and BFP storage.

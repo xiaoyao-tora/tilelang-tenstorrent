@@ -25,8 +25,43 @@ class TTLStatementEmitterMixin:
         for name, factory in _TRANSIENT_STATE_FACTORIES.items():
             setattr(self, name, factory())
 
+    def _emit_pipe_sequence(self, statements, pending=None):
+        """Keep a selected record and its transfer handle in scope until the Device wait.
+
+        A row/column broadcast selects one destination record per participating
+        core. On its source the send and its wait nest inside the receive.
+        """
+        for stmt in statements:
+            call = stmt.value if isinstance(stmt, tirx.Evaluate) else None
+            name = str(call.op.name) if isinstance(call, tirx.Call) else ""
+            if name in ("tl.tt.dfb_pipe_recv_record", "tl.tt.dfb_pipe_send_record"):
+                net = self.resource_id(call.args[0].args[0], "tl.tt.pipe_net_ref")
+                key = (net, self.dfb_id(call.args[1]))
+                role = "source" if name == "tl.tt.dfb_pipe_send_record" else "destination"
+                # If the load reserved the send block outside the record region,
+                # publish in that enclosing block, after all outgoing writes.
+                forward = role == "source" and self.reserved.pop(key[1], None) is not None
+                with self.pipe_region(net, role):
+                    self.emit_statement(stmt)
+                    self._emit_pipe_sequence(statements, pending=key)
+                if forward:
+                    self.bindings.ttl.cb_push(self.cbs[key[1]])
+            elif name == "tl.tt.dfb_pipe_wait_record":
+                net = self.resource_id(call.args[0].args[0], "tl.tt.pipe_net_ref")
+                if pending != (net, self.dfb_id(call.args[1])):
+                    raise ValueError("PipeNet completion must match the active transfer")
+                self.emit_statement(stmt)
+                return
+            else:
+                self.emit_statement(stmt)
+        if pending is not None:
+            raise ValueError(f"missing completion for PipeNet transfer {pending}")
+
     def emit_statement(self, statement) -> None:
         if isinstance(statement, tirx.SeqStmt):
+            if str(self.device_mod.attrs.get("tt.dm_schedule", "")) == "row_col" and self.selected_pipe is None:
+                self._emit_pipe_sequence(iter(statement.seq))
+                return
             for child in statement.seq:
                 self.emit_statement(child)
             return
@@ -77,6 +112,11 @@ class TTLStatementEmitterMixin:
         if len(pipe_net_ids) != 1:
             raise NotImplementedError("TTL PipeNet stream regions currently require exactly one static PipeNet")
         pipe_net_id = pipe_net_ids[0]
+        with self.pipe_region(pipe_net_id, role):
+            self.emit_statement(block.body)
+
+    @contextmanager
+    def pipe_region(self, pipe_net_id, role):
         try:
             records = self.pipenet_attributes[pipe_net_id]
         except KeyError as error:
@@ -95,7 +135,7 @@ class TTLStatementEmitterMixin:
             with self.bindings.ir.InsertionPoint(region_block):
                 self.selected_pipe = region_block.arguments[0]
                 self.selected_pipe_net = pipe_net_id
-                self.emit_statement(block.body)
+                yield
                 self.bindings.ttl.yield_([])
         finally:
             self.selected_pipe, self.selected_pipe_net = previous_pipe, previous_net

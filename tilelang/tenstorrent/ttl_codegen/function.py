@@ -5,6 +5,7 @@ from __future__ import annotations
 from tvm import tirx
 
 from .attributes import attach_function_attributes
+from .dst import emit_dst_gemm
 from .expression import ExpressionEmitter
 from .records import RecordResolutionError, build_pipenet_attributes
 from .resources import (
@@ -78,7 +79,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.dfb_resolver = CurrentDFBResolver(device_mod)
         self.scalar = ScalarEmitter(self)
 
-    def emit(self, function):
+    def emit(self, function, dst_gemm=None):
         indices = tuple(map(int, function.attrs["tt.tensor_arg_indices"]))
         operation = self.bindings.func.FuncOp(
             str(function.attrs["global_symbol"]),
@@ -109,7 +110,11 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         with self.bindings.ir.InsertionPoint(block):
             for group_id in self.dfb_resolver.groups_for_slot(slot):
                 self._bind_group(group_id)
-            self.emit_statement(function.body)
+            if slot == "trisc" and dst_gemm is not None:
+                with self.location(function.span):
+                    emit_dst_gemm(self, dst_gemm)
+            else:
+                self.emit_statement(function.body)
             for group_id in tuple(self.assembled):
                 self.publish_assembled(group_id)
             self.bindings.func.ReturnOp([])
@@ -297,7 +302,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             except KeyError as error:
                 raise RuntimeError(f"DFB stream {identifier} has no pending Tensor copy") from error
             ttl.wait(handle)
-            if identifier in self.reserved:
+            if identifier in self.reserved and "tt.forward_reserved" not in call.annotations:
                 ttl.cb_push(self.cbs[identifier])
                 self.reserved.pop(identifier)
             return
@@ -570,21 +575,9 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
                     raise RuntimeError(f"PipeNet transfer {key} has no preceding send/receive")
                 self.completed_pipe_transfers.remove(key)
                 return
-            records = self.pipenet_attributes[pipe_net]
-            if name == "tl.tt.dfb_pipe_send_record":
-                operation = self.bindings.ttl.pipenet_foreach_src(records)
-                pipe_type = self.bindings.ttl.SelectedPipeSrcType.get(self.context)
-            else:
-                operation = self.bindings.ttl.pipenet_foreach_dst(records)
-                pipe_type = self.bindings.ttl.SelectedPipeDstType.get(self.context)
-            region_block = self.bindings.ir.Block.create_at_start(operation.body, [pipe_type])
-            previous_pipe, previous_net = self.selected_pipe, self.selected_pipe_net
-            with self.bindings.ir.InsertionPoint(region_block):
-                self.selected_pipe = region_block.arguments[0]
-                self.selected_pipe_net = pipe_net
+            role = "source" if name == "tl.tt.dfb_pipe_send_record" else "destination"
+            with self.pipe_region(pipe_net, role):
                 self._emit_selected_pipe_transfer(call, complete=True)
-                self.bindings.ttl.yield_([])
-            self.selected_pipe, self.selected_pipe_net = previous_pipe, previous_net
             self.completed_pipe_transfers.add((pipe_net, self.dfb_id(call.args[1])))
             return
         self._emit_selected_pipe_transfer(call, complete=False)

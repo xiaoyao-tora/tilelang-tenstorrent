@@ -17,7 +17,7 @@ dictionary when you need options such as GPU architecture or CPU model. The most
 | `cutedsl` | NVIDIA CUTLASS/CuTe DSL backend. Requires `nvidia-cutlass-dsl`. |
 | `hip` | AMD GPUs via ROCm. Use a config dict for options such as `{"kind": "hip", "mcpu": "gfx90a"}`. |
 | `metal` | Apple Silicon GPUs (arm64 Macs). |
-| `tenstorrent` | Tenstorrent devices. Requires `wormhole_b0` or `blackhole`; lowers to verified shared-grid Device IR, emits an in-memory initial TTL Module, compiles it with the pinned TT-Lang pipeline, and executes the resulting `CompiledTTNNKernel` through the `ttnn` JIT adapter. Required full-K FP32 matmul and dynamic family-row CB selection remain explicit capability gates. |
+| `tenstorrent` | Tenstorrent devices. Requires `wormhole_b0` or `blackhole`; lowers to verified shared-grid Device IR, emits an in-memory initial TTL Module, compiles it with the pinned TT-Lang pipeline, and executes the resulting `CompiledTTNNKernel` through the `ttnn` JIT adapter. Full-K FP32 fragment accumulation requires a verified `tt.gemm_accumulation="dst"` schedule. Dynamic family-row CB selection remains unsupported. |
 | `llvm` | CPU execution. Use a config dict for options such as `{"kind": "llvm", "mtriple": "x86_64-linux-gnu"}`. |
 | `webgpu` | Browser / WebGPU runtimes. |
 | `c` | Emit plain C source for inspection or custom toolchains. |
@@ -67,10 +67,14 @@ contract and emits explicit structured accumulator operations. Single-Core
 [Device IR v7](../compiler_internals/tenstorrent_compute_values.md) supports immutable
 fragment values, mixed shared/fragment elementwise computation, old/new versions,
 GEMM epilogues and exact-dtype materialization. TTL mapping covers a restricted
-subset, and required full-K FP32 GEMM schedules remain unsupported.
+subset. For a complete serial reduction with one GEMM per stage, set
+`tt.gemm_accumulation` to `"dst"` to keep the accumulator in DST across K.
+See [DST-resident GEMM](../developer_guide/tenstorrent_frontend.md#dst-resident-gemm)
+for tile limits, precision guarantees and usage.
 
-All 13 hardware test cases passed on Wormhole B0 through the TTNN path, including
-the opt-in 2x2 BF16 SUMMA case. Blackhole silicon validation is pending.
+The [TTNN hardware tests](../../testing/python/tenstorrent/hardware/README.md)
+passed on Wormhole B0, including 110 DST cases. Blackhole silicon validation
+is pending.
 
 Tenstorrent's language facade exposes inter-Core communication topology under `T.comm`:
 
