@@ -104,7 +104,7 @@ def test_prebuilt_module_compile_runs_verified_pipeline_and_packages(monkeypatch
     module = _Module()
     bindings = object()
     configurations = []
-    monkeypatch.setattr(ttlang_adapter, "_configure_wormhole_fp32_transpose", lambda *args: configurations.append(args))
+    monkeypatch.setattr(ttlang_adapter, "run_wormhole_passes", lambda *args, **kwargs: configurations.append((args, kwargs)))
     abi = (SimpleNamespace(effect="input"), SimpleNamespace(effect="output"))
     result = ttlang_adapter._compile_prebuilt_module(
         ttl_api,
@@ -125,7 +125,7 @@ def test_prebuilt_module_compile_runs_verified_pipeline_and_packages(monkeypatch
     assert "ttl-to-ttkernel-pipeline" in pipelines[0][0]
     assert "lower-to-emitc=false" in pipelines[0][0]
     assert pipelines[1][0] == "builtin.module(lower-affine,convert-ttkernel-to-emitc,canonicalize)"
-    assert configurations == [(module, bindings)]
+    assert configurations == [((module, bindings), {"full_fp32_k_tiles": None})]
     assert "matmul-full-fp32=false" in pipelines[0][0]
     assert "unsafe-assume-allocation-groups=false" in pipelines[0][0]
     args, kwargs = calls[0]

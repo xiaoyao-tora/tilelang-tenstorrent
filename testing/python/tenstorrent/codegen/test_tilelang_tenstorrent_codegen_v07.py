@@ -341,7 +341,7 @@ def _real_bindings():
 def test_wormhole_fp32_transpose_init_precedes_compiler_loop(rows, cols, marker):
     bindings = _real_bindings()
     from ttl.passmanager import PassManager
-    from tilelang.tenstorrent import ttlang_adapter
+    from tilelang.tenstorrent.ttkernel_passes import run_wormhole_passes
     from testing.python.tenstorrent.workloads.transpose_copy import make_transpose_copy
 
     program = make_transpose_copy(rows, cols, dtype="float32")
@@ -364,7 +364,7 @@ def test_wormhole_fp32_transpose_init_precedes_compiler_loop(rows, cols, marker)
         stride = loop.attributes[marker]
         # The same body inside a user loop must keep its initialization.
         del loop.attributes[marker]
-        ttlang_adapter._configure_wormhole_fp32_transpose(artifact.mlir_module, bindings)
+        run_wormhole_passes(artifact.mlir_module, bindings)
         assert init.parent == loop
         loop.attributes[marker] = stride
 
@@ -372,14 +372,50 @@ def test_wormhole_fp32_transpose_init_precedes_compiler_loop(rows, cols, marker)
         with bindings.ir.InsertionPoint(init):
             other_init = init.clone()
         with pytest.raises(NotImplementedError, match="across ttkernel.transpose_wh_init"):
-            ttlang_adapter._configure_wormhole_fp32_transpose(artifact.mlir_module, bindings)
+            run_wormhole_passes(artifact.mlir_module, bindings)
         other_init.erase()
 
-        ttlang_adapter._configure_wormhole_fp32_transpose(artifact.mlir_module, bindings)
+        run_wormhole_passes(artifact.mlir_module, bindings)
         artifact.operation.verify()
         assert init.block == loop.block and init.is_before_in_block(loop)
         source = bindings.ir.IntegerAttr(init.operands[0].owner.attributes["arg_index"]).value
         assert source in loop.parent.attributes["ttl.unpack_to_dest_fp32"]
+
+
+@pytest.mark.parametrize("size", [32, 64])
+def test_wormhole_reconfigures_pack_before_fp32_to_bf16_init(size):
+    bindings = _real_bindings()
+    from ttl.passmanager import PassManager
+    from tilelang.tenstorrent.ttkernel_passes import run_wormhole_passes
+    from testing.python.tenstorrent.e2e.rms_norm.kernel import make_rms_norm
+
+    program = make_rms_norm(size, size)
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with artifact.context:
+        manager = PassManager.parse("builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context)
+        manager.run(artifact.operation)
+        # Re-running the pass must not emit a second reconfiguration.
+        for _ in range(2):
+            run_wormhole_passes(artifact.mlir_module, bindings)
+        artifact.operation.verify()
+        reconfigs = []
+
+        def collect(op):
+            if op.name == "ttkernel.pack_reconfig_data_format":
+                reconfigs.append(op)
+            return bindings.ir.WalkResult.ADVANCE
+
+        artifact.operation.walk(collect)
+        (reconfig,) = reconfigs
+        ops = [view.operation for view in reconfig.block.operations]
+        init = ops[ops.index(reconfig) + 1]
+        assert init.name == "ttkernel.init_sfpu"
+        source, destination = init.operands
+        assert reconfig.operands[0] == destination
+        assert "f32" in str(source.type)
+        assert "bf16" in str(destination.type)
+        assert any(op.name == "ttkernel.cb_push_back" and op.operands[0] == source for op in ops[: ops.index(reconfig)])
 
 
 def test_real_current_add_emits_in_memory_ttl_and_compiles():

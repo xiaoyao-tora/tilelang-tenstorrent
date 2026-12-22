@@ -8,6 +8,7 @@ import json
 from importlib import metadata as package_metadata
 
 from .contracts import PrecisionPolicy, destination_width_enabled
+from .ttkernel_passes import run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
 
@@ -47,104 +48,6 @@ def _package_version(name: str) -> str:
         return package_metadata.version(name)
     except package_metadata.PackageNotFoundError:
         return "source"
-
-
-def _hoist_fp32_transpose_init(init, ir):
-    """Run the long init once per compiler-generated transpose loop."""
-    loop = init.parent
-    if loop.name != "scf.for" or not any(key in loop.attributes for key in ("ttl.subblock_loop_stride", "ttl.tile_loop_stride")):
-        return
-
-    # Repeating unpack hardware setup can clear SrcA_override while MATH
-    # is still transposing the previous subblock's FP32 high and low halves.
-    # Only move across a nonempty loop with the same CBs as its common init.
-    bounds = [operand.owner for operand in loop.operands[:3]]
-    if any(getattr(op, "name", None) != "arith.constant" for op in bounds):
-        raise NotImplementedError("Wormhole FP32 transpose requires static tile loop bounds")
-    lower, upper, step = (ir.IntegerAttr(op.attributes["value"]).value for op in bounds)
-    if lower >= upper or step <= 0:
-        return
-    previous = None
-    for view in loop.block.operations:
-        if view.operation == loop:
-            break
-        previous = view.operation
-    if previous is None or previous.name != "ttkernel.init_sfpu" or list(previous.operands) != list(init.operands):
-        raise NotImplementedError("Wormhole FP32 transpose requires matching loop-invariant input and output CBs")
-
-    source, destination = init.operands
-    for view in init.block.operations:
-        op = view.operation
-        if op == init or op.name.startswith("arith."):
-            continue
-        if op.name in (
-            "affine.linearize_index",
-            "scf.yield",
-            "ttkernel.tile_regs_acquire",
-            "ttkernel.tile_regs_commit",
-            "ttkernel.tile_regs_wait",
-            "ttkernel.tile_regs_release",
-        ):
-            continue
-        if op.name == "ttkernel.transpose_wh_tile" and op.operands[0] == source:
-            continue
-        if op.name in ("ttkernel.pack_tile", "ttkernel.pack_tile_block") and op.operands[1] == destination:
-            continue
-        raise NotImplementedError(f"Cannot hoist Wormhole FP32 transpose initialization across {op.name}")
-    init.move_before(loop)
-
-
-def _configure_wormhole_fp32_transpose(module, bindings):
-    """Preserve FP32 input to transpose on the pinned TT-Lang revision."""
-    ir = bindings.ir
-    attr_name = "ttl.unpack_to_dest_fp32"
-    fp32_buffers = set()
-    for entry in module.operation.attributes["ttl.dfb_allocations"]:
-        tile_type = bindings.ttcore.ir.TileType.maybe_downcast(ir.TypeAttr(entry["element_type"]).value)
-        if tile_type.data_type_as_int == int(bindings.ttcore.DataType.Float32):
-            fp32_buffers.add(ir.IntegerAttr(entry["dfb_index"]).value)
-    if not fp32_buffers:
-        return
-
-    for function in module.body.operations:
-        transpose_buffers = set()
-        transpose_inits = []
-
-        def visit(operation, transpose_buffers=transpose_buffers, transpose_inits=transpose_inits):
-            if operation.name not in ("ttkernel.transpose_wh_tile", "ttkernel.transpose_wh_init"):
-                return ir.WalkResult.ADVANCE
-            cb = operation.operands[0].owner
-            index = ir.IntegerAttr(cb.attributes["arg_index"]).value
-            if index in fp32_buffers:
-                if operation.name == "ttkernel.transpose_wh_init":
-                    transpose_inits.append(operation)
-                else:
-                    transpose_buffers.add(index)
-            return ir.WalkResult.ADVANCE
-
-        function.operation.walk(visit)
-        for init in transpose_inits:
-            _hoist_fp32_transpose_init(init, ir)
-        if transpose_buffers:
-            # The pinned compiler selects FP32 DST but omits the transpose input
-            # from its unpack set. The TT-Metal transpose needs both settings.
-            attrs = function.attributes
-            attrs[attr_name] = ir.DenseI32ArrayAttr.get(sorted(set(attrs[attr_name]) | transpose_buffers), module.context)
-
-
-def _verify_full_fp32_matmul(module, bindings, expected_k_tiles):
-    matmul_k_tiles = []
-
-    def visit(operation):
-        if operation.name == "ttkernel.matmul_block":
-            dimension = operation.operands[-1].owner
-            value = dimension.attributes["value"] if getattr(dimension, "name", None) == "arith.constant" else None
-            matmul_k_tiles.append(bindings.ir.IntegerAttr(value).value if value is not None else None)
-        return bindings.ir.WalkResult.ADVANCE
-
-    module.operation.walk(visit)
-    if matmul_k_tiles != [expected_k_tiles]:
-        raise NotImplementedError(f"TT-Lang could not keep all {expected_k_tiles} K tiles in one FP32 DST matmul")
 
 
 def _compile_prebuilt_module(
@@ -207,9 +110,7 @@ def _compile_prebuilt_module(
             manager = ttl_api.PassManager.parse(f"builtin.module({ttkernel_pipeline})", context=module.context)
             manager.enable_verifier(True)
             manager.run(module.operation)
-            if required:
-                _verify_full_fp32_matmul(module, bindings, full_fp32_k_tiles)
-            _configure_wormhole_fp32_transpose(module, bindings)
+            run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles if required else None)
         else:
             emitc_pipeline = f"{ttkernel_pipeline},{emitc_pipeline}"
         manager = ttl_api.PassManager.parse(f"builtin.module({emitc_pipeline})", context=module.context)

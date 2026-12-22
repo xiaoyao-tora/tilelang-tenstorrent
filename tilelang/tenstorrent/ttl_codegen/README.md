@@ -37,12 +37,20 @@ digest. Normal compilation passes this object directly to the TT-Lang adapter.
 TTL text is available through `inspect_source()` for debugging only; the
 production handoff does not serialize and parse the module.
 
-On Wormhole B0, the adapter enables full-precision unpack for FP32 transpose
-inputs. It moves the long transpose initialization ahead of TT-Lang's tile
+On Wormhole B0, the adapter runs the checks and rewrites in
+[`ttkernel_passes.py`](../ttkernel_passes.py) after TT-Lang schedules TTKernel
+operations and before EmitC lowering. The transpose pass enables full-precision
+unpack for FP32 inputs. It moves the long transpose initialization ahead of TT-Lang's tile
 and subblock loops when the input and output CBs are invariant and the loop
 only transposes and packs tiles. Repeating hardware setup in UNPACK can clear
 `SrcA_override` while MATH is still transposing the previous subblock.
-The adapter leaves user loops in place.
+The pass leaves user loops in place.
+
+When a compute stage pushes an FP32 CB and the next `init_sfpu` consumes it
+to produce BF16, the pack pass inserts `ttkernel.pack_reconfig_data_format`
+for the BF16 output CB immediately before the initialization. This orders the
+format change after pending FP32 writes. The pass only matches transitions
+within a single block separated by CB wait, pop and reserve operations.
 
 The TileLang TT-Lang adapter verifies the received module and drives the pinned
 `ttl-to-ttkernel-pipeline` with the verifier enabled. It then uses the pinned
