@@ -134,3 +134,50 @@ def test_changed_external_kernel_requires_recompilation(compiler_cache, damage):
     assert writes[3].read_bytes() == original
     assert _compile() is second
     assert len(writes) == 6 and len(cache._memory_cache) == 1
+
+
+def test_clear_cache_releases_compiled_objects_only(compiler_cache, monkeypatch):
+    import weakref
+
+    cache, _ = compiler_cache
+    monkeypatch.setattr(cache, "_clear_disk_cache", lambda: pytest.fail("TTNN must leave other backends' disk caches alone"))
+    for _ in range(3):
+        kernel = _compile()
+        assert _compile() is kernel
+        package = weakref.ref(kernel.adapter.compiled_kernel)
+        another = weakref.ref(_compile(dtype="bfloat16"))
+        assert len(cache._memory_cache) == 2
+        del kernel
+        cache.clear_cache()
+        assert not cache._memory_cache
+        assert package() is None and another() is None
+
+
+def test_default_cache_releases_nanobind_objects_before_exit(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    if find_spec("ttl") is None or find_spec("ttnn") is None:
+        pytest.skip("requires TT-Lang and TTNN")
+    script = """
+from testing.python.tenstorrent.runtime.test_tilelang_tenstorrent_cache import _compile, TTNNKernelCache
+def fill():
+    for dtype in ('float32', 'bfloat16'):
+        assert _compile(dtype=dtype) is _compile(dtype=dtype)
+fill()
+assert len(TTNNKernelCache()._memory_cache) == 2
+print("cache populated")
+"""
+    env = dict(os.environ, TTLANG_COMPILE_ONLY="1", TILELANG_DISABLE_CACHE="0", TILELANG_CACHE_DIR=str(tmp_path))
+    child = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[4],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=120,
+    )
+    assert child.returncode == 0 and "cache populated" in child.stdout, child.stdout
+    assert "nanobind: leaked" not in child.stdout, child.stdout

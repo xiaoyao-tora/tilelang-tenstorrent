@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import gc
 from hashlib import sha256
 import json
 
@@ -12,6 +14,8 @@ from tilelang.tenstorrent.ttl_codegen import artifact
 
 class TTNNKernelCache(KernelCache):
     """Reuse compiled TTNN kernels in process without serializing live objects."""
+
+    _shutdown_registered = False
 
     def _generate_key(self, *args, **kwargs):
         # Reuse the complete frontend program, target, pass configuration and
@@ -43,8 +47,22 @@ class TTNNKernelCache(KernelCache):
     def _load_kernel_from_disk(self, *_args, **_kwargs):
         return None
 
+    def clear_cache(self):
+        # This backend never persists executable state. In particular, do
+        # not remove disk entries belonging to other TileLang backends.
+        with self._lock:
+            self._memory_cache.clear()
+        # Launcher closures can keep their own adapter alive in a cycle.
+        # Run finalizers outside the cache lock and before nanobind teardown.
+        gc.collect()
+
     def _save_kernel_to_disk(self, *_args, **_kwargs):
-        return None
+        # KernelCache calls this after a successful compilation. Register
+        # once, after the optional native bindings installed their exit hooks.
+        with self._lock:
+            if not self._shutdown_registered:
+                atexit.register(self.clear_cache)
+                self._shutdown_registered = True
 
 
 __all__ = ["TTNNKernelCache"]
