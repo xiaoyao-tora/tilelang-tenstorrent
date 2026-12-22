@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from tvm import IRModule, tirx
+
+
+# TTLVerifyPipeNetGuards.cpp, kMaxPipeScheduleNodesPerLaunchNode.
+_MAX_PIPE_EVENTS_PER_NODE = 4096
 
 
 class RecordResolutionError(NotImplementedError):
@@ -43,6 +48,16 @@ def resolve_transport_records(mod: IRModule) -> dict[int, tuple[ResolvedPipeReco
 
     if mod.attrs is None or "tt.transport_families" not in mod.attrs:
         raise RecordResolutionError("missing tt.transport_families")
+    # Even a unicast contributes three events across the grid. Reject an
+    # impossible compact row count before allocating any decoded columns.
+    families = mod.attrs["tt.transport_families"]
+    grid = mod.attrs.get("tt.launch_grid")
+    if grid is not None:
+        count = sum(int(family.positions.count) for family in families)
+        if 3 * count > int(grid.x) * int(grid.y) * _MAX_PIPE_EVENTS_PER_NODE:
+            raise NotImplementedError(
+                f"{count} static Pipe records cannot fit the {grid.x}x{grid.y} launch grid with {_MAX_PIPE_EVENTS_PER_NODE} events per node"
+            )
     records: dict[int, list[ResolvedPipeRecord]] = {}
     required = (
         "pipe_net_id",
@@ -54,15 +69,15 @@ def resolve_transport_records(mod: IRModule) -> dict[int, tuple[ResolvedPipeReco
         "destination_end_x",
         "destination_end_y",
     )
-    for family in mod.attrs["tt.transport_families"]:
+    for family in families:
         fields = family.fields
         missing = [name for name in required if name not in fields]
         if missing:
             raise RecordResolutionError("transport family is missing fields: " + ", ".join(missing))
-        columns = {name: _column_values(fields[name]) for name in required}
         count = int(family.positions.count)
-        if any(len(column) != count for column in columns.values()):
+        if any(int(fields[name].count) != count for name in required):
             raise RecordResolutionError("transport family columns have inconsistent lengths")
+        columns = {name: _column_values(fields[name]) for name in required}
         contract = str(family.prototype.contract)
         if contract not in ("point_to_point", "collective"):
             raise RecordResolutionError(f"unsupported transport contract {contract!r}")
@@ -121,6 +136,47 @@ def resolve_row_broadcast_sources(mod: IRModule, record: tirx.Call) -> range | N
     return range(width)
 
 
+def check_pipe_schedule_budget(nets: dict[int, tuple[ResolvedPipeRecord, ...]]) -> int:
+    """Return the peak number of static Pipe events on a single launch node.
+
+    Lower emits one record per lexical transfer relation. TT-Lang specializes
+    each foreach at the matching endpoints. Repeating its enclosing scf.for
+    changes the execution count of each definition, not the schedule size.
+    """
+    corners = defaultdict(Counter)
+
+    def add_rectangle(x0, y0, x1, y1, weight):
+        corners[x0][y0] += weight
+        corners[x0][y1] -= weight
+        corners[x1][y0] -= weight
+        corners[x1][y1] += weight
+
+    for records in nets.values():
+        for record in records:
+            # One BRISC send and one NCRISC post/wait pair per receiver.
+            # A multicast can also deliver to the sender's own Core.
+            x, y = record.source
+            add_rectangle(x, y, x + 1, y + 1, 1)
+            add_rectangle(*record.destination_begin, *record.destination_end, 2)
+
+    # Sweep only rectangle boundaries. No endpoint list or occurrence table
+    # is needed, even for a multicast covering the whole launch grid.
+    active = Counter()
+    peak = 0
+    for x in sorted(corners):
+        active.update(corners[x])
+        events = 0
+        for y in sorted(active):
+            events += active[y]
+            if events > _MAX_PIPE_EVENTS_PER_NODE:
+                raise NotImplementedError(
+                    f"TT-Lang Pipe schedule has {events} events at core_x={x}, core_y={y}, "
+                    f"exceeding the per-node limit of {_MAX_PIPE_EVENTS_PER_NODE}"
+                )
+            peak = max(peak, events)
+    return peak
+
+
 @dataclass(frozen=True)
 class PipeNetBinding:
     records: tuple[ResolvedPipeRecord, ...]
@@ -147,8 +203,10 @@ class PipeNetBinding:
 
 
 def build_pipenet_bindings(bindings, context, mod: IRModule, *, partition_points=True):
+    nets = resolve_transport_records(mod)
+    check_pipe_schedule_budget(nets)
     result = {}
-    for pipe_net_id, records in resolve_transport_records(mod).items():
+    for pipe_net_id, records in nets.items():
         pipe_records = [
             bindings.ttl.PipeRecordAttr.get(
                 context,
@@ -186,5 +244,6 @@ __all__ = [
     "RecordResolutionError",
     "ResolvedPipeRecord",
     "build_pipenet_bindings",
+    "check_pipe_schedule_budget",
     "resolve_transport_records",
 ]

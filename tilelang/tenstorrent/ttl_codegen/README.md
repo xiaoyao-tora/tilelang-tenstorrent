@@ -52,6 +52,14 @@ run inside each matching PipeNet callback. The enclosing Device guards and
 loops own the reservation, publication and occurrence count. Multicast keeps
 its complete destination range.
 
+Before creating Pipe attributes, the emitter counts static schedule events
+per launch coordinate across all PipeNets. A send contributes one event
+and each receiver contributes a post and a wait, including a sender that
+receives its own multicast. The pinned TT-Lang limit is 4096 events per
+coordinate. A rectangular range needs one callback per direction and its
+enclosing loop does not multiply the count. Static record count, serialized
+module size and build time are separate measurements.
+
 AllGather stores each rank into a view of the reserved output before releasing
 that input. Larger contributions use rectangular subblocks of at most four
 tiles so the pinned compiler can trace each destination offset to the original
