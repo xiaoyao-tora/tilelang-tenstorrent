@@ -61,6 +61,7 @@ def test_specialized_transport_needs_no_hard_precision(arch):
         ("rms_norm.default", 1),
         ("softmax.default", 2),
         (FLASH, 2),
+        ("flash_attention.mixed", 2),
     ],
 )
 def test_row_reduction_preference_and_resolved_config(arch, case_id, row_reductions, capsys):
@@ -81,7 +82,7 @@ def test_row_reduction_preference_and_resolved_config(arch, case_id, row_reducti
         artifact = adapter.device_artifact
         (policy,) = artifact.metadata.precision_policy
         assert policy.destination_width == ("bits32_required" if expected_fp32 else "bits16_required")
-        assert policy.matmul_full_fp32 == ("allowed" if expected_fp32 else "forbidden")
+        assert policy.matmul_full_fp32 == {FLASH: "forbidden", "flash_attention.mixed": "required"}.get(case_id, "allowed")
         module = artifact.mlir_module
         package = adapter.compiled_kernel
         kernel_info = ttl_api.get_ttkernel_names(module)

@@ -29,8 +29,8 @@ _CONTROLS = (
     replace(get_workload("layer_norm.multicore"), id="layer_norm.fp32", parameters=(("input_dtype", "float32"),)),
 )
 _CASES = [pytest.param(case, arch, id=f"{case.id}-{arch}") for case in (*ALL_WORKLOADS, *_CONTROLS) for arch in case.architectures]
-_FULL_K = r"matmul_full_fp32=required needs a TT-Lang hard-require API"
 _REQUIRES_FULL_K = {
+    "flash_attention.mixed",
     "matmul_bias.default",
     "matmul_k_accumulation.default",
     "norm_mlp_residual.default",
@@ -352,16 +352,33 @@ def test_cast_inside_fp32_state_loop(arch, offline_jit):
     assert offline_jit(main, arch).adapter.compiled_kernel.num_tensors == 2
 
 
-@pytest.mark.parametrize("arch", get_workload("flash_attention.multicore").architectures)
+@pytest.mark.parametrize("arch", get_workload("flash_attention.mixed").architectures)
+@pytest.mark.parametrize(
+    "options,k_tiles",
+    [
+        ({}, (1, 1)),
+        ({"seq_kv": 128, "block_kv": 64}, (1, 2)),
+        ({"head_dim": 64, "heads": 2, "seq_q": 128, "seq_kv": 128, "causal": True}, (2, 1)),
+    ],
+)
 @pytest.mark.usefixtures("offline_jit")
-def test_mixed_flash_attention_rejects_unproven_full_k_even_with_strict_accumulation(arch):
+def test_mixed_flash_attention_full_k(arch, options, k_tiles):
     case = get_workload("flash_attention.multicore")
-    program = case.factory(**dict(case.parameters, accum_dtype="float32"))
-    with pytest.raises(NotImplementedError, match=_FULL_K):
-        tilelang.compile(
-            program,
-            target={"kind": "tenstorrent", "arch": arch},
-            target_host="c",
-            execution_backend="ttnn",
-            compile_flags=["--ttl-matmul-full-fp32", "--ttl-strict-f32-acc"],
-        )
+    program = case.factory(**dict(case.parameters, accum_dtype="float32", **options))
+    adapter = tilelang.compile(
+        program,
+        target={"kind": "tenstorrent", "arch": arch},
+        target_host="c",
+        execution_backend="ttnn",
+        compile_flags=["--ttl-matmul-full-fp32", "--ttl-strict-f32-acc"],
+    ).adapter
+    qk, pv = adapter.device_artifact.metadata.dst_gemm.blocks
+    assert (qk.transpose_rhs, pv.transpose_rhs) == (True, False)
+    assert (qk.k, pv.k) == k_tiles
+    assert (qk.n, pv.n) == k_tiles[::-1]
+    assert qk.loops == pv.loops == (((0, 2), (0, 2), (0, 4)) if options.get("causal") else ((0, 2),))
+    assert qk.panel_reuse == (1, 0) and pv.panel_reuse == (0, 0)
+    package = adapter.compiled_kernel
+    assert package.num_tensors == (5 if options.get("causal") else 4)
+    (compute,) = (cfg for (_, kind), cfg in zip(package.kernel_paths, package.kernel_configs, strict=True) if kind == "compute")
+    assert compute.fp32_dest_acc_en

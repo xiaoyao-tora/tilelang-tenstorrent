@@ -62,6 +62,27 @@ def _case(
     )
 
 
+def _attention(workload_id, *, head_dim, accum_dtype):
+    return _case(
+        workload_id,
+        make_flash_attention,
+        tags={"attention", "broadcast", "gemm", "multicore", "reduction"},
+        required_stages=_JIT_STAGES,
+        parameters=(
+            ("batch", 1),
+            ("heads", 1),
+            ("seq_q", 64),
+            ("seq_kv", 64),
+            ("head_dim", head_dim),
+            ("core_q", 2),
+            ("core_bh", 1),
+            ("block_q", 32),
+            ("block_kv", 32),
+            ("accum_dtype", accum_dtype),
+        ),
+    )
+
+
 ALL_WORKLOADS = (
     _case(
         "broadcast_elementwise.default",
@@ -87,24 +108,8 @@ ALL_WORKLOADS = (
         tags={"broadcast", "elementwise", "reduction"},
         required_stages=_JIT_STAGES,
     ),
-    _case(
-        "flash_attention.multicore",
-        make_flash_attention,
-        tags={"attention", "broadcast", "gemm", "multicore", "reduction"},
-        required_stages=_JIT_STAGES,
-        parameters=(
-            ("batch", 1),
-            ("heads", 1),
-            ("seq_q", 64),
-            ("seq_kv", 64),
-            ("head_dim", 32),
-            ("core_q", 2),
-            ("core_bh", 1),
-            ("block_q", 32),
-            ("block_kv", 32),
-            ("accum_dtype", "bfloat16"),
-        ),
-    ),
+    _attention("flash_attention.multicore", head_dim=32, accum_dtype="bfloat16"),
+    _attention("flash_attention.mixed", head_dim=64, accum_dtype="float32"),
     _case(
         "fused_elementwise_pipeline.default",
         make_fused_elementwise_pipeline,

@@ -15,7 +15,7 @@ environment is unavailable.
 Previous Wormhole B0 runs covered the cases in the table below. The shared
 GEMM tests, eight full-K GEMM workloads, revised repeated launches, six
 reduction workloads, 14 collective cases, seven loop cases, two runtime cases
-and five communication and attention cases still await device validation.
+and six communication and attention cases still await device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -111,13 +111,16 @@ checks require device execution even when offline compilation succeeds.
 [Communication and attention tests](test_communication.py) exercise two
 independent transfers with identical endpoints, a single transfer and
 orthogonal broadcasts over one and three iterations. These four tests
-expect exact results. The fifth compiles the registered all-BF16
-FlashAttention and checks it against a dense FP32 softmax of the same
-BF16 inputs. Its temporary tolerances of 0.02 absolute and 0.03 relative
-come from the rounded CPU reference at seed 17. Keep the measured error
-and any row reduction fallback warnings separate for each architecture.
+expect exact results. Both FlashAttention variants use a dense FP32 softmax
+reference computed from the same BF16 inputs at seed 17. The all-BF16
+case uses a head dimension of 32. The mixed case uses a head dimension of
+64, FP32 GEMM accumulators and FP32 online state. On its fourth query the
+two halves of the dot product contribute 512 ± 1 and −512. Premature BF16
+rounding would turn both scores into zero before scaling. Both cases use
+provisional tolerances of 0.02 absolute and 0.03 relative. Record the measured
+errors and row reduction fallback warnings separately for each architecture.
 
-Run the 57 default cases covering TTNN tensor transfers, single-core
+Run the 58 default cases covering TTNN tensor transfers, single-core
 correctness, shared and full-K GEMM, repeated launches, reduction workloads,
 collectives, loops, runtime checks and attention.
 

@@ -32,23 +32,27 @@ def _compile(artifact, monkeypatch):
 
 @pytest.mark.parametrize("arch", ["blackhole", "wormhole_b0"])
 @pytest.mark.parametrize("k", [32, 96])
-def test_rectangular_gemm(arch, k, monkeypatch):
+@pytest.mark.parametrize("transpose_rhs", [False, True])
+def test_rectangular_gemm(arch, k, transpose_rhs, monkeypatch):
+    rhs_shape = (64, k) if transpose_rhs else (k, 64)
+
     @T.prim_func
-    def rectangular(a: T.Tensor((32, k), "bfloat16"), b: T.Tensor((k, 64), "bfloat16"), out: T.Tensor((32, 64), "bfloat16")):
+    def rectangular(a: T.Tensor((32, k), "bfloat16"), b: T.Tensor(rhs_shape, "bfloat16"), out: T.Tensor((32, 64), "bfloat16")):
         with T.Kernel(1, 1, threads=1):
             x = T.alloc_shared((32, k), "bfloat16")
-            y = T.alloc_shared((k, 64), "bfloat16")
+            y = T.alloc_shared(rhs_shape, "bfloat16")
             acc = T.alloc_fragment((32, 64), "float32")
             dst = T.alloc_shared((32, 64), "bfloat16")
             T.copy(a, x)
             T.copy(b, y)
-            T.gemm(x, y, acc, clear_accum=True)
+            T.gemm(x, y, acc, transpose_B=transpose_rhs, clear_accum=True)
             for i, j in T.Tiles(dst):
                 dst[i, j] = T.cast(acc[i, j] + 1.0, "bfloat16")
             T.copy(dst, out)
 
     artifact = _build(rectangular, arch)
     (plan,) = artifact.metadata.dst_gemm.blocks
+    assert plan.transpose_rhs == transpose_rhs
     assert (plan.m, plan.n, plan.k) == (1, 2, k // 32)
     assert artifact.inspect_source().count("ttl.tile_store") == 2
     assert _compile(artifact, monkeypatch).count("matmul_block(") == 1
@@ -151,4 +155,62 @@ def test_check_every_guarded_gemm(monkeypatch):
 
     monkeypatch.setattr(ttlang_adapter, "verify_dst_gemm", corrupt)
     with pytest.raises(RuntimeError, match="incorrect physical CB format or size"):
+        _compile(artifact, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "fault,diagnostic",
+    [
+        ("trip_count", "incorrect GEMM loop bounds"),
+        ("hoisted_wait", "missing full-panel wait"),
+        ("early_pop", "missing full-panel wait"),
+        ("transpose", "incorrect ttkernel.matmul_block operand 5"),
+        ("rhs_stride", "incorrect ttkernel.matmul_block operand 3"),
+        ("partial_k", "incorrect scf.for operand 1"),
+        ("second_gemm", "incorrect ttkernel.matmul_block operand 5"),
+        ("backedge", "GEMM loop backedge"),
+    ],
+)
+def test_reject_corrupt_loop_gemms(monkeypatch, fault, diagnostic):
+    artifact = _build(get_workload("flash_attention.mixed").build())
+    from ttl import ir
+    from ttl.dialects import ttkernel
+
+    verify = ttlang_adapter.verify_dst_gemm
+
+    def corrupt(api, module, plan):
+        with module.context, ir.Location.unknown(module.context):
+            func = next(f for f in module.body.operations if f.attributes["sym_name"].value == plan.symbol)
+            outer = list(func.body.blocks[0].operations)
+            loop = next(op for op in outer if op.operation.name == "scf.for")
+            inner = list(loop.body.operations)
+            reduction = next(op for op in inner if op.operation.name == "scf.for")
+            qk = next(op for op in reduction.body.operations if op.operation.name == "ttkernel.matmul_block")
+            pv = next(op for op in inner if op.operation.name == "ttkernel.matmul_block")
+            if fault == "trip_count":
+                loop.operands[1] = loop.operands[2]
+            elif fault == "hoisted_wait":
+                # Move the entire K lifetime outside the loop. Counts still balance.
+                wait = next(op for op in inner if op.operation.name == "ttkernel.cb_wait_front" and op.operands[0] == qk.operands[1])
+                pop = next(op for op in inner if op.operation.name == "ttkernel.cb_pop_front" and op.operands[0] == qk.operands[1])
+                wait.operation.move_before(loop.operation)
+                pop.operation.move_after(loop.operation)
+            elif fault == "early_pop":
+                pop = next(op for op in outer if op.operation.name == "ttkernel.cb_pop_front" and op.operands[0] == qk.operands[0])
+                pop.operation.move_before(loop.operation)
+            elif fault == "transpose":
+                qk.operands[5] = pv.operands[5]
+            elif fault == "rhs_stride":
+                qk.operands[3] = qk.operands[4]
+            elif fault == "partial_k":
+                reduction.operands[1] = reduction.operands[2]
+            elif fault == "second_gemm":
+                pv.operands[5] = qk.operands[5]
+            elif fault == "backedge":
+                with ir.InsertionPoint(inner[-1]):
+                    ttkernel.pack_reconfig_l1_acc(qk.operands[5])
+            verify(api, module, plan)
+
+    monkeypatch.setattr(ttlang_adapter, "verify_dst_gemm", corrupt)
+    with pytest.raises(RuntimeError, match=diagnostic):
         _compile(artifact, monkeypatch)

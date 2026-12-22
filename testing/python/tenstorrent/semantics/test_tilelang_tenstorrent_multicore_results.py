@@ -5,12 +5,12 @@ import pytest
 import torch
 
 from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
-from testing.python.tenstorrent._support.multicore_cases import COMMUNICATION_CASES, FLASH, multicore_case
+from testing.python.tenstorrent._support.multicore_cases import COMMUNICATION_CASES, FLASH, MIXED_FLASH, MULTICORE_CASES, multicore_case
 from testing.python.tenstorrent._support.reference import interpret
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
-@pytest.mark.parametrize("name", (*COMMUNICATION_CASES, FLASH))
+@pytest.mark.parametrize("name", MULTICORE_CASES)
 def test_multicore_device_results(arch, name):
     case = multicore_case(name)
     device = lower_and_roundtrip(case.program, symbol="main", arch=arch).device
@@ -44,3 +44,14 @@ def test_attention_rejects_replaying_first_panel(panel):
     actual = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
     with pytest.raises(AssertionError):
         case.check(actual)
+
+
+def test_mixed_attention_detects_early_qk_rounding():
+    case = multicore_case(MIXED_FLASH)
+    q, k, v = (x.float() for x in case.inputs)
+    scores = q[..., :32] @ k[..., :32].transpose(-2, -1)
+    rounded = scores.bfloat16().float() + q[..., 32:] @ k[..., 32:].transpose(-2, -1)
+    assert torch.all(rounded[:, :, 3] == 0)
+    corrupted = (rounded / 8).softmax(-1) @ v
+    with pytest.raises(AssertionError):
+        case.check(corrupted)

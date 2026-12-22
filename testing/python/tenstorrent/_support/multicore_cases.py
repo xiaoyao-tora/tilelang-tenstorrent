@@ -11,6 +11,8 @@ from testing.python.tenstorrent.workloads import get_workload
 
 COMMUNICATION_CASES = ("point", "same-endpoints", "orthogonal", "orthogonal-loop")
 FLASH = "flash_attention.multicore"
+MIXED_FLASH = "flash_attention.mixed"
+MULTICORE_CASES = (*COMMUNICATION_CASES, FLASH, MIXED_FLASH)
 
 
 @dataclass(frozen=True)
@@ -78,8 +80,8 @@ def _orthogonal(rounds):
     return main
 
 
-def _attention():
-    case = get_workload(FLASH)
+def _attention(name):
+    case = get_workload(name)
     params = dict(case.parameters)
     seed = 17
     generator = torch.Generator().manual_seed(seed)
@@ -98,17 +100,25 @@ def _attention():
     k[:, :, split:, 0] = 1
     v[:, :, :split] -= 0.5
     v[:, :, split:] += 0.5
-    # Compare online BF16 against one dense FP32 softmax of the actual BF16 inputs.
+    if name == MIXED_FLASH:
+        # On row 3 the first K tile contributes 512 +/- 1, the second
+        # contributes -512. Premature BF16 packing makes both scores zero.
+        q[..., [1, 2, 32]] = 0
+        q[:, :, 3] = 0
+        q[:, :, 3, [1, 2, 32]] = 1
+        k[..., 1], k[..., 32] = 512, -512
+        k[:, :, :split, 2], k[:, :, split:, 2] = -1, 1
+    # Compare online attention against one dense FP32 softmax of the actual BF16 inputs.
     scores = (q.float() @ k.float().transpose(-2, -1)) / math.sqrt(width)
     expected = scores.softmax(dim=-1) @ v.float()
-    # The rounded Device model differs by up to 0.00942 on this seed. Allow
-    # twice that absolute error near zero and 3% relative error at larger values.
+    # At seed 17 the rounded Device model differs by up to 0.00942 (all BF16)
+    # and 0.00548 (mixed). Keep the same provisional device tolerances.
     return MulticoreCase(case.build(), (q, k, v), expected, params["seq_kv"] // split, rtol=0.03, atol=0.02, seed=seed)
 
 
 def multicore_case(name):
-    if name == FLASH:
-        return _attention()
+    if name in (FLASH, MIXED_FLASH):
+        return _attention(name)
     if name not in COMMUNICATION_CASES:
         raise ValueError(f"Unknown communication case {name}")
     rounds = 3 if name == "orthogonal-loop" else 1

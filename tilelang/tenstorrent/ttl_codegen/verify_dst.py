@@ -147,6 +147,15 @@ class _Buffers:
             return self
         return self.parent.owner(cb) if self.parent else None
 
+    def check_panel(self, cb, tiles, reuse):
+        # Hoisting an iteration-local wait would silently reuse stale data.
+        # Match the exact scope, then require a pop in that same scope.
+        owner = self
+        for _ in range(reuse):
+            _require(owner.parent is not None, "missing enclosing panel scope")
+            owner = owner.parent
+        _require(owner.live.get(cb) == tiles, "missing full-panel wait in the expected scope")
+
     def check(self, op):
         if op.name in ("ttkernel.cb_reserve_back", "ttkernel.cb_push_back"):
             cb, count = op.operands
@@ -188,9 +197,8 @@ def _verify_blocks(seq, plan, checked_cb):
         _require(len(gemm.physical_cbs) == 3 and 0 < gemm.slots <= 4, "invalid GEMM allocation or slot range")
         results.add(checked_cb(gemm.physical_cbs[2], "float32", gemm.slots))
 
-    def visit(block, allowed, packer_on, parent=None, inherited_dst=False):
-        # Inputs may feed multiple products before their last use. Require
-        # their wait, all GEMM uses and a matching pop in one control block.
+    def visit(block, allowed, packer_on, parent=None, inherited_dst=False, loops=()):
+        has_gemm = False
         buffers = _Buffers(results, parent)
         acquired = False
         while block.pos < len(block.ops):
@@ -204,11 +212,16 @@ def _verify_blocks(seq, plan, checked_cb):
                 _require(not packer_on, "Packer L1 accumulation may be enabled at GEMM entry")
                 gemm = next(pending, None)
                 _require(allowed and gemm is not None, "unexpected GEMM transaction")
+                has_gemm = True
+                _require(len(loops) == len(gemm.loops), "incorrect GEMM loop nesting")
+                for loop, (lo, hi) in zip(loops, gemm.loops, strict=True):
+                    _require(tuple(map(_constant, loop.operands)) == (lo, hi, 1), "incorrect GEMM loop bounds")
                 x, y, out = gemm.physical_cbs
                 lhs = checked_cb(x, gemm.storage, gemm.m * gemm.k)
                 rhs = checked_cb(y, gemm.storage, gemm.k * gemm.n)
                 output = checked_cb(out, "float32", gemm.slots)
-                _require(buffers.live.get(lhs) == gemm.m * gemm.k and buffers.live.get(rhs) == gemm.k * gemm.n, "missing full-panel wait")
+                buffers.check_panel(lhs, gemm.m * gemm.k, gemm.panel_reuse[0])
+                buffers.check_panel(rhs, gemm.k * gemm.n, gemm.panel_reuse[1])
                 _require(
                     buffers.owner(output) is None,
                     "GEMM result overwrites a live CB",
@@ -232,25 +245,32 @@ def _verify_blocks(seq, plan, checked_cb):
             after = packer_on
             for region in op.regions:
                 for nested in region.blocks:
-                    after |= visit(
+                    is_loop = op.name == "scf.for"
+                    exit_packer, nested_gemm = visit(
                         _Block(nested),
-                        allowed and op.name == "scf.if",
+                        allowed and (is_loop or (op.name == "scf.if" and not loops)),
                         packer_on,
                         buffers,
                         inherited_dst or acquired,
+                        (*loops, op) if is_loop else loops,
                     )
+                    if is_loop and nested_gemm:
+                        _require(not exit_packer, "Packer L1 accumulation may be enabled on GEMM loop backedge")
+                    has_gemm |= nested_gemm
+                    after |= exit_packer
             packer_on = after
             block.pos += 1
         buffers.finish()
         _require(not acquired, "missing DST release")
-        return packer_on
+        return packer_on, has_gemm
 
     visit(seq, True, False)
     _require(next(pending, None) is None, "missing GEMM transaction")
 
 
 def _verify_transaction(seq, plan, lhs, rhs, output, cbs=None, sizes=None):
-    dims = (0, plan.n, plan.m, plan.k)
+    transpose_rhs = not isinstance(plan, DstGemm) and plan.transpose_rhs
+    dims = (int(transpose_rhs), plan.n, plan.m, plan.k)
     seq.take("ttkernel.cb_reserve_back", output, plan.slots)
     seq.take("ttkernel.mm_block_init", lhs, rhs, output, *dims)
     seq.take("ttkernel.tile_regs_acquire")
@@ -258,7 +278,7 @@ def _verify_transaction(seq, plan, lhs, rhs, output, cbs=None, sizes=None):
 
     def matmul(block, kt):
         rhs_index = kt
-        if plan.k > 1 and plan.n > 1:
+        if not transpose_rhs and plan.k > 1 and plan.n > 1:
             rhs_index = block.take("arith.muli", kt, plan.n).result
         block.take("ttkernel.matmul_block", lhs, rhs, kt, rhs_index, 0, *dims)
 

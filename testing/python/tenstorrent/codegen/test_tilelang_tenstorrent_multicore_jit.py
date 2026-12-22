@@ -6,12 +6,12 @@ from pathlib import Path
 import pytest
 import torch
 
-from testing.python.tenstorrent._support.multicore_cases import COMMUNICATION_CASES, FLASH, multicore_case
+from testing.python.tenstorrent._support.multicore_cases import MULTICORE_CASES, multicore_case
 from testing.python.tenstorrent.hardware.utils import compile_kernel
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
-@pytest.mark.parametrize("name", (*COMMUNICATION_CASES, FLASH))
+@pytest.mark.parametrize("name", MULTICORE_CASES)
 def test_multicore_jit(arch, name, monkeypatch):
     if any(importlib.util.find_spec(package) is None for package in ("ttl", "ttnn")):
         pytest.skip("requires the pinned TT-Lang compiler and TTNN")

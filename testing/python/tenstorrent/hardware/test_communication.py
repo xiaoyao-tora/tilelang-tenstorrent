@@ -1,16 +1,16 @@
-"""Check direct transfers, orthogonal multicast and generated BF16 FlashAttention on TTNN."""
+"""Check direct transfers, orthogonal multicast and generated FlashAttention on TTNN."""
 
 import math
 
 import pytest
 import torch
 
-from testing.python.tenstorrent._support.multicore_cases import COMMUNICATION_CASES, FLASH, multicore_case
+from testing.python.tenstorrent._support.multicore_cases import MULTICORE_CASES, multicore_case
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device, to_device
 
 
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("name", (*COMMUNICATION_CASES, FLASH))
+@pytest.mark.parametrize("name", MULTICORE_CASES)
 def test_multicore_results(request, ttnn_module, tt_device, tt_arch, name):
     case = multicore_case(name)
     dtype = case.inputs[0].dtype

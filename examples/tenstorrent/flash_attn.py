@@ -1,8 +1,8 @@
 """Construct initial FlashAttention TIRX using ``T.comm.broadcast``.
 
 This example uses the same frontend contract as summa_transfer.py. The frontend
-captures ``tl.tt.transfer`` operations; executable TTL lowering and device execution remain
-separate backend work.
+captures ``tl.tt.transfer`` operations. The compiler tests cover offline TTL
+lowering and TTNN packaging on Wormhole B0 and Blackhole.
 
 The frontend captures the following contract for subsequent lowering:
 
@@ -18,10 +18,9 @@ The frontend captures the following contract for subsequent lowering:
 * With ``core_q == 1``, each Core loads K/V locally and no transfer is emitted.
 
 Only aligned shapes are accepted. T.Tiles operates on rank-2 shared and fragment
-buffers. Every GEMM has a uniquely initialized accumulator; the online output
+buffers. Every GEMM has a uniquely initialized accumulator. The online output
 state remains compute-local while padded row statistics stay in shared DFBs.
-TTL lowering, compute materialization and hardware budgets still require backend
-support and device validation.
+Device execution still requires enough local memory and an available grid.
 """
 
 import math
@@ -103,9 +102,10 @@ def make_flash_attention(
     The recommended configuration uses BF16 inputs/outputs with FP32 GEMM
     accumulation and online state. Each BF16 GEMM result materializes only after
     its complete K reduction, then reloads as FP32 for softmax or online output
-    accumulation. All-BF16 remains an explicit low-precision frontend mode;
-    all-FP32 remains available for reference Device lowering. TTL compilation
-    and device execution are separate validation stages.
+    accumulation. All-BF16 remains an explicit low-precision frontend mode.
+    All-FP32 remains available for reference Device lowering. The mixed path
+    verifies the final full-K GEMM schedule for both products in each KV
+    iteration. Row reduction precision is a separate hardware capability.
     """
     seq_kv = seq_q if seq_kv is None else seq_kv
     output_dtype = input_dtype if output_dtype is None else output_dtype

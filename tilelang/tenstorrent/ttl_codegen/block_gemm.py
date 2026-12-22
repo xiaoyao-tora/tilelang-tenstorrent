@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from tvm import tirx
 
 from .. import transform
-from .resources import column_values, family_descriptor_map, resource_alias_prologue, resolve_resource_operand
+from .resources import column_values, family_descriptor_map, resource_alias_prologue, resolve_resource_operand, stream_selector
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,10 @@ class BlockGemm:
     n: int
     k: int
     storage: str
+    transpose_rhs: bool
+    loops: tuple[tuple[int, int], ...]
+    # How many enclosing loops reuse each panel from an earlier wait.
+    panel_reuse: tuple[int, int]
     physical_cbs: tuple[int, ...] = ()
 
     @property
@@ -38,9 +42,9 @@ class BlockGemms:
 def analyze_block_gemms(mod) -> BlockGemms | None:
     """Prove that each update covers an entire zero-initialized accumulator.
 
-    Per-Core bodies can be guarded. Within each body, require straight-line
-    updates and match all the accumulator descriptors independently of the
-    order in which other compute values and transport operations occur.
+    Within a serial loop only accept independent compute values initialized
+    in the same iteration. A loop-carried accumulator needs a separate proof
+    spanning its entire reduction, even if its initial value was zero.
     """
     if not mod.attrs.get("tt.accumulator_families"):
         return None
@@ -86,17 +90,45 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
         elif not isinstance(stmt, tirx.Bind):
             yield stmt
 
+    def statements(body, loops=()):
+        # Each syntactic loop body has its own zero definitions. Even when
+        # a unit-trip loop folds away, its definitions remain local here.
+        zeros = set()
+        for stmt in body.seq if isinstance(body, tirx.SeqStmt) else [body]:
+            if (
+                isinstance(stmt, tirx.For)
+                and stmt.kind == tirx.ForKind.SERIAL
+                and "tt.pipeline_stages" not in stmt.annotations
+                and isinstance(stmt.min, tirx.IntImm)
+                and isinstance(stmt.extent, tirx.IntImm)
+                and int(stmt.extent) > 0
+            ):
+                start = max(0, int(stmt.min))  # emit_for rebases negative loop counters.
+                yield from statements(stmt.body, (*loops, (start, start + int(stmt.extent))))
+            else:
+                yield stmt, loops, zeros
+
     blocks = []
     for body in work_items(func.body):
-        zeros, initialized, updated = set(), set(), set()
-        covered = set()
-        for stmt in body.seq if isinstance(body, tirx.SeqStmt) else [body]:
+        initialized, updated, covered = set(), set(), set()
+        waits = {}
+        for stmt, loops, zeros in statements(body):
             if not isinstance(stmt, tirx.Evaluate) or not isinstance(stmt.value, tirx.Call):
                 return None
             call = stmt.value
             name, args = str(call.op.name), call.args
             kind = call.annotations.get("tt.compute_kind")
             kind = str(getattr(kind, "value", kind))
+            # TT-Lang folds unit-trip loops during canonicalization.
+            bounds = tuple((lo, hi) for lo, hi in loops if hi - lo > 1)
+            if name in ("tl.tt.dfb_wait", "tl.tt.dfb_release") and stream_selector(args[0]) is None:
+                panel = resource(args[0], "dfb_stream")
+                if name == "tl.tt.dfb_wait":
+                    waits[panel] = bounds
+                else:
+                    waits.pop(panel, None)
+            if loops and name in ("tl.tt.accumulator_init", "tl.tt.accumulator_materialize", "tl.tt.gemm_update"):
+                return None
             if name == "tl.tt.compute_value" and kind == "fill":
                 expr = call.annotations.get("tt.expression")
                 if isinstance(expr, tirx.FloatImm) and float(expr.value) == 0:
@@ -115,8 +147,10 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
             if name not in ("tl.tt.compute_value_gemm", "tl.tt.gemm_update"):
                 continue
             result = None
+            transpose_rhs = False
             if name == "tl.tt.compute_value_gemm":
-                if int(call.annotations["tt.transpose_a"]) or int(call.annotations["tt.transpose_b"]):
+                transpose_rhs = bool(int(call.annotations["tt.transpose_b"]))
+                if int(call.annotations["tt.transpose_a"]):
                     return None
                 out = resource(args[0], "compute_value")
                 old = resource(args[3], "compute_value")
@@ -143,6 +177,8 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
                 return None
             m, k = map(int, x.block_shape_in_tiles)
             r, n = map(int, y.block_shape_in_tiles)
+            if transpose_rhs:
+                r, n = n, r
             shape = (32 * m, 32 * n)
             if r != k or k != int(desc.full_k_tiles) or not 0 < m * n <= 4:
                 return None
@@ -155,7 +191,10 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
                 return None
             if str(desc.accumulation_dtype) != "float32":
                 return None
-            blocks.append(BlockGemm(lhs, rhs, m, n, k, storage))
+            if any(i not in waits or bounds[: len(waits[i])] != waits[i] for i in (lhs, rhs)):
+                return None
+            reuse = (len(bounds) - len(waits[lhs]), len(bounds) - len(waits[rhs]))
+            blocks.append(BlockGemm(lhs, rhs, m, n, k, storage, transpose_rhs, bounds, reuse))
         if initialized != updated or (covered and covered != descriptors.keys()):
             return None
     return BlockGemms(str(func.attrs["global_symbol"]), tuple(blocks)) if blocks else None
@@ -180,7 +219,7 @@ def emit_block_gemm(emitter, a, b):
     reserved = ttl.cb_reserve(typ, cb)
     section = ttl.dst_section()
     with ir.InsertionPoint(ir.Block.create_at_start(section.body, [])):
-        ttl.tile_matmul_block(lhs.type.element_type, lhs, rhs, index(0))
+        ttl.tile_matmul_block(lhs.type.element_type, lhs, rhs, index(0), transpose_rhs=plan.transpose_rhs)
         # As in emit_dst_gemm, tile_store reads the explicit DST slot. Do not
         # stage a BF16 matmul result and widen it after rounding.
         tile = unrealized_conversion_cast([typ.element_type], [])

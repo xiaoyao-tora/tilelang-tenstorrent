@@ -1,7 +1,4 @@
-"""Full-K FP32 accumulation requires a verifiable all-FP32 Wormhole schedule."""
-
-import pathlib
-import sys
+"""Mixed-precision requests must have a verifiable full-K schedule."""
 
 import pytest
 
@@ -78,23 +75,13 @@ def test_all_fp32_fragment_rejects_split_k_updates():
         ttlang_adapter.compile_ttl_module(artifact)
 
 
-def test_mixed_attention_rejects_unprovable_full_fp32():
-    root = pathlib.Path(__file__).resolve().parents[4]
-    sys.path.insert(0, str(root / "examples" / "tenstorrent"))
-    from flash_attn import make_flash_attention
+def test_mixed_attention_unit_trip_loops():
+    pytest.importorskip("ttl")
+    from examples.tenstorrent.flash_attn import make_flash_attention
 
-    program = make_flash_attention(
-        batch=1,
-        heads=1,
-        seq_q=64,
-        seq_kv=32,
-        head_dim=32,
-        core_q=2,
-        core_bh=1,
-        input_dtype="bfloat16",
-        accum_dtype="float32",
-        output_dtype="bfloat16",
-    )
+    program = make_flash_attention(batch=1, heads=1, seq_q=64, seq_kv=32, head_dim=32, core_q=2, core_bh=1)
     device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
-    with pytest.raises(NotImplementedError, match="hard-require API"):
-        codegen.build_ttl_without_compile(device, TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    qk, pv = artifact.metadata.dst_gemm.blocks
+    assert qk.loops == pv.loops == ()
+    assert artifact.inspect_source().count("ttl.tile_matmul_block") == 2

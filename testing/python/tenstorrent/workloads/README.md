@@ -25,20 +25,28 @@ run each combination at two further stages.
 
 | Stage | Required success on each architecture | Checks |
 | --- | ---: | --- |
-| `ttl` | 21 of 21 | Emit the initial TTL module and verify MLIR |
-| `jit` | 21 of 21 | Use the public TTNN JIT to generate a package and three nonempty C++ files |
+| `ttl` | 22 of 22 | Emit the initial TTL module and verify MLIR |
+| `jit` | 22 of 22 | Use the public TTNN JIT to generate a package and three nonempty C++ files |
 
 The JIT tests compare the logical thread roles, tensor argument indices and
 output ABI with Device IR. They check physical CB configurations and PipeNet
 synchronization and addressing metadata. Each target covers five fused GEMMs,
-a pipelined K reduction, and both tensor-parallel linear collectives with a
-hard FP32 accumulation requirement. The tests check the resolved TTKernel
-schedule for each GEMM, including runs with DST subblocking disabled.
+a pipelined K reduction, both tensor-parallel linear collectives and
+mixed-precision FlashAttention with a hard FP32 accumulation requirement.
+The tests check the resolved TTKernel schedule for each GEMM, including
+runs with DST subblocking disabled.
 
 The additional single-tile broadcast and all-FP32 LayerNorm controls are
-outside the 21 registered variants. A separate mixed-precision FlashAttention
-test requires rejection when the full-K schedule cannot be proven. The
-registered FlashAttention variant uses BF16 accumulation.
+outside the 22 registered variants.
+
+`flash_attention.multicore` uses BF16 accumulation. The second variant,
+`flash_attention.mixed`, uses BF16 inputs and outputs, FP32 GEMM accumulation
+and FP32 online state. Each of its two KV iterations computes QKᵀ over two
+K tiles, then PV over one K tile. Each product starts at zero and remains in
+32-bit DST through its last K step. The example explicitly rounds each
+completed product to BF16 and reloads it as FP32. The verifier checks the
+transpose flag, tile strides, loop bounds and panel lifetimes before EmitC.
+Additional cases cover a two-tile PV reduction and nested causal attention.
 
 FP32 storage, reduction operands and destination registers alone cannot
 guarantee full-precision arithmetic inside the reduction. The pinned
