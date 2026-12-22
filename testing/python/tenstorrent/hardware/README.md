@@ -13,9 +13,9 @@ environment is unavailable.
 ## Recorded hardware results
 
 Previous Wormhole B0 runs covered the cases in the table below. The shared
-GEMM tests, revised repeated launches, six reduction workloads, 14 collective
-cases, five loop cases, two runtime cases and five communication and attention
-cases still await device validation.
+GEMM tests, eight full-K GEMM workloads, revised repeated launches, six
+reduction workloads, 14 collective cases, five loop cases, two runtime cases
+and five communication and attention cases still await device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -30,9 +30,9 @@ cases still await device validation.
 
 The suite checks launch, numerical correctness, and completion for these
 cases. Blackhole silicon validation is pending.
-Full-K FP32 fragment accumulation requires the explicit DST strategy.
+The compiler now selects DST accumulation for verified full-K GEMM blocks
+and pipelined K reductions, including the tensor-parallel linear workloads.
 Guarded DFB selection is supported for balanced loads, receives and AllGather copies.
-Required full-K FP32 matmul still blocks tensor-parallel linear workloads.
 
 ## Environment
 
@@ -62,6 +62,22 @@ several input scales and stable Softmax with large logits. They share
 the same inputs and independent PyTorch references as the CPU Device IR
 tests. Report each target separately, including any row reduction precision
 warnings or numerical failures.
+
+[Full-K GEMM tests](test_gemm_workloads.py) run eight registered workloads.
+Each uses NaN-filled outputs and a 120-second timeout. The bias, projection
+residual and SiLU cases cancel a product of magnitude 512 so a premature BF16
+conversion would erase the smaller contribution from the second K tile.
+The four pipelined K blocks contribute 512, 1, −512 and 3/512. Full FP32
+accumulation followed by a single BF16 conversion yields 1 + 1/128. Rounding
+after each update yields only 3/512. Both tensor-parallel cases compare every
+rank against the sum or ordered column concatenation of the FP32 products.
+
+Five GEMM cases require exact equality. SiLU uses provisional relative and
+absolute tolerances of 0.02 and 0.002. The RMSNorm cases use seed 23 and
+preserve the BF16 intermediate buffers in the PyTorch reference. Check all
+three Q/K/V outputs at relative and absolute tolerances of 0.02, and the
+squared-ReLU MLP with residual at 0.03 relative and 0.05 absolute. Record
+measured errors and any precision warnings separately for each target.
 
 [Collective tests](test_collectives.py) check every output rank and round
 against a PyTorch reference. They cover row, column and full-grid groups,
@@ -93,9 +109,9 @@ BF16 inputs. Its temporary tolerances of 0.02 absolute and 0.03 relative
 come from the rounded CPU reference at seed 17. Keep the measured error
 and any row reduction fallback warnings separate for each architecture.
 
-Run the 47 default cases covering TTNN tensor transfers, single-core
-correctness, shared GEMM with zero and nonzero products, repeated launches,
-reduction workloads, collectives, loops, runtime checks and attention.
+Run the 55 default cases covering TTNN tensor transfers, single-core
+correctness, shared and full-K GEMM, repeated launches, reduction workloads,
+collectives, loops, runtime checks and attention.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \
