@@ -60,8 +60,8 @@ folded PipeNet contract. The original `tt.communication_site` remains a frontend
 site identity, not a dense PipeNet ID. Singleton collectives have no transport
 records and retain their local site identity.
 
-For `matmul_full_fp32=required`, TileLang verifies either an explicit
-`tt.gemm_accumulation="dst"` schedule or, on Wormhole B0, a single all-FP32
+For `matmul_full_fp32=required`, TileLang verifies a DST schedule selected
+explicitly or inferred from the complete reduction. Wormhole B0 can also verify a single all-FP32
 fragment with one static `matmul_block` covering the full local K in 32-bit
 DST. See the [precision contract](tenstorrent_accumulator_precision.md#initial-ttl-generation).
 

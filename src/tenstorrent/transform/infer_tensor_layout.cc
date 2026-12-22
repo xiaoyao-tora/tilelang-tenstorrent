@@ -1,9 +1,10 @@
 /*!
  * \file tenstorrent/transform/infer_tensor_layout.cc
- * \brief Infer the basic 32x32 tiled Tenstorrent frontend layout.
+ * \brief Infer the tiled Tenstorrent frontend layout.
  */
 
 #include "tensor_layout_utils.h"
+#include "tile_shape.h"
 
 #include <unordered_set>
 #include <utility>
@@ -117,6 +118,7 @@ PrimFunc InferLayout(PrimFunc func) {
     TVM_FFI_THROW(ValueError)
         << "InferTenstorrentTensorLayout requires tt.buffer_metadata_table";
   ffi::Array<TTBufferMetadata> inferred;
+  const auto physical = PhysicalTile(func);
   ReductionStorage storage;
   for (const auto &metadata : table.value()) {
     if (metadata.defined() && metadata->buffer.defined() &&
@@ -128,7 +130,7 @@ PrimFunc InferLayout(PrimFunc func) {
   }
   for (const TTBufferMetadata &metadata : table.value()) {
     inferred.push_back(
-        InferTenstorrentBufferLayout(metadata, storage.Coverage(metadata)));
+        InferTenstorrentBufferLayout(metadata, storage.Coverage(metadata), physical));
   }
   return WithAttr(std::move(func), kBufferMetadataTableAttr,
                   std::move(inferred));

@@ -43,8 +43,8 @@ def plan_tensor_layout(tensor, launch_grid) -> TensorLayoutPlan:
         raise NotImplementedError("TTL Tensor ABI requires at least two logical axes")
     if any(extent <= 0 for extent in (*shape, *cores)):
         raise ValueError("Tensor and launch extents must be positive")
-    if tile != (32, 32):
-        raise NotImplementedError("TTL basic Tensor ABI requires 32x32 tiles")
+    if len(tile) != 2 or tile[0] not in (1, 2, 4, 8, 16, 32) or tile[1] not in (16, 32):
+        raise NotImplementedError("Unsupported physical Tensor tile shape")
     if any(extent % tile_size for extent, tile_size in zip(shape[-2:], tile)):
         raise NotImplementedError("TTL basic Tensor ABI requires whole tiles without tail padding")
     expected = shape[:-2] + tuple(extent // tile_size for extent, tile_size in zip(shape[-2:], tile))

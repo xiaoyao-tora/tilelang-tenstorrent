@@ -8,6 +8,7 @@
 #include "../op/builtin.h"
 #include "attr.h"
 #include "compute_support.h"
+#include "tile_shape.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -468,7 +469,7 @@ private:
   }
 };
 
-SBlockRealize ApplyPlan(const ScopePlan &plan) {
+SBlockRealize ApplyPlan(const ScopePlan &plan, const PhysicalShape &physical) {
   Array<BufferRegion> reads, writes;
   ValueKinds value_kinds;
   for (const Access &access : plan.accesses) {
@@ -491,18 +492,17 @@ SBlockRealize ApplyPlan(const ScopePlan &plan) {
   for (size_t axis = 0; axis < plan.domain.size(); ++axis) {
     iterator_types.push_back("parallel");
     const int64_t extent = Static(plan.domain[axis], "domain");
-    const int64_t tile = axis + 2 < plan.domain.size() ? 1 : 32;
+    const int64_t tile = TileExtent(physical, plan.domain.size(), axis);
     block_shape.push_back(
         make_const(plan.domain[axis].dtype(), (extent + tile - 1) / tile));
   }
-  Map<String, ffi::Any> annotations{
-      {kTTComputeKind, String("elementwise")},
-      {kTTTilesStage, Integer(1)},
-      {kTTLogicalDomain, plan.domain},
-      {kTTPhysicalTileShape, Array<PrimExpr>{Integer(32), Integer(32)}},
-      {kTTBlockShape, block_shape},
-      {kTTIteratorTypes, iterator_types},
-      {kTTValueKinds, value_kinds}};
+  Map<String, ffi::Any> annotations{{kTTComputeKind, String("elementwise")},
+                                    {kTTTilesStage, Integer(1)},
+                                    {kTTLogicalDomain, plan.domain},
+                                    {kTTPhysicalTileShape, physical},
+                                    {kTTBlockShape, block_shape},
+                                    {kTTIteratorTypes, iterator_types},
+                                    {kTTValueKinds, value_kinds}};
   TemplateBuilder builder;
   SBlock block({}, reads, writes, "tl.tt.elementwise", builder(plan.store),
                std::nullopt, {}, {}, annotations, plan.span);
@@ -526,7 +526,8 @@ public:
               "canonicalization requires a bound Tenstorrent target");
       // Capture the whole loop chain before visiting its nested binders.
       ScopeAnalyzer analyzer(allocation_, scalar_parameters_);
-      return ApplyPlan(analyzer.Analyze(ffi::GetRef<For>(op), true));
+      return ApplyPlan(analyzer.Analyze(ffi::GetRef<For>(op), true),
+                       PhysicalTile(func_));
     }
     Require(!HasFrontendTilesAnnotations(op->annotations),
             "orphan frontend T.Tiles annotations without a tiles_scope root");
@@ -702,7 +703,9 @@ Stmt MergeComputeBranch(const IfThenElse &branch,
                  domain[axis], ForKind::kParallel, merged, std::nullopt, {},
                  std::nullopt, branch->span);
   ScopeAnalyzer analyzer(allocation, scalar_parameters);
-  return ApplyPlan(analyzer.Analyze(Downcast<For>(merged), false));
+  return ApplyPlan(analyzer.Analyze(Downcast<For>(merged), false),
+                   Downcast<PhysicalShape>(then_block.value()->annotations.at(
+                       kTTPhysicalTileShape)));
 }
 
 class ComputeVerifier : public StmtVisitor {
@@ -768,8 +771,9 @@ public:
                  domain.value()[axis], ForKind::kParallel, body);
     }
     ScopeAnalyzer analyzer(allocation_, scalar_parameters_);
-    SBlock expected =
-        ApplyPlan(analyzer.Analyze(Downcast<For>(body), false))->block;
+    SBlock expected = ApplyPlan(analyzer.Analyze(Downcast<For>(body), false),
+                                PhysicalTile(func_))
+                          ->block;
     Require(ffi::StructuralEqual()(op->reads, expected->reads),
             "structured elementwise read regions disagree with expression");
     Require(ffi::StructuralEqual()(op->writes, expected->writes),

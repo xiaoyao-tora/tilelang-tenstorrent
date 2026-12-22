@@ -182,7 +182,7 @@ kernel = make_summa(
 
 示例工厂默认 `accum_dtype="float32"`，复现 BF16 基线时应显式指定累加类型。工厂对 `default` 还有 4 个输出 tile 的限制。
 
-使用 `default` 做 FP32 累加时，初始 TTL 生成只接受 Wormhole B0 上的单个全 FP32 fragment，输入和输出也必须是 FP32。适配器要求一个静态 `matmul_block` 在 32 位 DST 中覆盖每核的完整 K。上例每阶段有 2 个 K tile，4 阶段共 8 个。即使改成全 FP32，`default` 路径生成的 `matmul_block` 每次只覆盖 2 个 K tile，适配器会拒绝编译。
+使用 `default` 做 FP32 累加时，编译器会先检查能否证明完整的 DST 调度。上例每阶段有 2 个 K tile，4 阶段共 8 个。符合条件的串行或流水循环可以在 Wormhole B0 和 Blackhole 上跨阶段保留部分和，完成 8 个 K tile 后写回。如果无法匹配上述调度，Wormhole B0 还可验证单个全 FP32 fragment。该路径要求一个静态 `matmul_block` 覆盖完整 K，每次只覆盖 2 个 K tile 的更新会被拒绝。
 
 | A、B 存储 | DST 累加 | C 存储 | 每核槽数上限 | 256³ 的 row_col + DST 周期 | 最差核相对 L2 误差 |
 | --- | --- | --- | ---: | ---: | ---: |

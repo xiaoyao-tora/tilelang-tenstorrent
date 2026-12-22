@@ -142,8 +142,11 @@ class TTNNKernelAdapter(BaseKernelAdapter):
         if tensor.layout != self._ttnn.TILE_LAYOUT:
             raise ValueError(f"Tenstorrent argument {index} must use ttnn.TILE_LAYOUT")
         get_tile = getattr(tensor, "get_tile", None)
-        if callable(get_tile):
-            actual_tile = tuple(map(int, get_tile().tile_shape))
+        tile = get_tile() if callable(get_tile) else getattr(tensor, "tile", None)
+        if tile is None and abi.tile_shape != (32, 32):
+            raise ValueError(f"Cannot verify physical tile of Tenstorrent argument {index}")
+        if tile is not None:
+            actual_tile = tuple(map(int, tile.tile_shape))
             if actual_tile != abi.tile_shape:
                 raise ValueError(f"Tenstorrent argument {index} tile mismatch: expected {abi.tile_shape}, got {actual_tile}")
         actual_memory = str(tensor.memory_config().buffer_type).lower()
@@ -189,6 +192,20 @@ class TTNNKernelAdapter(BaseKernelAdapter):
     def _allocate_output(self, abi: TensorABI, device):
         if abi.memory_layout != "interleaved":
             raise NotImplementedError("TTNN output allocation currently requires interleaved Tensor layout")
+        if abi.tile_shape != (32, 32):
+            # TTNN 0.77 empty has no tile parameter. Use the tiled upload
+            # path for implicit outputs. Preallocated outputs avoid this copy.
+            import torch
+
+            dtype = torch.float32 if abi.storage_format else getattr(torch, abi.dtype)
+            return self._ttnn.from_torch(
+                torch.zeros(abi.shape, dtype=dtype),
+                dtype=self._dtype(abi.dtype, abi.storage_format),
+                layout=self._ttnn.TILE_LAYOUT,
+                device=device,
+                tile=self._ttnn.Tile(abi.tile_shape),
+                memory_config=self._memory_config(abi.memory_space),
+            )
         return self._ttnn.empty(
             abi.shape,
             dtype=self._dtype(abi.dtype, abi.storage_format),

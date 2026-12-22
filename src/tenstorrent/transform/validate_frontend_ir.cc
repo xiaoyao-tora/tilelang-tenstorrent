@@ -6,6 +6,7 @@
 #include "../../op/builtin.h"
 #include "../../op/utils.h"
 #include "attr.h"
+#include "tile_shape.h"
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/attrs.h>
@@ -121,6 +122,8 @@ private:
 
 class FrontendBodyValidator : public StmtExprVisitor {
 public:
+  explicit FrontendBodyValidator(const PrimFunc &func)
+      : tile_(PhysicalTile(func)) {}
   void Validate(const Stmt &body) { VisitStmt(body); }
 
   void VisitStmt_(const ForNode *op) final {
@@ -235,6 +238,10 @@ public:
             "legacy Pipe/PipeRef operations are not active Lower inputs; use "
             "the high-level T.comm communication operations");
       }
+      if (!IsDefaultTile(tile_) &&
+          (name == "tl.tt.transfer" || name == "tl.tt.all_gather" ||
+           name == "tl.tt.all_reduce"))
+        ThrowUnsupported("inter-core communication requires 32x32 tiles");
       if (name == "tl.tt.transfer") {
         ValidateCommunicationCall(ffi::GetRef<Call>(op), name, 10);
         const auto *contract = op->args[8].as<StringImmNode>();
@@ -316,7 +323,7 @@ private:
     }
   }
 
-  static void ValidateAllocationMetadata(const SBlock &block) {
+  void ValidateAllocationMetadata(const SBlock &block) {
     auto annotation = block->annotations.Get(kAllocBufferAnnotations);
     if (!annotation.has_value()) {
       return;
@@ -342,8 +349,7 @@ private:
     }
   }
 
-  static void ValidateMetadataEntries(
-      const ffi::Map<ffi::String, ffi::Any> &entries) {
+  void ValidateMetadataEntries(const ffi::Map<ffi::String, ffi::Any> &entries) {
     for (const auto &[key, value] : entries) {
       const std::string key_string = key;
       if (key_string == kTensorBacked) {
@@ -385,15 +391,15 @@ private:
             ThrowMalformed("'tt.tile_shape' entries must be positive "
                            "compile-time integers");
           }
-          if (integer->value != 32) {
-            ThrowUnsupported("Phase 1 supports only 32x32 Tenstorrent "
-                             "tiles");
-          }
         }
+        if (!ffi::StructuralEqual()(tile_, shape.value()))
+          ThrowUnsupported("tt.tile_shape must match the kernel physical tile "
+                           "shape (default 32x32)");
       }
     }
   }
 
+  PhysicalShape tile_;
   int tiles_depth_{0};
 };
 
@@ -515,7 +521,7 @@ void ValidateLaunch(const PrimFunc &func, const std::string &function_name) {
                      "' uses threadIdx values in its kernel body");
   }
 
-  FrontendBodyValidator body_validator;
+  FrontendBodyValidator body_validator(func);
   body_validator.Validate(kernel_body);
 }
 

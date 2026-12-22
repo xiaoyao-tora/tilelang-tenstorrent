@@ -30,8 +30,9 @@ NCRISC schedule reads D-1 iterations ahead, where D is the smaller of N
 and S. It primes the input CBs, issues independent reads and older output
 writes before fencing them, then drains the remaining outputs. Each read
 completes before publication and each write completes before release.
-A CB has at most one outstanding copy because the next reserve needs an
-advanced write pointer. Repeated writes to the same Tensor stay ordered.
+Each DM slot has at most one pending copy per DFB. For direct movement the
+producer completes the read and publishes the block before a separate DM
+slot can issue the write. A later reserve needs an advanced write pointer. Repeated writes to the same Tensor stay ordered.
 Conservative, single-stage and one-direction transfers keep one loop.
 This scheduling test establishes issue order only. Device overlap and
 throughput still need measurement.
@@ -214,3 +215,46 @@ Pass `compile_flags=["--tt-math-fidelity=HiFi4"]` to the TTNN backend or
 `math_fidelity="HiFi4"` to `compile_ttl_module`. The pinned TT-Lang runtime
 validates LoFi, HiFi2, HiFi3 and HiFi4. Each explicit choice participates in
 the program hash. Omitting it preserves the TT-Lang default.
+
+## Physical tiles
+
+Inside a Tenstorrent PrimFunc, place `T.annotate_tile_shape((16, 32))`
+before `T.Kernel` to select a uniform physical tile. The default is 32×32.
+A shared allocation can omit `tt.tile_shape` or declare the same pair.
+The physical shape determines the Tensor grid, DFB block size, page offsets
+and TTNN ABI. For example, a 32×64 BF16 buffer with 16×32 tiles has two
+rows and two columns of tiles, each of 1024 bytes.
+
+| Use | Physical dimensions |
+| --- | --- |
+| Dense rank-2 Tensor transfers through shared storage | Heights 1, 2, 4, 8, 16 or 32 and widths 16 or 32 |
+| Shared elementwise operations, fills and casts | 16×16, 16×32, 32×16, 32×32 or heights 1, 2, 4, 8 with width 32 |
+| BFP arithmetic, fragments, GEMM, reductions, transpose and communication | 32×32 |
+
+Operator and dtype constraints still apply. Use aligned full tiles.
+Short 16-wide tiles, UINT8 and smaller BFP tiles require direct movement.
+BFP payload accounting includes the mantissas and one exponent byte per
+16 elements, with the exponent section rounded up to 16 bytes per tile.
+
+Pass `tile=ttnn.Tile((16, 32))` when uploading the inputs in this example.
+The adapter validates the physical dimensions of inputs and outputs.
+TTNN 0.77.0 lacks a tile argument on `empty`, so automatic allocation for
+non-default geometry uploads a zero tensor. Supply a preallocated output
+to avoid this transfer.
+
+## Full-K FP32 accumulation
+
+A zero-initialized FP32 fragment accepts BF16 input panels with a BF16 or
+FP32 final output. FP32 input panels require FP32 output. A full-K block
+product can transpose the right panel. The product is stored from DST to an
+FP32 circular buffer before an optional conversion to BF16. A uniform
+serial or pipelined K loop can instead keep its accumulator in DST across
+updates and pack the final result directly to its output format. This path
+requires two input waits, one update and two releases on each iteration.
+The adapter verifies each physical CB against its own storage type.
+
+These plans require native 32×32 tiles and at most four FP32 output tiles
+per live accumulator. A 64×64 result occupies four slots. A 96×96 result
+would need nine and is rejected. An intermediate BF16 spill cannot satisfy
+the full-K requirement. The serial regression sums 256, 1 and −256.
+An intermediate BF16 round would lose the unit contribution.

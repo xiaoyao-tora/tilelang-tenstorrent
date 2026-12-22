@@ -40,7 +40,7 @@ def _unsupported_dtype_reason(dtype):
     dtype = str(dtype)
     if dtype == "float16":
         return (
-            "Device Lower has no float16 route (BF16/FP32 or INT32/UINT32/UINT16 tiles only): "
+            "Device Lower has no float16 route (use BF16/FP32 for floating tiles): "
             "tt-metal defines no FLOAT16 tensor type (tensor_types.hpp:26-37)"
         )
     return "Device Lower storage supports BF16, FP32, INT32, UINT32, UINT16 and movement-only UINT8"
@@ -163,8 +163,18 @@ def lower_capability(
             return reject("Device Lower integer tiles cannot mix with floating-point dtypes")
         if input_dtype != output_dtype:
             return reject("Device Lower integer copy and elementwise require identical input and output dtypes")
-    if rank < 1 or tuple(tile_shape) != (32, 32):
-        return reject("Device Lower requires positive rank and 32x32 tiles")
+    if rank < 1:
+        return reject("Device Lower requires positive rank")
+    tile = tuple(tile_shape)
+    if len(tile) != 2 or any(type(v) is not int for v in tile) or tile[0] not in (1, 2, 4, 8, 16, 32) or tile[1] not in (16, 32):
+        return reject("Unsupported Tenstorrent physical tile shape")
+    if tile != (32, 32):
+        if rank != 2 or (input_value_kind, output_value_kind) != ("shared", "shared"):
+            return reject("Non-32x32 physical tiles require rank-2 Tensor and shared buffers")
+        if operation not in ("copy", "elementwise", "fill", "typecast"):
+            return reject("This operation requires 32x32 physical tiles")
+        if tile[0] < 16 and tile[1] == 16 and (operation != "copy" or input_dtype != output_dtype):
+            return reject("Short 16-wide tiles support only pure data movement")
     if operation == "elementwise" and rank != 2:
         return reject("Tenstorrent elementwise requires a rank-2 T.Tiles domain")
     if shape_class != "static_tile_aligned":
@@ -315,12 +325,10 @@ def gemm_capability(
     )
     if not lower.device_lower:
         return GemmCapability(False, False, False, False, lower.reason)
-    if pipelined:
+    if pipelined or (multicore and str(accumulation_dtype) != "float32"):
         return GemmCapability(
-            True, False, False, False, "Pipelined accumulator Device Lower is implemented; TTL mapping is not implemented"
+            True, False, False, False, "Pipelined and multicore TTL mapping requires verification of the complete Device schedule"
         )
-    if multicore and str(accumulation_dtype) != "float32":
-        return GemmCapability(True, False, False, False, "Multicore accumulator TTL mapping is limited to FP32 fragment GEMM")
     if transpose_a:
         return GemmCapability(True, False, False, False, "TTL accumulator GEMM transpose_a mapping is not implemented")
     # The production TTL matmul builder directly supports transpose_rhs.

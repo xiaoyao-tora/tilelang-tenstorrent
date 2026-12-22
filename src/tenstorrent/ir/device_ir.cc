@@ -103,9 +103,10 @@ void NormalizedTopologyDescriptorNode::RegisterReflection() {
 
 bool IsSupportedAccumulatorDTypeTriple(DataType input, DataType accumulation,
                                        DataType output) {
-  return (input == DataType::BFloat(16) && output == DataType::BFloat(16) &&
-          (accumulation == DataType::BFloat(16) ||
-           accumulation == DataType::Float(32))) ||
+  return (input == DataType::BFloat(16) &&
+          (output == DataType::BFloat(16) || output == DataType::Float(32)) &&
+          (accumulation == DataType::Float(32) ||
+           (accumulation == DataType::BFloat(16) && output == accumulation))) ||
          (input == DataType::Float(32) && accumulation == DataType::Float(32) &&
           output == DataType::Float(32));
 }

@@ -127,7 +127,10 @@ def verify_dst_gemm(ttl_api, module, plan: DstGemm | BlockGemms):
     _require(args.keys() == set(indices.values()), "physical CB arguments disagree with TTL allocation")
     _require(0 < plan.slots <= (4 if plan.fp32 else 8), "invalid DST slot range")
     sizes = {plan.lhs: plan.m * plan.k, plan.rhs: plan.k * plan.n, plan.output: plan.slots}
-    cbs = {logical: checked_cb(index, plan.storage, sizes[logical]) for logical, index in indices.items()}
+    cbs = {
+        logical: checked_cb(index, plan.output_storage if logical == plan.output else plan.storage, sizes[logical])
+        for logical, index in indices.items()
+    }
     _verify_transaction(seq, plan, cbs[plan.lhs], cbs[plan.rhs], cbs[plan.output], cbs, sizes)
     seq.finish("func.return")
 

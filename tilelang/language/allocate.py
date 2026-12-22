@@ -115,8 +115,8 @@ def _normalize_alloc_shared_annotations(
     tile_shape = tuple(_compile_time_int(value, _TT_TILE_SHAPE) for value in tile_shape_value)
     if any(value <= 0 for value in tile_shape):
         raise ValueError(f"`{_TT_TILE_SHAPE}` dimensions must be positive, got {tile_shape}.")
-    if tile_shape != (32, 32):
-        raise ValueError(f"Phase 1 only supports `{_TT_TILE_SHAPE}=(32, 32)`, got {tile_shape}.")
+    if tile_shape[0] not in (1, 2, 4, 8, 16, 32) or tile_shape[1] not in (16, 32):
+        raise ValueError(f"Unsupported `{_TT_TILE_SHAPE}` value {tile_shape}.")
     if _TT_TILE_SHAPE in normalized:
         normalized[_TT_TILE_SHAPE] = [IntImm("int32", value) for value in tile_shape]
 
@@ -127,8 +127,8 @@ def _normalize_alloc_shared_annotations(
             raise ValueError(f"Tenstorrent DFB metadata requires positive compile-time shape extents, got axis {axis}: {extent}.")
         # Leading batch axes are untiled. Rank-one reduction results have an
         # implicit padded row; their only explicit axis uses the tile width.
-        tile_extent = 32 if axis + 2 >= len(buffer.shape) else 1
-        if extent.value % tile_extent != 0:
+        tile_extent = tile_shape[axis - len(buffer.shape)] if axis + 2 >= len(buffer.shape) else 1
+        if _TT_TILE_SHAPE in normalized and extent.value % tile_extent != 0:
             raise ValueError(
                 f"Shared buffer shape axis {axis} ({extent.value}) must be divisible by `{_TT_TILE_SHAPE}` axis {axis} ({tile_extent})."
             )

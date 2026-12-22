@@ -140,7 +140,12 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
                 initialized.add(acc)
             elif name == "tl.tt.accumulator_materialize":
                 target = groups[resource(args[1], "dfb_stream")]
-                if resource(args[0], "accumulator") not in updated or str(target.element_dtype) != "float32":
+                acc = resource(args[0], "accumulator")
+                if acc not in updated or str(target.storage_format) or tuple(map(int, target.tile_shape)) != (32, 32):
+                    return None
+                if str(target.element_dtype) not in ("float32", "bfloat16") or str(target.element_dtype) != str(
+                    descriptors[acc].output_dtype
+                ):
                     return None
             if kind == "gemm":
                 return None
@@ -163,8 +168,9 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
                 a, b = args[1:3]
             else:
                 acc = resource(args[2], "accumulator")
-                if acc not in initialized or int(args[3]) or int(args[4]):
+                if acc not in initialized or int(args[3]):
                     return None
+                transpose_rhs = bool(int(args[4]))
                 updated.add(acc)
                 a, b = args[:2]
             if acc in covered or acc not in descriptors:

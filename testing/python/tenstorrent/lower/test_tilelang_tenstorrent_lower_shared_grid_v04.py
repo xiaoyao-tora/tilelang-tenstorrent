@@ -1472,8 +1472,12 @@ def test_lower_preserves_parameterized_storage_group_selection_for_codegen(grid_
     # Preparation only checks the stage/target handoff. The emitter enforces
     # the required full-K precision policy for this FP32 accumulation.
     assert codegen.prepare_ttl_codegen(mod, grid_target).same_as(mod)
-    with pytest.raises(NotImplementedError, match="matmul_full_fp32=required"):
-        codegen.build_ttl_without_compile(mod, grid_target)
+    from tilelang.tenstorrent.ttl_codegen.artifact import build_module_metadata
+
+    plan = build_module_metadata(restored).dst_gemm
+    assert plan.fp32 and plan.stages == 4 and plan.slots == 1
+    assert {plan.lhs, plan.rhs, plan.output} == compute_and_io
+    assert "tt.gemm_accumulation" not in mod.attrs
 
 
 def test_core_predicate_must_match_its_typed_work_domain():

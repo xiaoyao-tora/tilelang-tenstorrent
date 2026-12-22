@@ -206,17 +206,11 @@ def test_full_k_fp32(monkeypatch, arch, schedule, storage, stages):
 
 
 def test_default_full_k_fp32(monkeypatch):
-    ttl_api = pytest.importorskip("ttl.ttl_api")
     device = _lower(input_dtype="float32", accum_dtype="float32", gemm_accumulation="default", k_stages=1)
-    artifact = codegen.build_ttl_without_compile(*device)
-    assert artifact.metadata.dst_gemm is None
-    assert artifact.metadata.full_fp32_k_tiles == 2
-
-    def inspect(module, *args, **kwargs):
-        return ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc")
-
-    monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
-    assert "matmul_block(" in ttlang_adapter.compile_ttl_module(artifact)
+    plan = build_module_metadata(device[0]).dst_gemm
+    assert plan.fp32 and plan.stages == 1 and plan.k == 2
+    cpp, _ = _compile(monkeypatch, device=device)
+    assert "matmul_block(" in cpp
 
 
 @pytest.mark.parametrize("storage", ["bfloat16", "float32"])
@@ -224,17 +218,9 @@ def test_fp32_limits_and_policy(monkeypatch, storage):
     options = dict(input_dtype=storage, accum_dtype="float32")
     with pytest.raises(ValueError, match="requires 6 DST tiles, available 4"):
         _lower(**options, block_n=96)
-    default = _lower(**options, gemm_accumulation="default")
-    if storage == "bfloat16":
-        with pytest.raises(NotImplementedError, match="matmul_full_fp32=required"):
-            codegen.build_ttl_without_compile(*default)
-    else:
-        pytest.importorskip("ttl.ttl_api")
-        artifact = codegen.build_ttl_without_compile(*default)
-        assert artifact.metadata.dst_gemm is None
-        assert artifact.metadata.full_fp32_k_tiles == 8
-        with pytest.raises(NotImplementedError, match="all 8 K tiles in one FP32 DST matmul"):
-            ttlang_adapter.compile_ttl_module(artifact)
+    default = codegen.build_ttl_without_compile(*_lower(**options, gemm_accumulation="default"))
+    assert default.metadata.dst_gemm.fp32
+    assert default.metadata.dst_gemm.slots == 4
     _compile(monkeypatch, **options, block_k=32, block_m=32, block_n=32)
 
 

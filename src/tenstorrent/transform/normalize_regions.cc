@@ -7,6 +7,7 @@
 #include "../../op/utils.h"
 #include "../ir/device_ir.h"
 #include "../op/builtin.h"
+#include "tile_shape.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -201,6 +202,9 @@ void ValidateMatchingExtents(const BufferRegion &source,
 
 class RegionNormalizer : public StmtExprMutator {
 public:
+  explicit RegionNormalizer(const PrimFunc &func)
+      : physical_(PhysicalTile(func)) {}
+
   Stmt VisitStmt_(const ForNode *original) final {
     // Validate exactly the bounds that will appear in the normalized loop.
     For loop = GetRef<For>(original);
@@ -365,6 +369,7 @@ public:
   void BeginAttributes() { aliases_ = all_aliases_; }
 
 private:
+  PhysicalShape physical_;
   size_t expanded_iterations_{0};
   int pipeline_depth_{0};
   int symbolic_region_depth_{0};
@@ -377,13 +382,13 @@ private:
   void ValidateTensorAlignment(const BufferRegion &region) {
     if (!IsGlobalBuffer(region->buffer))
       return;
-    // Match the basic 32x32 Tensor geometry inferred by
-    // InferTenstorrentTensorLayout. Leading batch axes are element coordinates;
-    // local fragment padding is separate.
+    // The final two axes use the Tensor's own physical tile. Rank-one
+    // vectors use its width. Leading batch axes stay in element units.
     const size_t rank = region->region.size();
     for (size_t axis = rank > 2 ? rank - 2 : 0; axis < rank; ++axis) {
       const Range &range = region->region[axis];
-      PrimExpr tile = make_const(range->min.dtype(), 32);
+      PrimExpr tile =
+          make_const(range->min.dtype(), TileExtent(physical_, rank, axis));
       if (!loop_analyzer_.CanProveEqual(floormod(range->min, tile), 0) ||
           !loop_analyzer_.CanProveEqual(floormod(range->extent, tile), 0)) {
         ThrowUnsupported(
@@ -500,7 +505,7 @@ private:
 };
 
 PrimFunc NormalizeRegions(PrimFunc func) {
-  RegionNormalizer normalizer;
+  RegionNormalizer normalizer(func);
   Stmt body = normalizer(func->body);
   if (body.same_as(func->body)) {
     return func;

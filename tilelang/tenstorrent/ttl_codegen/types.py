@@ -42,8 +42,6 @@ class TTLTypeConverter:
         if storage_format not in formats:
             raise ValueError(f"Unknown Tenstorrent storage_format {storage_format!r}")
         height, width = self.static_shape(descriptor.tile_shape, "tile shape")
-        if (height, width) != (32, 32):
-            raise ValueError("BFP storage requires 32x32 tiles")
         return self.bindings.ttcore.ir.TileType.get(self.context, height, width, int(formats[storage_format]))
 
     def logical_block_type(self, descriptor):

@@ -10,18 +10,18 @@ TARGET = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
 METADATA = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
 
 
-def mixed_gemm_program():
+def mixed_gemm_program(size=64, output_dtype="bfloat16", transpose=False):
     @T.prim_func
-    def main(A: T.Tensor((64, 64), "bfloat16"), B: T.Tensor((64, 64), "bfloat16"), C: T.Tensor((64, 64), "bfloat16")):
+    def main(A: T.Tensor((size, size), "bfloat16"), B: T.Tensor((size, size), "bfloat16"), C: T.Tensor((size, size), output_dtype)):
         with T.Kernel(1, 1, threads=1):
-            a = T.alloc_shared((64, 64), "bfloat16", annotations=METADATA)
-            b = T.alloc_shared((64, 64), "bfloat16", annotations=METADATA)
-            accumulator = T.alloc_fragment((64, 64), "float32")
-            output = T.alloc_shared((64, 64), "bfloat16", annotations=METADATA)
+            a = T.alloc_shared((size, size), "bfloat16", annotations=METADATA)
+            b = T.alloc_shared((size, size), "bfloat16", annotations=METADATA)
+            accumulator = T.alloc_fragment((size, size), "float32")
+            output = T.alloc_shared((size, size), output_dtype, annotations=METADATA)
             T.copy(A, a)
             T.copy(B, b)
             T.clear(accumulator)
-            T.gemm(a, b, accumulator)
+            T.gemm(a, b, accumulator, transpose_B=transpose)
             T.copy(accumulator, output)
             T.copy(output, C)
 
@@ -33,7 +33,7 @@ def test_required_full_fp32_is_rejected_before_optional_bindings(monkeypatch):
     from tilelang.tenstorrent.ttl_codegen import module
     from tilelang.tenstorrent.ttl_codegen.artifact import TenstorrentTTLModuleNode, build_module_metadata
 
-    device = lower_tenstorrent_ir(tvm.IRModule({"main": mixed_gemm_program()}), TARGET)
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": mixed_gemm_program(96)}), TARGET)
 
     def unexpected_load():
         pytest.fail("unsupported precision must be rejected before loading TT-Lang")
@@ -50,17 +50,21 @@ def test_required_full_fp32_is_rejected_before_optional_bindings(monkeypatch):
 
 
 def test_mixed_gemm_rejects_unprovable_full_fp32():
-    device = lower_tenstorrent_ir(tvm.IRModule({"main": mixed_gemm_program()}), TARGET)
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": mixed_gemm_program(96)}), TARGET)
     with pytest.raises(NotImplementedError, match="hard-require API"):
         codegen.build_ttl_without_compile(device, TARGET)
 
 
-def test_multicore_mixed_gemm_rejects_unprovable_full_fp32():
+def test_multicore_mixed_gemm_checks_full_k_before_epilogue():
+    from testing.python.tenstorrent._support.numeric import compile_numeric
     from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_composition import multicore_gemm_epilogue
 
-    device = lower_tenstorrent_ir(tvm.IRModule({"main": multicore_gemm_epilogue()}), TARGET)
-    with pytest.raises(NotImplementedError, match="hard-require API"):
-        codegen.build_ttl_without_compile(device, TARGET)
+    artifact, _ = compile_numeric(multicore_gemm_epilogue(), "wormhole_b0")
+    (block,) = artifact.metadata.dst_gemm.blocks
+    assert block.k == 1 and block.slots == 1 and artifact.metadata.dst_gemm.fp32
+    assert artifact.metadata.precision_policy[0].matmul_full_fp32 == "required"
+    source = artifact.inspect_source()
+    assert source.index("ttl.tile_matmul_block") < source.index("ttl.tile_store") < source.index("ttl.add")
 
 
 def test_all_fp32_fragment_rejects_split_k_updates():
@@ -85,3 +89,54 @@ def test_mixed_attention_unit_trip_loops():
     qk, pv = artifact.metadata.dst_gemm.blocks
     assert qk.loops == pv.loops == ()
     assert artifact.inspect_source().count("ttl.tile_matmul_block") == 2
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("size", [32, 64])
+@pytest.mark.parametrize("output_dtype, transpose", [("bfloat16", False), ("float32", False), ("bfloat16", True)])
+def test_full_k_before_export(arch, size, output_dtype, transpose):
+    from testing.python.tenstorrent._support.numeric import compile_numeric
+
+    artifact, adapter = compile_numeric(mixed_gemm_program(size, output_dtype, transpose), arch)
+    assert artifact.metadata.dst_gemm.fp32
+    (block,) = artifact.metadata.dst_gemm.blocks
+    assert block.slots == (size // 32) ** 2
+    assert block.k == size // 32
+    source = str(artifact)
+    assert block.transpose_rhs == transpose
+    assert source.index("ttl.tile_matmul_block") < source.index("ttl.tile_store")
+    if output_dtype == "bfloat16":
+        assert source.rindex("ttl.tile_store") < source.index("ttl.typecast")
+    else:
+        assert "ttl.typecast" not in source
+    package = adapter.compiled_kernel
+    (compute,) = (cfg for (_, kind), cfg in zip(package.kernel_paths, package.kernel_configs, strict=True) if kind == "compute")
+    assert compute.fp32_dest_acc_en
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("output_dtype", ["bfloat16", "float32"])
+def test_serial_full_k(arch, output_dtype):
+    from testing.python.tenstorrent._support.numeric import compile_numeric, serial_gemm
+
+    artifact, adapter = compile_numeric(serial_gemm(output_dtype), arch)
+    plan = artifact.metadata.dst_gemm
+    assert plan.fp32 and plan.stages == 3 and plan.slots == 2
+    assert plan.storage == "bfloat16" and plan.output_storage == output_dtype
+    assert adapter.tensor_abi[-1].dtype == output_dtype
+
+
+@pytest.mark.parametrize("output_dtype", ["bfloat16", "float32"])
+def test_serial_gemm_retains_unit_contribution(output_dtype):
+    import numpy as np
+
+    from testing.python.tenstorrent._support.numeric import cancellation_inputs, serial_gemm
+    from testing.python.tenstorrent._support.reference import interpret
+
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": serial_gemm(output_dtype)}), TARGET)
+    lhs, rhs = cancellation_inputs()
+    inputs = [lhs.float().numpy(), rhs.float().numpy(), np.full((32, 64), np.nan, "float32")]
+    assert (lhs[:, :64].float() @ rhs[:64].float()).bfloat16().eq(256).all()
+    for seed in range(3):
+        actual, _ = interpret(device, inputs, seed=seed)
+        np.testing.assert_array_equal(actual[-1], np.ones((32, 64), "float32"))

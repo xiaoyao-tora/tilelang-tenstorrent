@@ -325,7 +325,12 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             return
         if name == "tl.tt.accumulator_materialize":
             accumulator = self.resource_id(call.args[0], "tl.tt.accumulator_ref")
-            self.store_and_publish(self.dfb_id(call.args[1]), self.accumulators[accumulator])
+            output = self.dfb_id(call.args[1])
+            value = self.accumulators[accumulator]
+            # Only the complete full-K result can be rounded for export.
+            if self.block_gemms and str(self.groups[output].element_dtype) == "bfloat16":
+                value = ttl.typecast(self.type_converter.logical_block_type(self.groups[output]), value)
+            self.store_and_publish(output, value)
             return
         if name == "tl.tt.dfb_local_copy":
             source = self.dfb_id(call.args[0])

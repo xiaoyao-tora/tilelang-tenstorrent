@@ -338,3 +338,29 @@ def test_ttnn_integer_arguments(monkeypatch, dtype, preallocated):
     with pytest.raises(ValueError, match="argument 2 dtype mismatch"):
         adapter(*tensors)
     assert compiled.calls == [(*tensors[:2], output)]
+
+
+def test_ttnn_physical_tile_allocation_and_validation(monkeypatch):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    shape = (16, 32)
+    adapter.tensor_abi = tuple(replace(abi, tile_shape=shape) for abi in adapter.tensor_abi)
+    device = _Device()
+
+    def upload(value, *, tile, **kwargs):
+        result = ttnn.empty(value.shape, **kwargs)
+        result.get_tile = lambda: tile
+        return result
+
+    ttnn.from_torch = upload
+    ttnn.Tile = lambda dims: SimpleNamespace(tile_shape=dims)
+    tensors = [adapter._allocate_output(abi, device) for abi in adapter.tensor_abi]
+    output = adapter(*tensors[:2])
+    assert output.get_tile().tile_shape == shape
+    assert adapter(*tensors) is tensors[-1]
+    tensors[-1].get_tile = lambda: ttnn.Tile((32, 32))
+    with pytest.raises(ValueError, match="argument 2 tile mismatch"):
+        adapter(*tensors)
+    del tensors[0].get_tile
+    with pytest.raises(ValueError, match="Cannot verify physical tile"):
+        adapter(*tensors)
+    assert len(compiled.calls) == 2

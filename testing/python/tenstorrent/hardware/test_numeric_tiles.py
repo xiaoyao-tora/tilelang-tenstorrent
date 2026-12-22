@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from testing.python.tenstorrent._support.numeric import compare_program, unpack_program
+from testing.python.tenstorrent._support.numeric import cancellation_inputs, compare_program, physical_program, serial_gemm, unpack_program
 from testing.python.tenstorrent.dtype.test_tilelang_tenstorrent_integer_support import storage_program
 from testing.python.tenstorrent.hardware.kernels import make_add
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device
@@ -59,3 +59,26 @@ def test_storage_transfer(ttnn_module, tt_device, tt_arch, fmt):
     result = compile_kernel(program, tt_arch)(source)
     assert result.dtype == (ttnn.uint8 if fmt == "uint8" else ttnn.float32)
     assert torch.equal(from_device(ttnn, result).float(), expected)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("tile", [(8, 32), (16, 16), (16, 32), (32, 16)])
+def test_small_tile_add(ttnn_module, tt_device, tt_arch, tile):
+    ttnn = ttnn_module
+    kernel = compile_kernel(physical_program(tile), tt_arch)
+    x = (torch.arange(4 * tile[0] * tile[1]) % 127).reshape(2 * tile[0], 2 * tile[1]).bfloat16()
+    source = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
+    result = kernel(source)
+    assert tuple(result.get_tile().tile_shape) == tile
+    assert torch.equal(from_device(ttnn, result), 2 * x)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("output_dtype", ["bfloat16", "float32"])
+def test_serial_full_k_cancellation(ttnn_module, tt_device, tt_arch, output_dtype):
+    from testing.python.tenstorrent.hardware.utils import to_device
+
+    kernel = compile_kernel(serial_gemm(output_dtype), tt_arch)
+    result = kernel(*(to_device(ttnn_module, x, tt_device) for x in cancellation_inputs()))
+    assert result.dtype == getattr(ttnn_module, output_dtype)
+    assert torch.equal(from_device(ttnn_module, result).float(), torch.ones(32, 64))

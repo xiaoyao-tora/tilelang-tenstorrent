@@ -1,4 +1,4 @@
-"""Single-tile numerical primitives shared by compiler and device tests."""
+"""Numerical primitives shared by compiler and device tests."""
 
 from tilelang.tenstorrent import language as T
 
@@ -50,3 +50,69 @@ def unpack_program(fmt):
             T.copy(c, C)
 
     return main
+
+
+def physical_program(tile, dtype="bfloat16", *, copy=False, fmt="", shape=None):
+    shape = shape or (tile[0] * 2, tile[1] * 2)
+
+    @T.prim_func
+    def main(A: T.Tensor(shape, dtype), C: T.Tensor(shape, dtype)):
+        T.annotate_tile_shape(tile)
+        if fmt:
+            T.annotate_storage_format({A: fmt, C: fmt})
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared(shape, dtype, annotations={"tt.tile_shape": tile, "tt.storage_format": fmt})
+            T.copy(A, a)
+            if copy:
+                T.copy(a, C)
+            else:
+                c = T.alloc_shared(shape, dtype)
+                for i, j in T.Tiles(c):
+                    c[i, j] = a[i, j] + a[i, j]
+                T.copy(c, C)
+
+    return main
+
+
+def serial_gemm(output_dtype, stages=3):
+    @T.prim_func
+    def main(A: T.Tensor((32, 32 * stages), "bfloat16"), B: T.Tensor((32 * stages, 64), "bfloat16"), C: T.Tensor((32, 64), output_dtype)):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 32), "bfloat16")
+            b = T.alloc_shared((32, 64), "bfloat16")
+            acc = T.alloc_fragment((32, 64), "float32")
+            T.clear(acc)
+            for k in T.serial(stages):
+                T.copy(A[:, k * 32 : k * 32 + 32], a)
+                T.copy(B[k * 32 : k * 32 + 32, :], b)
+                T.gemm(a, b, acc, clear_accum=False)
+            T.copy(acc, C)
+
+    return main
+
+
+def compile_numeric(program, arch):
+    import pytest
+
+    from tilelang.tenstorrent.ttl_codegen.module import emit_ttl
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+    from testing.python.tenstorrent.hardware.utils import compile_kernel
+
+    result = lower_and_roundtrip(program, symbol="main", arch=arch)
+    pytest.importorskip("ttl")
+    pytest.importorskip("ttnn")
+    artifact = emit_ttl(result.restored_tirx)
+    assert artifact.operation.verify()
+    adapter = compile_kernel(program, arch).adapter
+    assert adapter.compiled_kernel.kernel_paths
+    return artifact, adapter
+
+
+def cancellation_inputs():
+    """The second panel adds 1 to 256. A BF16 spill would discard it."""
+    import torch
+
+    lhs = torch.zeros((32, 96), dtype=torch.bfloat16)
+    lhs[:, ::32] = torch.tensor([256.0, 1.0, -256.0], dtype=torch.bfloat16)
+    rhs = torch.ones((96, 64), dtype=torch.bfloat16)
+    return lhs, rhs

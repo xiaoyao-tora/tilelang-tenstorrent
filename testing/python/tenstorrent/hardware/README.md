@@ -251,3 +251,13 @@ the results even if pytest exits successfully.
 
 For timing and regression thresholds use the separate
 [hardware benchmark](../performance/README.md) on an idle board.
+
+## Numeric alignment checks
+
+`test_numeric_tiles.py` checks exact integer sums and 0/1 comparison masks
+with automatic and supplied outputs. It also tests UINT8 copies, direct
+BFP unpacking against the values read back from the quantized input,
+four smaller physical tiles, and serial GEMM cancellation. The final GEMM
+outputs must contain ones in both BF16 and FP32. These cases use the same
+device gate as the rest of this suite. Offline compilation does not count
+as a hardware result.

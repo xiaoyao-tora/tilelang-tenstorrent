@@ -21,6 +21,7 @@ class DstGemm:
     n: int
     k: int
     storage: str
+    output_storage: str
     fp32: bool
     waits: tuple[int, int]
     releases: tuple[int, int]
@@ -50,7 +51,7 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
     work = [stmt for stmt in items if not isinstance(stmt, tirx.Bind)]
     uniform = len(work) == 1 and isinstance(work[0], tirx.SBlockRealize)
     if strategy == "default":
-        # A pipelined producer can feed an ordered, static full-K reduction
+        # Serial and pipelined producers can feed a static full-K reduction
         # without spilling partial sums into a loop-carried CB. Select this
         # only for a hard FP32 requirement. Keep the original Device IR intact.
         requirements = func.attrs.get("tt.compute_requirements")
@@ -60,7 +61,7 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
         if not isinstance(reduction, tirx.SeqStmt) or len(reduction.seq) != 4:
             return None
         loop = reduction.seq[1]
-        if not isinstance(loop, tirx.For) or "tt.pipeline_stages" not in loop.annotations:
+        if not isinstance(loop, tirx.For) or loop.kind != tirx.ForKind.SERIAL:
             return None
         # Require the same proof of the transaction and per-Core lifetimes.
         transform.VerifyTenstorrentDeviceIR()(mod.with_attr("tt.gemm_accumulation", "dst"))
@@ -99,18 +100,19 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
     storage = str(a.element_dtype)
     if tuple(map(int, b.block_shape_in_tiles)) != (k, n) or tuple(map(int, c.block_shape_in_tiles)) != (m, n):
         raise ValueError("DST GEMM requires compatible M/N/K panel and output shapes")
-    if any(str(g.element_dtype) != storage for g in (b, c)):
-        raise ValueError("DST GEMM requires identical input and output storage precision")
+    output_storage = str(c.element_dtype)
+    if str(b.element_dtype) != storage:
+        raise ValueError("DST GEMM requires matching input storage precision")
     fp32 = str(func.attrs["tt.compute_requirements"].destination_width) == "bits32_required"
     for family in mod.attrs["tt.accumulator_families"]:
         desc = family.prototype
         if tuple(int(r.extent) for r in desc.accumulator_region.region) != (32 * m, 32 * n) or int(desc.full_k_tiles) != stages * k:
             raise ValueError("DST GEMM panels must cover the full accumulator and K reduction")
-        if str(desc.input_dtype) != storage or str(desc.output_dtype) != storage:
+        if str(desc.input_dtype) != storage or str(desc.output_dtype) != output_storage:
             raise ValueError("DST GEMM storage precision disagrees with the accumulator")
         if str(desc.accumulation_dtype) != ("float32" if fp32 else "bfloat16"):
             raise ValueError("DST GEMM destination width disagrees with accumulator precision")
-    return DstGemm(str(func.attrs["global_symbol"]), lhs, rhs, output, stages, m, n, k, storage, fp32, waits, releases)
+    return DstGemm(str(func.attrs["global_symbol"]), lhs, rhs, output, stages, m, n, k, storage, output_storage, fp32, waits, releases)
 
 
 def emit_dst_gemm(emitter, plan: DstGemm):
@@ -128,7 +130,7 @@ def emit_dst_gemm(emitter, plan: DstGemm):
         loop = b.scf.ForOp(index(0), index(plan.stages), index(1), [])
         with ir.InsertionPoint(loop.body):
             panels = {i: ttl.cb_wait(emitter.type_converter.block_type(emitter.groups[i]), emitter.cbs[i]) for i in plan.waits}
-            ttl.tile_matmul_block(out_type.element_type, panels[plan.lhs], panels[plan.rhs], index(0))
+            ttl.tile_matmul_block(panels[plan.lhs].type.element_type, panels[plan.lhs], panels[plan.rhs], index(0))
             for i in plan.releases:
                 ttl.cb_pop(emitter.cbs[i])
             b.scf.YieldOp([])

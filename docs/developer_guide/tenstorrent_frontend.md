@@ -80,7 +80,7 @@ transposes, Split-K and dynamic shapes.
 
 The default policy also recognizes two cases requiring FP32 accumulation.
 
-* A uniform `T.Pipelined` reduction meeting the conditions above uses the
+* A uniform serial or `T.Pipelined` reduction meeting the conditions above uses the
   same DST strategy and retains the input FIFO depth and wait policy.
 * A straight-line, zero-initialized GEMM can feed an epilogue or collective
   if both input blocks cover all K tiles. Each result is packed directly
@@ -103,9 +103,9 @@ The Device verifier checks the lifetime and output ownership. TileLang emits
 one TTL DST section per reduction and checks the TTKernel operations before
 EmitC conversion. The check covers destination precision, the full K
 iteration space, per-stage panel synchronization, and packing every output
-slot exactly once. A failed proof stops compilation. For example, a serial
-multi-update FP32 reduction still needs explicit `"dst"`. A mixed-precision
-attention loop with intermediate consumers falls outside this contract.
+slot exactly once. A failed proof stops compilation. A mixed-precision
+attention loop can use separate verified full-K block products when
+each product has independent inputs and an independent result lifetime.
 
 FP32 destination precision applies to accumulation. The hardware can reduce
 the precision of FP32 operands before multiplication. See the

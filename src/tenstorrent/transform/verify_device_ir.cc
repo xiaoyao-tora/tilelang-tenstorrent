@@ -14,6 +14,7 @@
 #include "dtype_support.h"
 #include "infer_compute_requirements.h"
 #include "tensor_layout_utils.h"
+#include "tile_shape.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -373,6 +374,14 @@ public:
       return tirx::make_const(op->dtype, x_);
     if (op->op.same_as(tenstorrent::core_y()))
       return tirx::make_const(op->dtype, y_);
+    // Binding core coordinates must preserve the tile expression being
+    // verified. Scalar algebra can rewrite an INT32 x + x into x * 2 and
+    // introduce a literal tile that neither the program nor the backend uses.
+    if (op->op.same_as(tenstorrent::dfb_operand()) ||
+        op->op.same_as(tenstorrent::dfb_load()) ||
+        op->op.same_as(tenstorrent::compute_value_operand()) ||
+        op->op.same_as(tenstorrent::compute_value_load()))
+      ++tile_reads_;
     tirx::Call call = Downcast<tirx::Call>(StmtExprMutator::VisitExpr_(op));
     if (!call.same_as(ffi::GetRef<tirx::Call>(op)))
       call.CopyOnWrite()->span = op->span;
@@ -387,7 +396,10 @@ public:
   }
 
   PrimExpr VisitExpr(const PrimExpr &expr) final {
+    const size_t before = tile_reads_;
     PrimExpr result = StmtExprMutator::VisitExpr(expr);
+    if (before != tile_reads_ && IsSupportedIntegerComputeDType(result.dtype()))
+      return result;
     return result.dtype().is_handle() ||
                    tirx::SideEffect(result) > tirx::CallEffectKind::kPure
                ? result
@@ -395,6 +407,7 @@ public:
   }
 
 private:
+  size_t tile_reads_{0};
   int64_t x_;
   int64_t y_;
   arith::Analyzer analyzer_;
@@ -491,11 +504,8 @@ void VerifyStorageFormat(const ffi::String &format, DataType dtype,
           "`");
   Check(dtype == DataType::BFloat(16),
       label + " BFP storage_format requires logical bfloat16 dtype");
-  Check(tile_shape.size() == 2 && tirx::as_const_int(tile_shape[0]) &&
-            tirx::as_const_int(tile_shape[1]) &&
-            *tirx::as_const_int(tile_shape[0]) == 32 &&
-            *tirx::as_const_int(tile_shape[1]) == 32,
-      label + " BFP storage_format requires a 32x32 tile");
+  Check(IsPhysicalTile(tile_shape),
+        label + " unsupported BFP physical tile shape");
 }
 
 TensorTable VerifyTensorTable(const ffi::Array<TensorDescriptor> &tensors,
@@ -1273,11 +1283,13 @@ bool SupportedStorageDType(DataType dtype) {
 void VerifyTileGrid(
     const ffi::Array<PrimExpr> &shape, const ffi::Array<PrimExpr> &grid,
     const std::string &owner,
+    const PhysicalShape &physical = {Integer(32), Integer(32)},
     TileCoveragePolicy policy = TileCoveragePolicy::kSingletonAxes) {
+  Check(IsPhysicalTile(physical), owner + " invalid physical tile shape");
   Check(shape.size() == grid.size() && !shape.empty(),
         owner + " shape/grid rank mismatch");
   const auto expected = InferTenstorrentTileGrid(
-      shape, {Integer(32), Integer(32)}, policy, owner);
+      shape, physical, policy, owner);
   for (size_t axis = 0; axis < grid.size(); ++axis)
     Check(RequireStaticInteger(grid[axis], owner + " tile-grid extent") ==
               RequireStaticInteger(expected[axis], owner + " expected extent"),
@@ -1351,7 +1363,14 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
               output->tile_shape),
           "dfb_compute tile shape mismatch");
   auto shape = ComputeShape(call, "tt.logical_domain");
-  VerifyTileGrid(shape, output->block_shape_in_tiles, "dfb_compute output");
+  VerifyTileGrid(shape, output->block_shape_in_tiles, "dfb_compute output",
+                 output->tile_shape);
+  for (const auto &operand : operands) {
+    Check(ffi::StructuralEqual()(operand->tile_shape, output->tile_shape),
+          "dfb_compute physical tile shape mismatch");
+    Check(operand->storage_format.empty() || IsDefaultTile(operand->tile_shape),
+          "BFP compute requires 32x32 tiles");
+  }
   auto maps_value = call->annotations.Get("tt.access_maps");
   ffi::Array<ffi::Array<Integer>> maps =
       maps_value.has_value() ? CheckedMaps(maps_value.value())
@@ -1360,6 +1379,11 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
     Check(maps.size() + 1 == operands.size(),
           "dfb_compute access maps must cover every input operand");
   ffi::String kind = ComputeString(call, "tt.compute_kind");
+  if (!IsDefaultTile(output->tile_shape))
+    Check(SupportsElementwiseTile(output->tile_shape) &&
+              (kind == "copy" || kind == "elementwise" || kind == "fill" ||
+               kind == "typecast"),
+          "unsupported compute for physical tile shape");
   auto input_shapes_value = call->annotations.Get("tt.input_shapes");
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
   if (input_shapes_value.has_value())
@@ -1381,7 +1405,7 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   for (size_t i = 0; i < input_shapes.size(); ++i) {
     auto input_shape = input_shapes[i];
     VerifyTileGrid(input_shape, operands[i + 1]->block_shape_in_tiles,
-                   "dfb_compute input");
+                   "dfb_compute input", operands[i + 1]->tile_shape);
     shape_by_input.emplace(operands[i + 1]->dfb_id, input_shape);
     if (!maps_value.has_value())
       continue;
@@ -2559,7 +2583,13 @@ int64_t PhysicalCapacityBytes(int64_t capacity, DataType dtype,
       bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
     bytes = CheckedProduct(bytes, dtype.bytes(), label);
   } else {
-    bytes = CheckedProduct(bytes, format == "bfp_bf8" ? 1088 : 576, label);
+    // TT-Lang stores one exponent per 16 elements and aligns the
+    // complete exponent section of each BFP tile to 16 bytes.
+    int64_t elements =
+        *as_const_int(tile_shape[0]) * *as_const_int(tile_shape[1]);
+    int64_t exponents = ((elements / 16 + 15) / 16) * 16;
+    int64_t mantissas = format == "bfp_bf8" ? elements : elements / 2;
+    bytes = CheckedProduct(bytes, mantissas + exponents, label);
   }
   for (const PrimExpr &extent : block_shape)
     bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
@@ -2852,7 +2882,7 @@ void VerifyGeneralProgram(const IRModule &mod, const TensorTable &tensors,
           "Phase 4 sharded Tensor unsupported");
     VerifyTileGrid(tensor->shape, tensor->tile_grid_shape,
                    "Tensor " + std::to_string(id),
-                   TileCoveragePolicy::kWholeTiles);
+                   tensor->tile_shape, TileCoveragePolicy::kWholeTiles);
   }
   for (const auto &[id, dfb] : dfbs) {
     Check(SupportedStorageDType(dfb->element_dtype),
@@ -3486,7 +3516,7 @@ void VerifyMulticoreProgram(const IRModule &mod, const TensorTable &tensors,
               tensor->memory_layout == "interleaved",
           "Phase 6 requires unaliased interleaved DRAM Tensors");
     VerifyTileGrid(tensor->shape, tensor->tile_grid_shape, "Phase 6 Tensor",
-                   TileCoveragePolicy::kWholeTiles);
+                   tensor->tile_shape, TileCoveragePolicy::kWholeTiles);
     if (!tensor->strides.empty()) {
       arith::Analyzer analyzer;
       PrimExpr stride = Integer(1);
@@ -4374,6 +4404,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   }
   DFBTable dfb_table =
       VerifyDFBTable(dfbs, tensor_table, launch_grid, true, false);
+  for (const auto &[id, tensor] : tensor_table) {
+    VerifyTileGrid(tensor->shape, tensor->tile_grid_shape, "Tensor",
+                   tensor->tile_shape);
+  }
+  for (const auto &[id, dfb] : dfb_table)
+    Check(IsPhysicalTile(dfb->tile_shape), "invalid DFB physical tile shape");
   auto accumulators =
       mod->GetAttr<ffi::Array<AccumulatorDescriptor>>(kAccumulatorTableAttr);
   auto accumulation =
@@ -4755,8 +4791,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               PrimExpr value = bind_core.VisitExpr(Substitute(expr, bindings));
               if (current_resource_aliases)
                 value = ResourceRefEraser(current_resource_aliases)(value);
-              value = bind_core.VisitExpr(value);
-              return arith::Analyzer().Simplify(value);
+              // Re-bind erased resource IDs. The visitor already simplifies
+              // scalar indices without folding integer tile operations.
+              return bind_core.VisitExpr(value);
             };
             auto args = concrete->args;
             for (size_t index = 0; index < args.size(); ++index)
@@ -5046,6 +5083,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
         const DFBDescriptor &dfb = dfb_table.at(dfb_id);
         Check(tensor->storage_format == dfb->storage_format,
               "Tensor transfer storage_format mismatch");
+        Check(ffi::StructuralEqual()(tensor->tile_shape, dfb->tile_shape),
+              "Tensor transfer physical tile shape mismatch");
+        Check(tensor->dtype == dfb->element_dtype,
+              "Tensor transfer dtype mismatch");
         Check(call->args.size() == 2,
               "current Tensor transfer requires Tensor/DFB operands only");
         auto starts_attr = call->annotations.Get("tt.starts");
@@ -5067,6 +5108,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
         for (size_t axis = 0; axis < tensor->shape.size(); ++axis) {
           const PrimExpr &start = starts[axis];
           const PrimExpr &extent = extents[axis];
+          if (!IsDefaultTile(tensor->tile_shape) && axis >= leading) {
+            auto tile =
+                TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
+            auto count = RequireStaticInteger(
+                dfb->block_shape_in_tiles[axis - leading], "DFB tile count");
+            Check((!as_const_int(start) || *as_const_int(start) % tile == 0) &&
+                      as_const_int(extent) &&
+                      *as_const_int(extent) % tile == 0 &&
+                      *as_const_int(extent) / tile == count,
+                  "Tensor transfer must cover a tile-aligned DFB block");
+          }
           if (as_const_int(start) && as_const_int(extent) &&
               as_const_int(tensor->shape[axis]))
             Check(IsTensorSliceInBounds(*as_const_int(start),

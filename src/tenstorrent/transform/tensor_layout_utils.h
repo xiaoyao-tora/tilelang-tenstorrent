@@ -32,7 +32,8 @@ InferTenstorrentTileGrid(const ffi::Array<PrimExpr> &shape,
  */
 TTBufferMetadata InferTenstorrentBufferLayout(
     const TTBufferMetadata &metadata,
-    TileCoveragePolicy storage_policy = TileCoveragePolicy::kWholeTiles);
+    TileCoveragePolicy storage_policy = TileCoveragePolicy::kWholeTiles,
+    const ffi::Array<PrimExpr> &physical = {});
 
 } // namespace tenstorrent
 } // namespace tl

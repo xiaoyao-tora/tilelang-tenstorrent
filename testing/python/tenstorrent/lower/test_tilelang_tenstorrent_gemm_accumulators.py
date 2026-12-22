@@ -83,7 +83,12 @@ def structured_accumulator_calls(mod):
 
 @pytest.mark.parametrize(
     "input_dtype,accum_dtype,output_dtype",
-    [("bfloat16", "float32", "bfloat16"), ("float32", "float32", "float32"), ("bfloat16", "bfloat16", "bfloat16")],
+    [
+        ("bfloat16", "float32", "bfloat16"),
+        ("bfloat16", "float32", "float32"),
+        ("float32", "float32", "float32"),
+        ("bfloat16", "bfloat16", "bfloat16"),
+    ],
 )
 @pytest.mark.parametrize("mode", ["valid", "clear_true"])
 def test_fragment_dtype_contract_is_independent_from_storage(input_dtype, accum_dtype, output_dtype, mode):
@@ -172,7 +177,7 @@ def test_accumulator_lifetime_is_checked(mode, message):
         legalize(program(mode=mode))
 
 
-@pytest.mark.parametrize("dtypes", [("float32", "bfloat16", "float32"), ("bfloat16", "float32", "float32")])
+@pytest.mark.parametrize("dtypes", [("float32", "bfloat16", "float32"), ("bfloat16", "bfloat16", "float32")])
 def test_unregistered_dtype_triples_are_rejected(dtypes):
     with pytest.raises(NotImplementedError, match="unsupported program:.*capability registry"):
         legalize(program(*dtypes))
@@ -280,7 +285,12 @@ def test_ordinary_fp32_fragment_does_not_imply_gemm_precision():
 
 @pytest.mark.parametrize(
     "dtypes",
-    [("bfloat16", "bfloat16", "bfloat16"), ("bfloat16", "float32", "bfloat16"), ("float32", "float32", "float32")],
+    [
+        ("bfloat16", "bfloat16", "bfloat16"),
+        ("bfloat16", "float32", "bfloat16"),
+        ("bfloat16", "float32", "float32"),
+        ("float32", "float32", "float32"),
+    ],
 )
 @pytest.mark.parametrize("mode,updates", [("valid", 2), ("clear_true", 1)])
 def test_full_pipeline_preserves_complete_accumulator_lifetime(dtypes, mode, updates):
@@ -550,8 +560,11 @@ def test_accumulator_epilogue_supports_fresh_values_and_multiple_consumers(mode)
 
 
 def test_derived_accumulator_output_checks_dtype_capability():
+    mod = legalize(epilogue_program(output_dtype="float32"))
+    init = next(call for call in structured_accumulator_calls(mod) if call.annotations["tt.compute_kind"].value == "accumulator_init")
+    assert init.annotations["tt.output_dtype"].value == "float32"
     with pytest.raises(NotImplementedError, match="unsupported program:.*capability registry"):
-        legalize(epilogue_program(output_dtype="float32"))
+        legalize(epilogue_program(output_dtype="uint16"))
 
 
 def test_both_branch_initializers_dominate_gemm_update():

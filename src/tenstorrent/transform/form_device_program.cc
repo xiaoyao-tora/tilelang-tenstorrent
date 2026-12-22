@@ -18,6 +18,7 @@
 #include "device_table_compaction.h"
 #include "dtype_support.h"
 #include "tensor_layout_utils.h"
+#include "tile_shape.h"
 #include "verify_device_ir.h"
 
 #include <tvm/arith/analyzer.h>
@@ -2749,12 +2750,15 @@ private:
     if (src->kind == "logical_dfb_candidate" && dst->kind == "tensor") {
       int64_t tensor = dst->global_arg_index.value()->value;
       tensor_writes_[tensor] = true;
-      // UINT8 is a data-movement format. Consume the immutable load on
-      // the writer directly, without introducing a TRISC copy operation.
-      if (copy->src->dtype == DataType::UInt(8)) {
+      // Movement-only formats and tiles bypass TRISC. The loaded DFB
+      // remains immutable until the writer completes the export.
+      if (copy->src->dtype == DataType::UInt(8) ||
+          !SupportsElementwiseTile(src->tile_shape) ||
+          (!IsDefaultTile(src->tile_shape) && !src->storage_format.empty())) {
         int64_t input = Read(copy->src, "brisc");
         if (!tensor_load_args_.count(input))
-          ThrowUnsupported("uint8 export requires a direct Tensor load");
+          ThrowUnsupported(
+              "movement-only export requires a direct Tensor load");
         ExportTensor(input, tensor, destination, call->span);
         return;
       }

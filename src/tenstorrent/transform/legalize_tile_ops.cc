@@ -19,6 +19,7 @@
 #include "../op/builtin.h"
 #include "compute_support.h"
 #include "dtype_support.h"
+#include "tile_shape.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -126,6 +127,8 @@ void ValidateElementwiseExpression(const Buffer &output,
 
 void ValidateRegion(const BufferRegion &region, const std::string &owner,
                     bool allow_fragment = false, bool require_full = true,
+                    const PhysicalShape &physical = {Integer(32),
+                                                     Integer(32)},
                     bool allow_singleton = false) {
   const Buffer &buffer = region->buffer;
   Require(buffer.scope() == "shared" || buffer.scope() == "shared.dyn" ||
@@ -154,13 +157,14 @@ void ValidateRegion(const BufferRegion &region, const std::string &owner,
   }
   for (size_t axis = 0; axis < buffer->shape.size(); ++axis) {
     const auto *extent = buffer->shape[axis].as<IntImmNode>();
-    Require(extent && extent->value > 0 &&
-                (axis + 2 < buffer->shape.size() || extent->value % 32 == 0 ||
-                 ((allow_singleton ||
-                   (allow_fragment && buffer.scope() == "local.fragment")) &&
-                  extent->value == 1)),
-            owner + " requires static positive batch dimensions and "
-                    "tile-aligned final axes");
+    Require(
+        extent && extent->value > 0 &&
+            (extent->value % TileExtent(physical, buffer->shape.size(), axis) ==
+                 0 ||
+             ((allow_singleton || (allow_fragment && buffer.scope() == "local.fragment")) &&
+              extent->value == 1)),
+        owner + " requires static positive batch dimensions and "
+                "tile-aligned final axes");
     Require(is_zero(region->region[axis]->min),
             owner + " region must start at zero");
     if (require_full)
@@ -234,14 +238,6 @@ struct GemmAccumulatorPlan {
     return annotations;
   }
 };
-
-Annotations BaseAnnotations(const Buffer &output, const char *kind) {
-  return {
-      {"tt.compute_kind", StringImm(kind)},
-      {"tt.compute_dtype", StringImm(DTypeName(output->dtype))},
-      {"tt.compute_tile_shape", ffi::Array<PrimExpr>{Integer(32), Integer(32)}},
-      {"tt.logical_domain", output->shape}};
-}
 
 // Fragment precision belongs to a complete GEMM lifetime, not to all FP32
 // temporaries. Keep this analysis before any DFB generation or loop lowering.
@@ -747,16 +743,15 @@ private:
           if (!output) {
             // A distinct value may consume a completed GEMM without keeping
             // that GEMM's mutable accumulator alive until the derived value
-            // is exported. The boundary is exact-dtype and at
-            // the GEMM initialization depth, never inside its K update loop.
+            // is exported. Keep the provenance of a widened temporary until
+            // its actual export selects BF16 or FP32 storage. Only a value
+            // already in the input storage type can end the lifetime here.
             for (auto it = origins.begin(); it != origins.end();) {
               const Lifetime &origin = lifetimes_[*it];
               if (origin.final_update &&
                   origin.initialization_depth == loop_depth_ &&
                   origin.buffer->dtype == store->buffer->dtype &&
-                  IsSupportedAccumulatorDTypeTriple(origin.input_dtype,
-                                                    origin.buffer->dtype,
-                                                    store->buffer->dtype)) {
+                  origin.input_dtype == store->buffer->dtype) {
                 Materialize(*it, store->buffer);
                 it = origins.erase(it);
               } else {
@@ -846,16 +841,18 @@ Stmt MakeCompute(const BufferRegion &output,
                  bool allow_tensor_output = false) {
   // Layout inference validates shared singleton storage across all uses.
   const auto &kind = Downcast<StringImm>(annotations.at("tt.compute_kind"));
+  const auto physical =
+      Downcast<PhysicalShape>(annotations.at("tt.compute_tile_shape"));
   if (allow_tensor_output &&
       (output->buffer.scope() == "global" || output->buffer.scope().empty()))
     ValidateDType(output->buffer->dtype);
   else
-    ValidateRegion(output, "compute output", true, true,
+    ValidateRegion(output, "compute output", true, true, physical,
                    kind->value == "reduce");
   ffi::Array<PrimExpr> arguments{output->ToPrimExpr()};
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
   for (const BufferRegion &input : inputs) {
-    ValidateRegion(input, "compute input", true, false,
+    ValidateRegion(input, "compute input", true, false, physical,
                    kind->value == "elementwise" || kind->value == "typecast");
     arguments.push_back(input->ToPrimExpr());
     ffi::Array<PrimExpr> shape;
@@ -937,7 +934,7 @@ class StructuredComputeLowerer : public StmtExprMutator {
 public:
   StructuredComputeLowerer(const PrimFunc &func,
                            const GemmAccumulatorPlan &accumulator_plan)
-      : accumulator_plan_(accumulator_plan) {
+      : accumulator_plan_(accumulator_plan), physical_(PhysicalTile(func)) {
     std::unordered_map<Buffer, int, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
         copies;
     PostOrderVisit(func->body, [&](const ffi::ObjectRef &object) {
@@ -967,6 +964,20 @@ public:
   }
 
 private:
+  Annotations ComputeAnnotations(const Buffer &output, const char *kind) const {
+    if (!IsDefaultTile(physical_)) {
+      std::string op(kind);
+      Require(SupportsElementwiseTile(physical_) &&
+                  (op == "elementwise" || op == "fill" || op == "typecast" ||
+                   op == "copy"),
+              "physical tile shape is unsupported for " + op);
+    }
+    return {{"tt.compute_kind", StringImm(kind)},
+            {"tt.compute_dtype", StringImm(DTypeName(output->dtype))},
+            {"tt.compute_tile_shape", physical_},
+            {"tt.logical_domain", output->shape}};
+  }
+
   bool IsAccumulator(const Buffer &buffer) const {
     return accumulator_plan_.Contains(buffer);
   }
@@ -995,7 +1006,7 @@ private:
                                                      : "elementwise";
     Require(std::string(kind) != "fill" || !IsIntegerDType(output->dtype),
             UnsupportedIntegerFillMessage(std::string(output->name)));
-    Annotations annotations = BaseAnnotations(output, kind);
+    Annotations annotations = ComputeAnnotations(output, kind);
     auto domain = Downcast<ffi::Array<PrimExpr>>(
         block->annotations.at("tl.tt.logical_domain"));
     ExplicitBroadcastBuilder broadcasts(inputs, domain);
@@ -1019,7 +1030,7 @@ private:
                   UnsupportedIntegerFillMessage(fill->dst->name));
           ComputeDTypeVerifier dtype_verifier;
           dtype_verifier(cast(fill->dst->dtype, fill->value));
-          Annotations annotations = BaseAnnotations(fill->dst, "fill");
+          Annotations annotations = ComputeAnnotations(fill->dst, "fill");
           annotations.Set("tt.expression", cast(fill->dst->dtype, fill->value));
           return MakeCompute(BufferRegion(fill->dst, fill->region), {},
                              annotations, span);
@@ -1036,7 +1047,7 @@ private:
       Require(call->args[1].as<IntImmNode>() ||
                   call->args[1].as<FloatImmNode>(),
               "Fill requires a scalar constant");
-      Annotations annotations = BaseAnnotations(fill->dst, "fill");
+      Annotations annotations = ComputeAnnotations(fill->dst, "fill");
       annotations.Set("tt.expression", cast(fill->dst->dtype, fill->value));
       return MakeCompute(BufferRegion(fill->dst, fill->region), {}, annotations,
                          span);
@@ -1063,7 +1074,7 @@ private:
             "Transpose output shape must exchange the final two input axes");
         axes.push_back(Integer(mapped));
       }
-      Annotations annotations = BaseAnnotations(transpose->dst, "transpose");
+      Annotations annotations = ComputeAnnotations(transpose->dst, "transpose");
       annotations.Set("tt.axes", axes);
       return MakeCompute(BufferRegion(transpose->dst, transpose->dst_range),
                          {BufferRegion(transpose->src, transpose->src_range)},
@@ -1107,7 +1118,7 @@ private:
               equal(gemm->b_->shape[gemm->transB_ ? 0 : 1], n) &&
               equal(gemm->c_->shape[0], m) && equal(gemm->c_->shape[1], n),
           "GEMM M/N/K and transpose flags disagree with full buffer shapes");
-      Annotations annotations = BaseAnnotations(gemm->c_, "gemm");
+      Annotations annotations = ComputeAnnotations(gemm->c_, "gemm");
       annotations.Set("tt.transpose_a", Integer(gemm->transA_));
       annotations.Set("tt.transpose_b", Integer(gemm->transB_));
       annotations.Set("tt.clear", Integer(is_one(gemm->clearAccum_)));
@@ -1175,7 +1186,7 @@ private:
       Require(reduce->dst->dtype == reduce->src->dtype ||
                   reduce->dst->dtype == DataType::Float(32),
               "Reduction output must use input dtype or float32 accumulation");
-      Annotations annotations = BaseAnnotations(reduce->dst, "reduce");
+      Annotations annotations = ComputeAnnotations(reduce->dst, "reduce");
       annotations.Set("tt.reduce_axis", Integer(reduce->dim));
       annotations.Set("tt.reduce_kind",
                       StringImm(reduce->type->IsSum()   ? "sum"
@@ -1208,7 +1219,7 @@ private:
                            std::string(copy->dst->name) +
                            "' requires a complete destination region; partial "
                            "materialization has no Device consumer");
-        Annotations annotations = BaseAnnotations(copy->dst, kind);
+        Annotations annotations = ComputeAnnotations(copy->dst, kind);
         ffi::Array<PrimExpr> zeros, domain;
         for (const Range &range : copy->src_range)
           zeros.push_back(make_zero(range->min.dtype()));
@@ -1232,7 +1243,7 @@ private:
         RequireMalformed(
             ffi::StructuralEqual()(copy->src->shape, copy->dst->shape),
             "shared copy/typecast requires matching full buffer shape");
-        Annotations annotations = BaseAnnotations(copy->dst, "typecast");
+        Annotations annotations = ComputeAnnotations(copy->dst, "typecast");
         ffi::Array<PrimExpr> zeros;
         for (const PrimExpr &extent : copy->src->shape)
           zeros.push_back(make_zero(extent.dtype()));
@@ -1282,6 +1293,7 @@ private:
   }
 
   const GemmAccumulatorPlan &accumulator_plan_;
+  PhysicalShape physical_;
   bool has_fragment_compute_{false};
 };
 
