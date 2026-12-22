@@ -25,20 +25,20 @@ run each combination at two further stages.
 
 | Stage | Required success on each architecture | Checks |
 | --- | ---: | --- |
-| `ttl` | 13 of 21 | Emit the initial TTL module and verify MLIR |
-| `jit` | 13 of 21 | Use the public TTNN JIT to generate a package and three nonempty C++ files |
+| `ttl` | 21 of 21 | Emit the initial TTL module and verify MLIR |
+| `jit` | 21 of 21 | Use the public TTNN JIT to generate a package and three nonempty C++ files |
 
 The JIT tests compare the logical thread roles, tensor argument indices and
 output ABI with Device IR. They check physical CB configurations and PipeNet
-synchronization and addressing metadata. Every remaining combination must
-raise its designated exception at the expected stage. A previously rejected
-combination that starts compiling requires an update to the registry and test.
+synchronization and addressing metadata. Each target covers five fused GEMMs,
+a pipelined K reduction, and both tensor-parallel linear collectives with a
+hard FP32 accumulation requirement. The tests check the resolved TTKernel
+schedule for each GEMM, including runs with DST subblocking disabled.
 
 The additional single-tile broadcast and all-FP32 LayerNorm controls are
-outside the 21 registered variants. Both targets also compile the mixed
-broadcast/reduction, LayerNorm, RMSNorm and Softmax variants. The other
-eight variants require full-K FP32 matmul accumulation and fail before TTL
-emission until the pinned compiler can guarantee that schedule.
+outside the 21 registered variants. A separate mixed-precision FlashAttention
+test requires rejection when the full-K schedule cannot be proven. The
+registered FlashAttention variant uses BF16 accumulation.
 
 FP32 storage, reduction operands and destination registers alone cannot
 guarantee full-precision arithmetic inside the reduction. The pinned
@@ -50,8 +50,8 @@ JIT tests also require TTNN. Missing dependencies produce explicit skips.
 A successful package still needs device validation for numerical correctness,
 deadlock freedom and performance.
 
-The [hardware suite](../hardware/README.md#recorded-hardware-results) records
-13 passing cases on Wormhole B0 for its own test matrix.
+The [hardware suite](../hardware/README.md#recorded-hardware-results) tracks
+the device test matrix and recorded Wormhole B0 results separately.
 
 Generated `.tirx` files do not belong here. Parser compatibility fixtures, when
 needed, belong under `device_ir/fixtures/`; ad hoc exports belong under `build/`.

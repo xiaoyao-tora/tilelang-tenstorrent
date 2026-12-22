@@ -93,9 +93,9 @@ requiring dynamic DFB selection in the data-movement kernels still fail
 with the resource diagnostic described above.
 
 All-gather can copy each received shard directly to a tensor slice.
-Assembly into a shared DFB via `tl.tt.dfb_gather_copy` is unsupported.
-Codegen rejects it because a generic `tensor.insert_slice` result would
-lose the DFB association required by `ttl.store`.
+For shared DFB assembly, `tl.tt.dfb_gather_copy` stores into
+`tensor.extract_slice` views of the reserved buffer. This preserves the
+DFB association required by `ttl.store`.
 
 A shared GEMM with `clear_accum=False` reads the previous output from the
 fourth DFB operand and adds it to the matrix product. An overwrite has
@@ -145,8 +145,9 @@ conversion and verifies the K loops, operands, DST precision and final
 pack after affine lowering. This supports multiple serial K stages and
 FP32 accumulation with BF16 storage. A failed check stops compilation.
 
-With the default strategy, `matmul_full_fp32=required` reaches initial TTL
-only for a single all-FP32 fragment on Wormhole B0, on one or more cores.
+The default strategy can use verified DST plans on both targets. If
+no plan matches, Wormhole B0 also supports a single all-FP32 fragment
+on one or more cores.
 The adapter rejects split K updates by requiring exactly one static
 `ttkernel.matmul_block` covering the full local K tile count. It also
 checks that the resolved compute kernels use 32-bit DST.

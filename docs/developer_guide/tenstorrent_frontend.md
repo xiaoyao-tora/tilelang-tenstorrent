@@ -43,21 +43,19 @@ The fragment contract accepts these input/accumulator/output combinations:
 
 The supported lifetime uses one dominating `T.clear` or `clear_accum=True`,
 followed by updates to the same complete fragment, and one final `T.copy`
-after all K updates. Static serial K loops are supported by this analysis.
+after all K updates. This analysis accepts static serial and pipelined K loops.
 Ambiguous aliases, conditional lifetimes, intermediate materialization,
 ordinary overwrites, and unsupported dtype combinations are diagnosed.
 An unrelated FP32 temporary does not create a GEMM precision requirement.
 
-With `tt.gemm_accumulation="default"`, full-K FP32 accumulation requires
-Wormhole B0, a single fragment accumulator and FP32 input and output
-storage. Other FP32 accumulation requests fail during initial TTL generation.
-The adapter rejects multiple K updates because it requires one static
+When no verified DST plan matches the default strategy, Wormhole B0
+can also handle one all-FP32 fragment. This requires one static
 `matmul_block` covering each core's full K extent in 32-bit DST.
 
 ## DST-resident GEMM
 
-Select `tt.gemm_accumulation="dst"` to keep the accumulator in destination
-registers across all serial K stages on Wormhole B0 or Blackhole.
+The default `tt.gemm_accumulation` value is `"default"`. Select `"dst"` to
+require one destination register acquisition across all K stages.
 This option works with either `tt.dm_schedule` setting. The SUMMA factory
 exposes both options.
 
@@ -73,12 +71,21 @@ kernel = make_summa(
 ```
 
 In a custom `@T.prim_func`, set `T.func_attr({"tt.gemm_accumulation": "dst"})`.
-Use a full rank-2 fragment. Call `T.clear` before a static `T.serial`
-loop with a positive trip count. Supply two DFB panels and issue one
+Use a full rank-2 fragment. Call `T.clear` before a static `T.serial` or
+`T.Pipelined` loop with a positive trip count. Supply two DFB panels and issue one
 `T.gemm(a, b, acc, clear_accum=False)` per iteration. After the loop,
 copy the complete result to a disjoint output block on each core.
-Intermediate consumers, fused epilogues, transposes, Split-K, dynamic
-shapes and `T.Pipelined` are unsupported.
+This whole-loop strategy excludes intermediate consumers, fused epilogues,
+transposes, Split-K and dynamic shapes.
+
+The default policy also recognizes two cases requiring FP32 accumulation.
+
+* A uniform `T.Pipelined` reduction meeting the conditions above uses the
+  same DST strategy and retains the input FIFO depth and wait policy.
+* A straight-line, zero-initialized GEMM can feed an epilogue or collective
+  if both input blocks cover all K tiles. Each result is packed directly
+  from DST into a private FP32 buffer. A program can contain several such
+  GEMMs, each with its own complete reduction and result lifetime.
 
 The loop may start below zero. For example, `T.serial(-1, 1)` with
 `(k + 1) * 32` selects panels starting at 0 and 32. TTL code generation
@@ -93,16 +100,30 @@ The K panel width determines the inner tile loop and does not consume
 additional output slots.
 
 The Device verifier checks the lifetime and output ownership. TileLang emits
-one TTL DST section and checks the resulting TTKernel operations before
+one TTL DST section per reduction and checks the TTKernel operations before
 EmitC conversion. The check covers destination precision, the full K
 iteration space, per-stage panel synchronization, and packing every output
-slot exactly once. A failed proof stops compilation without falling back
-to `"default"`.
+slot exactly once. A failed proof stops compilation. For example, a serial
+multi-update FP32 reduction still needs explicit `"dst"`. A mixed-precision
+attention loop with intermediate consumers falls outside this contract.
 
 FP32 destination precision applies to accumulation. The hardware can reduce
 the precision of FP32 operands before multiplication. See the
 [Wormhole results](../../benchmark/tenstorrent/summa_dst.md) for the
 operand probe, accuracy and device-cycle measurements.
+
+## Loop indices in copies and tile expressions
+
+Page calculations preserve floor division and modulo for negative dividends
+when the compiler can prove safe bounds. The pinned code generator uses
+unsigned loop counters and signed 32-bit `min` and `max`. Unsafe loop bounds
+and operands are rejected before generating device code.
+
+An expression such as `T.Cast("float32", k)` inside `T.Tiles` can broadcast
+a static loop's current index. The emitter selects a constant tile using
+the loop counter. Each index is limited to 32 iterations. All values must
+be exactly representable in the contiguous integer range of the target
+type, from −256 to 256 for BF16 and from −2²⁴ to 2²⁴ for FP32.
 
 ## Validation boundary
 

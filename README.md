@@ -296,7 +296,7 @@ python -m pytest -v testing/python/tenstorrent/hardware \
 ```
 
 The suite requires a device or a configured simulator. The default run covers
-47 cases. The three endurance checks and both SUMMA suites are opt-in.
+57 cases. The three endurance checks and both SUMMA suites are opt-in.
 The original SUMMA suite runs 26 cases in isolated subprocesses. The DST
 suite adds 110 cases. To run both suites, use the following command.
 
@@ -312,8 +312,11 @@ See the [hardware test guide](testing/python/tenstorrent/hardware/README.md) for
 the recorded Wormhole B0 results, test matrix, and support boundaries.
 The suite exercises both pipeline wait policies, loop-carried state,
 AllGather, AllReduce, independent transfers, orthogonal broadcasts and
-generated BF16 FlashAttention. Required full-K FP32 matmul still blocks
-the tensor-parallel linear workloads.
+generated BF16 FlashAttention. The full-K FP32 tests cover a pipelined
+reduction, five fused GEMMs and both tensor-parallel linear collectives.
+All 21 registered workloads compile offline on both targets. See the
+[workload matrix](testing/python/tenstorrent/workloads/README.md) for the
+scope of this check.
 
 The [hardware benchmark](testing/python/tenstorrent/performance/README.md)
 compares Add with TTNN and measures both pipeline policies using the same

@@ -4,7 +4,8 @@ Device IR v5 adds a persistent GEMM accumulator independently of DFB storage.
 The initial supported lowering subset is one Core, rank-2 full fragment regions,
 32×32 physical tiles and bounded static serial K loops. Device IR v6 composes
 these accumulator lifetimes with static multicore PipeNet programs, including
-fixed-source SUMMA. Pipeline/accumulator overlap remains unsupported. Existing
+fixed-source SUMMA. The current shared-grid backend also supports a static
+K pipeline with a verified full-reduction DST lifetime. Existing
 v1–v5 operations retain their original storage and scheduling contracts.
 
 ## Lowering and ownership
@@ -133,19 +134,30 @@ After affine lowering and before EmitC, the adapter verifies the compute functio
 destination width, acquisition, both K loop bounds and strides, matmul
 operands, final pack coverage, release and publication. Unit-trip loops can
 fold away. Any unexpected operation, including an intermediate pack, reload,
-clear or Packer L1 reconfiguration, fails verification. An explicit `"dst"`
-request always uses this verification path. A failed check stops compilation.
+clear or Packer L1 reconfiguration, fails verification inside the reduction.
 
-With `"default"`, initial TTL generation accepts `matmul_full_fp32=required`
-only on Wormhole B0 with one fragment accumulator and FP32 inputs,
-accumulation and output. It records the full local K tile count in
-`full_fp32_k_tiles`. Before affine lowering the adapter checks that the
-TTKernel module contains exactly one `ttkernel.matmul_block` whose constant
-K operand equals that count. It also checks the resolved 32-bit DST setting.
-Multiple K updates can reach initial TTL and fail the adapter check. For
-example, four stages of two K tiles require a single block matmul covering
-eight tiles under `"default"`. The explicit DST verifier instead checks the
-four iterations and the two tiles per iteration.
+A default-policy FP32 pipeline can select this same lowering after the
+verifier checks its entire TRISC reduction and the input pipeline contracts.
+Selection leaves the original Device module and data movement policy intact.
+
+For a straight-line TRISC body, `analyze_block_gemms` resolves local value
+versions and accumulator IDs from the family columns. A product must start
+at zero, cover every K tile with a single pair of input blocks, and fit
+four FP32 output slots. The emitter creates a separate DST section per
+product. It packs directly to a one-block FP32 CB before resuming the
+epilogue or collective. A result ordinal on `ttl.bind_cb` survives
+renumbering of compiler-allocated DFBs.
+
+The final TTKernel check visits guarded per-Core bodies, validates live
+input panels and physical result bindings, and matches each complete
+transaction. A preceding row reduction may temporarily enable Packer L1
+accumulation. Every path to a GEMM must have it disabled.
+
+When no DST plan matches, Wormhole B0 can verify a single fragment with
+FP32 inputs, accumulation and output. The adapter records the local K tile
+count in `full_fp32_k_tiles` and requires exactly one static
+`ttkernel.matmul_block` with that K operand and 32-bit DST. Split K updates
+that reach this path fail the check before EmitC conversion.
 
 See [frontend usage and limits](../developer_guide/tenstorrent_frontend.md#dst-resident-gemm).
 
