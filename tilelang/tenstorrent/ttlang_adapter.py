@@ -198,12 +198,15 @@ def _compile_prebuilt_module(
     else:
         run(f"{lower},lower-affine,{emit}")
 
-    compute_kernels = [name for name, thread_type in ttl_api.get_ttkernel_names(module) if thread_type == "compute"]
-    if required and not compute_kernels:
-        raise RuntimeError("Cannot verify required FP32 DST because TT-Lang emitted no compute kernel")
+    kernel_info = list(ttl_api.get_ttkernel_names(module))
+    compute_kernels = [name for name, thread_type in kernel_info if thread_type == "compute"]
     for policy in precision_policy:
         destination_width = policy.destination_width
         expected_width = destination_width_enabled(destination_width)
+        # Transfer-only programs may lack a compute kernel. A hard precision
+        # constraint needs a resolved configuration for every compute clone.
+        if not compute_kernels and (expected_width is not None or policy.matmul_full_fp32 == "forbidden"):
+            raise RuntimeError(f"TT-Lang produced no compute kernel to verify the precision requirements of {policy.kernel_symbol!r}")
         for kernel_name in compute_kernels:
             resolved_width = ttl_api._get_kernel_bool_attr(module, kernel_name, "fp32_dest_acc_en")
             if expected_width is not None and resolved_width != expected_width:
@@ -214,7 +217,6 @@ def _compile_prebuilt_module(
     pipe_sync_semaphore_count = ttl_api._extract_pipe_sync_semaphore_count(module)
     if pipe_sync_semaphore_count is None:
         raise RuntimeError("compiled module is missing pipe synchronization semaphore metadata")
-    kernel_info = ttl_api.get_ttkernel_names(module)
     thread_tensor_indices = [ttl_api._get_kernel_crta_indices(module, name) for name, _ in kernel_info]
     return ttl_api._compile_ttnn_kernel(
         module,
