@@ -52,6 +52,22 @@ def unpack_program(fmt):
     return main
 
 
+def physical_transpose(tile, dtype, shape=(32, 48)):
+    output = shape[::-1]
+
+    @T.prim_func
+    def main(A: T.Tensor(shape, dtype), C: T.Tensor(output, dtype)):
+        T.annotate_tile_shape(tile)
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared(shape, dtype)
+            c = T.alloc_shared(output, dtype)
+            T.copy(A, a)
+            T.transpose(a, c)
+            T.copy(c, C)
+
+    return main
+
+
 def physical_program(tile, dtype="bfloat16", *, copy=False, fmt="", shape=None):
     shape = shape or (tile[0] * 2, tile[1] * 2)
 

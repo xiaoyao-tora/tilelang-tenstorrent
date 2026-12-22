@@ -1,8 +1,11 @@
 """Physical tiles are independent of the logical Tensor and DFB shapes."""
 
+from pathlib import Path
+
+import numpy as np
 import pytest
 
-from testing.python.tenstorrent._support.numeric import compile_numeric, physical_program
+from testing.python.tenstorrent._support.numeric import compile_numeric, physical_program, physical_transpose
 from tilelang.tenstorrent.capabilities import lower_capability
 
 pytestmark = pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
@@ -79,3 +82,35 @@ def test_kernel_geometry_must_agree(arch):
         lower_and_roundtrip(program.with_attr("tt.physical_tile_shape", [32, 16]), arch=arch, symbol="main")
     with pytest.raises(NotImplementedError, match="Unsupported Tenstorrent physical tile shape"):
         lower_and_roundtrip(program.with_attr("tt.physical_tile_shape", [5, 32]), arch=arch, symbol="main")
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_square_subtile_transpose(arch, dtype):
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+    from testing.python.tenstorrent._support.reference import interpret
+
+    tile = (16, 16)
+    assert lower_capability("transpose", arch=arch, tile_shape=tile, input_dtype=dtype).device_lower
+    program = physical_transpose(tile, dtype)
+    device = lower_and_roundtrip(program, symbol="main", arch=arch).device
+    data = np.arange(32 * 48, dtype="float32").reshape(32, 48) % 127
+    arrays, _ = interpret(device, [data, np.zeros_like(data.T)])
+    np.testing.assert_array_equal(arrays[-1], data.T)
+    artifact, adapter = compile_numeric(program, arch)
+    assert all(abi.tile_shape == tile for abi in adapter.tensor_abi)
+    (transpose,) = [line for line in str(artifact).splitlines() if "ttl.transpose " in line]
+    assert "tensor<2x3x!ttcore.tile<16x16," in transpose and "-> tensor<3x2x!ttcore.tile<16x16," in transpose
+    assert any("transpose_wh_tile(" in Path(path).read_text() for path, kind in adapter.compiled_kernel.kernel_paths if kind == "compute")
+
+
+@pytest.mark.parametrize(
+    "tile,dtype",
+    [((16, 32), "float32"), ((32, 16), "float32"), ((8, 32), "bfloat16"), ((8, 16), "bfloat16")]
+    + [((16, 16), dtype) for dtype in ("int32", "uint32", "uint16", "uint8")],
+)
+def test_unsupported_subtile_transpose_is_rejected(arch, tile, dtype):
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+
+    assert not lower_capability("transpose", arch=arch, tile_shape=tile, input_dtype=dtype).device_lower
+    with pytest.raises(NotImplementedError, match="physical tile shape is unsupported for transpose"):
+        lower_and_roundtrip(physical_transpose(tile, dtype, (64, 96)), symbol="main", arch=arch)

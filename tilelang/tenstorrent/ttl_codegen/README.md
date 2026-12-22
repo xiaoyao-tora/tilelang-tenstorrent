@@ -235,7 +235,12 @@ rows and two columns of tiles, each of 1024 bytes.
 | --- | --- |
 | Dense rank-2 Tensor transfers through shared storage | Heights 1, 2, 4, 8, 16 or 32 and widths 16 or 32 |
 | Shared elementwise operations, fills and casts | 16×16, 16×32, 32×16, 32×32 or heights 1, 2, 4, 8 with width 32 |
-| BFP arithmetic, fragments, GEMM, reductions, transpose and communication | 32×32 |
+| Shared BF16 and FP32 transpose | 16×16 or 32×32 |
+| BFP arithmetic, fragments, GEMM, reductions and communication | 32×32 |
+
+A 32×48 input transposed with 16×16 tiles changes the grid from 2×3
+to 3×2. Rectangular tiles would also require swapping the physical tile
+dimensions, which a uniform kernel shape cannot express.
 
 Operator and dtype constraints still apply. Use aligned full tiles.
 Short 16-wide tiles, UINT8 and smaller BFP tiles require direct movement.

@@ -171,7 +171,10 @@ def lower_capability(
     if tile != (32, 32):
         if rank != 2 or (input_value_kind, output_value_kind) != ("shared", "shared"):
             return reject("Non-32x32 physical tiles require rank-2 Tensor and shared buffers")
-        if operation not in ("copy", "elementwise", "fill", "typecast"):
+        if operation == "transpose":
+            if tile != (16, 16):
+                return reject("Transpose requires square 16x16 or 32x32 physical tiles")
+        elif operation not in ("copy", "elementwise", "fill", "typecast"):
             return reject("This operation requires 32x32 physical tiles")
         if tile[0] < 16 and tile[1] == 16 and (operation != "copy" or input_dtype != output_dtype):
             return reject("Short 16-wide tiles support only pure data movement")

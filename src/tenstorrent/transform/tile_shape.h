@@ -30,6 +30,21 @@ inline bool SupportsElementwiseTile(const PhysicalShape &tile) {
                                   *tirx::as_const_int(tile[1]) == 32);
 }
 
+// A single physical shape applies to every buffer in the kernel. A
+// transpose must exchange both the grid axes and the tile dimensions.
+inline bool SupportsTileCompute(const PhysicalShape &tile,
+                                const ffi::String &kind, DataType dtype) {
+  if (IsDefaultTile(tile))
+    return true;
+  if (!SupportsElementwiseTile(tile))
+    return false;
+  if (kind == "transpose")
+    return (dtype == DataType::BFloat(16) || dtype == DataType::Float(32)) &&
+           *tirx::as_const_int(tile[0]) == *tirx::as_const_int(tile[1]);
+  return kind == "copy" || kind == "elementwise" || kind == "fill" ||
+         kind == "typecast";
+}
+
 inline PhysicalShape PhysicalTile(const tirx::PrimFunc &func) {
   auto shape = func->GetAttr<PhysicalShape>("tt.physical_tile_shape")
                    .value_or(PhysicalShape{Integer(32), Integer(32)});

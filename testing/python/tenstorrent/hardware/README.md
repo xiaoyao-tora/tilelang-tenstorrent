@@ -120,9 +120,11 @@ rounding would turn both scores into zero before scaling. Both cases use
 provisional tolerances of 0.02 absolute and 0.03 relative. Record the measured
 errors and row reduction fallback warnings separately for each architecture.
 
-Run the 58 default cases covering TTNN tensor transfers, single-core
+Run the 81 default cases covering TTNN tensor transfers, single-core
 correctness, shared and full-K GEMM, repeated launches, reduction workloads,
-collectives, loops, runtime checks and attention.
+collectives, loops, runtime checks, attention and
+[numeric alignment](#numeric-alignment-checks). The three endurance checks
+and the 26 and 110 cases in the two SUMMA suites are opt-in.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \
@@ -255,9 +257,11 @@ For timing and regression thresholds use the separate
 ## Numeric alignment checks
 
 `test_numeric_tiles.py` checks exact integer sums and 0/1 comparison masks
-with automatic and supplied outputs. It also tests UINT8 copies, direct
-BFP unpacking against the values read back from the quantized input,
-four smaller physical tiles, and serial GEMM cancellation. The final GEMM
+with automatic and supplied outputs. It also tests UINT8 copies, same-format
+BFP4_B and BFP8_B transfers, and direct FP32 unpacking against the values
+read back from the quantized input. Small tile tests cover addition with
+four physical shapes and 16×16 transpose of a rectangular matrix in BF16
+and FP32. The serial GEMM tests check for premature rounding. The final GEMM
 outputs must contain ones in both BF16 and FP32. These cases use the same
 device gate as the rest of this suite. Offline compilation does not count
 as a hardware result.

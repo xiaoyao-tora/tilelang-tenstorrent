@@ -1379,11 +1379,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
     Check(maps.size() + 1 == operands.size(),
           "dfb_compute access maps must cover every input operand");
   ffi::String kind = ComputeString(call, "tt.compute_kind");
-  if (!IsDefaultTile(output->tile_shape))
-    Check(SupportsElementwiseTile(output->tile_shape) &&
-              (kind == "copy" || kind == "elementwise" || kind == "fill" ||
-               kind == "typecast"),
-          "unsupported compute for physical tile shape");
+  Check(SupportsTileCompute(output->tile_shape, kind, output->element_dtype),
+        "unsupported compute for physical tile shape");
   auto input_shapes_value = call->annotations.Get("tt.input_shapes");
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
   if (input_shapes_value.has_value())

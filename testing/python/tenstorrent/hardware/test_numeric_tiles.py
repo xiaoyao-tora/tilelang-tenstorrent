@@ -3,7 +3,14 @@
 import pytest
 import torch
 
-from testing.python.tenstorrent._support.numeric import cancellation_inputs, compare_program, physical_program, serial_gemm, unpack_program
+from testing.python.tenstorrent._support.numeric import (
+    cancellation_inputs,
+    compare_program,
+    physical_program,
+    physical_transpose,
+    serial_gemm,
+    unpack_program,
+)
 from testing.python.tenstorrent.dtype.test_tilelang_tenstorrent_integer_support import storage_program
 from testing.python.tenstorrent.hardware.kernels import make_add
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device
@@ -85,3 +92,17 @@ def test_serial_full_k_cancellation(ttnn_module, tt_device, tt_arch, output_dtyp
     result = kernel(*(to_device(ttnn_module, x, tt_device) for x in cancellation_inputs()))
     assert result.dtype == getattr(ttnn_module, output_dtype)
     assert torch.equal(from_device(ttnn_module, result).float(), torch.ones(32, 64))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_small_tile_transpose(ttnn_module, tt_device, tt_arch, dtype):
+    ttnn = ttnn_module
+    tile = (16, 16)
+    kernel = compile_kernel(physical_transpose(tile, dtype), tt_arch)
+    x = (torch.arange(32 * 48) % 127).reshape(32, 48).to(getattr(torch, dtype))
+    source = ttnn.from_torch(x, dtype=getattr(ttnn, dtype), layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
+    result = kernel(source)
+    assert tuple(result.get_tile().tile_shape) == tile
+    assert result.dtype == source.dtype
+    assert torch.equal(from_device(ttnn, result), x.T)

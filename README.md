@@ -300,8 +300,10 @@ python -m pytest -v testing/python/tenstorrent/hardware \
   --timeout-method=thread
 ```
 
-The suite requires a device or a configured simulator. The default run covers
-58 cases. The three endurance checks and both SUMMA suites are opt-in.
+The suite requires a device or a configured simulator. The
+[default hardware suite](testing/python/tenstorrent/hardware/README.md#run)
+includes the numeric alignment checks. The three endurance checks and
+both SUMMA suites are opt-in.
 The original SUMMA suite runs 26 cases in isolated subprocesses. The DST
 suite adds 110 cases. To run both suites, use the following command.
 

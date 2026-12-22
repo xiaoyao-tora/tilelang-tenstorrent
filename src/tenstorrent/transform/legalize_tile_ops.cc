@@ -965,13 +965,8 @@ public:
 
 private:
   Annotations ComputeAnnotations(const Buffer &output, const char *kind) const {
-    if (!IsDefaultTile(physical_)) {
-      std::string op(kind);
-      Require(SupportsElementwiseTile(physical_) &&
-                  (op == "elementwise" || op == "fill" || op == "typecast" ||
-                   op == "copy"),
-              "physical tile shape is unsupported for " + op);
-    }
+    Require(SupportsTileCompute(physical_, kind, output->dtype),
+            "physical tile shape is unsupported for " + std::string(kind));
     return {{"tt.compute_kind", StringImm(kind)},
             {"tt.compute_dtype", StringImm(DTypeName(output->dtype))},
             {"tt.compute_tile_shape", physical_},
