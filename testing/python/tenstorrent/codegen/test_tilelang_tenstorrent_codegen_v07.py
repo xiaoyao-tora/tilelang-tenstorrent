@@ -525,6 +525,46 @@ def test_real_flash_attention_nested_loop_state_codegen(seq_kv):
     artifact.operation.verify()
 
 
+@pytest.mark.parametrize("cores", [2, 4])
+@pytest.mark.parametrize("collective", ["all_gather", "all_reduce"])
+def test_row_collective_uses_static_pipe_regions(cores, collective):
+    _real_bindings()
+    from ttl.passmanager import PassManager
+    from testing.python.tenstorrent.e2e.linear_all_gather.kernel import make_linear_all_gather
+    from testing.python.tenstorrent.e2e.linear_all_reduce.kernel import make_linear_all_reduce
+
+    factory = make_linear_all_gather if collective == "all_gather" else make_linear_all_reduce
+    program = factory(cores, 32, 32, 32, "float32")
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    source = artifact.inspect_source()
+    assert source.count("ttl.pipenet_foreach_src") == cores
+    assert source.count("ttl.pipenet_foreach_dst") == cores
+    assert "tensor.insert_slice" not in source
+    if collective == "all_reduce":
+        assert source.count("ttl.add") == cores - 1
+    with artifact.context:
+        manager = PassManager.parse("builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context)
+        manager.enable_verifier(True)
+        manager.run(artifact.operation)
+        artifact.operation.verify()
+
+
+def test_row_broadcast_sources_require_matching_sender(monkeypatch):
+    from tvm import tirx
+    from tilelang.tenstorrent.ttl_codegen import records
+
+    mod = SimpleNamespace(attrs={"tt.launch_grid": SimpleNamespace(x=2, y=1)})
+    core_x = tirx.call_intrin("int32", tvm.ir.Op.get("tl.tt.core_x"))
+    net = tirx.call_intrin("handle", tvm.ir.Op.get("tl.tt.pipe_net_ref"), core_x)
+    record = tirx.call_intrin("handle", tvm.ir.Op.get("tl.tt.pipe_record_ref"), net, 0)
+    routes = {x: (records.ResolvedPipeRecord(x, 0, (x, 0), (0, 0), (2, 1), "collective"),) for x in range(2)}
+    monkeypatch.setattr(records, "resolve_transport_records", lambda _: routes)
+    assert records.resolve_row_broadcast_sources(mod, record) == range(2)
+    routes[1] = (records.ResolvedPipeRecord(1, 0, (0, 0), (0, 0), (2, 1), "collective"),)
+    assert records.resolve_row_broadcast_sources(mod, record) is None
+
+
 def test_fp32_all_gather_reports_unsupported_dfb_assembly():
     from testing.python.tenstorrent.workloads.tensor_parallel_linear import make_tensor_parallel_linear
 

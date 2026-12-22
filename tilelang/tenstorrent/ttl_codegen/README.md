@@ -21,6 +21,11 @@ data and do not create a second operation stream. Dynamic family-row DFB
 selection requires the pinned TT-Lang resource-selection API and fails at the
 operand emitter when that API cannot preserve direct `ttl.bind_cb` provenance.
 
+On a single row of cores, a broadcast schedule can select PipeNet x by
+`core_x()` when each network has exactly one record from core x to the
+entire row. The emitter verifies that mapping before emitting static
+`ttl.pipenet_foreach_src` regions. Each sender runs just its own region.
+All-gather can then copy each received shard directly to a tensor slice.
 Assembly into a shared DFB via `tl.tt.dfb_gather_copy` is unsupported.
 Codegen rejects it because a generic `tensor.insert_slice` result would
 lose the DFB association required by `ttl.store`.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from tvm import IRModule
+from tvm import IRModule, tirx
 
 
 class RecordResolutionError(NotImplementedError):
@@ -97,6 +97,28 @@ def resolve_transport_records(mod: IRModule) -> dict[int, tuple[ResolvedPipeReco
             raise RecordResolutionError(f"PipeNet {pipe_net} record indices are not dense")
         result[pipe_net] = tuple(ordered)
     return result
+
+
+def resolve_row_broadcast_sources(mod: IRModule, record: tirx.Call) -> range | None:
+    """Recognize compacted sends where core x owns exactly record zero of PipeNet x."""
+    net, index = record.args
+    if not isinstance(net, tirx.Call) or str(net.op.name) != "tl.tt.pipe_net_ref":
+        return None
+    selector = net.args[0]
+    if not isinstance(selector, tirx.Call) or str(selector.op.name) != "tl.tt.core_x":
+        return None
+    if not isinstance(index, tirx.IntImm) or int(index) != 0:
+        return None
+    grid = mod.attrs["tt.launch_grid"]
+    width = int(grid.x)
+    if int(grid.y) != 1:
+        return None
+    records = resolve_transport_records(mod)
+    for x in range(width):
+        expected = ResolvedPipeRecord(x, 0, (x, 0), (0, 0), (width, 1), "collective")
+        if records.get(x) != (expected,):
+            return None
+    return range(width)
 
 
 def build_pipenet_attributes(bindings, context, mod: IRModule):

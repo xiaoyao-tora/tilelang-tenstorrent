@@ -6,7 +6,7 @@ from tvm import tirx
 
 from .attributes import attach_function_attributes
 from .expression import ExpressionEmitter
-from .records import RecordResolutionError, build_pipenet_attributes
+from .records import RecordResolutionError, build_pipenet_attributes, resolve_row_broadcast_sources
 from .resources import (
     CurrentDFBResolver,
     ResourceResolutionError,
@@ -522,7 +522,17 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         record = call.args[0]
         if not isinstance(record, tirx.Call) or str(record.op.name) != "tl.tt.pipe_record_ref":
             raise RuntimeError(f"{call.op.name} requires pipe_record_ref")
-        pipe_net = self.resource_id(record.args[0], "tl.tt.pipe_net_ref")
+        if self.selected_pipe is None and str(call.op.name) in ("tl.tt.dfb_pipe_send_record", "tl.tt.dfb_pipe_wait_record"):
+            sources = resolve_row_broadcast_sources(self.device_mod, record)
+            if sources is not None:
+                # foreach_src executes only on the matching sender, so each core
+                # sends exactly once even though we emit one region per source.
+                for pipe_net in sources:
+                    self._emit_pipe_record(call, pipe_net)
+                return
+        self._emit_pipe_record(call, self.resource_id(record.args[0], "tl.tt.pipe_net_ref"))
+
+    def _emit_pipe_record(self, call, pipe_net: int) -> None:
         if self.selected_pipe is None:
             name = str(call.op.name)
             if name == "tl.tt.dfb_pipe_wait_record":
@@ -544,16 +554,14 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             with self.bindings.ir.InsertionPoint(region_block):
                 self.selected_pipe = region_block.arguments[0]
                 self.selected_pipe_net = pipe_net
-                self._emit_selected_pipe_transfer(call, complete=True)
+                self._emit_selected_pipe_transfer(call, pipe_net, complete=True)
                 self.bindings.ttl.yield_([])
             self.selected_pipe, self.selected_pipe_net = previous_pipe, previous_net
             self.completed_pipe_transfers.add((pipe_net, self.dfb_id(call.args[1])))
             return
-        self._emit_selected_pipe_transfer(call, complete=False)
+        self._emit_selected_pipe_transfer(call, pipe_net, complete=False)
 
-    def _emit_selected_pipe_transfer(self, call, *, complete: bool) -> None:
-        record = call.args[0]
-        pipe_net = self.resource_id(record.args[0], "tl.tt.pipe_net_ref")
+    def _emit_selected_pipe_transfer(self, call, pipe_net: int, *, complete: bool) -> None:
         if pipe_net != self.selected_pipe_net:
             raise RuntimeError(f"PipeNet stream region selected {self.selected_pipe_net}, operation references {pipe_net}")
         dfb = self.dfb_id(call.args[1])
