@@ -296,7 +296,7 @@ python -m pytest -v testing/python/tenstorrent/hardware \
 ```
 
 The suite requires a device or a configured simulator. The default run covers
-35 cases and skips the experimental 2x2 BF16 SUMMA case. To include SUMMA, enable
+40 cases and skips the experimental 2x2 BF16 SUMMA case. To include SUMMA, enable
 it explicitly. The test runs in an isolated subprocess:
 
 ```bash
@@ -308,7 +308,8 @@ python -m pytest -v \
 
 See the [hardware test guide](testing/python/tenstorrent/hardware/README.md) for
 the recorded Wormhole B0 results, test matrix, and support boundaries.
-The suite includes independent AllGather and AllReduce checks. Required
+The suite exercises both pipeline wait policies, loop-carried state,
+AllGather and AllReduce. Required
 full-K FP32 matmul still blocks the tensor-parallel linear workloads.
 
 ## Quick Start

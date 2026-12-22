@@ -14,7 +14,8 @@ environment is unavailable.
 
 Previous Wormhole B0 runs covered the default tests, the original SUMMA
 schedules and DST-resident SUMMA. The shared GEMM tests, revised repeated launches,
-six reduction workload cases and 14 collective cases await device validation.
+six reduction workload cases, 14 collective cases and five loop cases await
+device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -69,9 +70,17 @@ The inputs are small finite integers with exactly representable partial sums.
 Each case starts with a NaN-filled output and has a 120-second timeout.
 Run with pytest-timeout enabled and record timeouts separately from mismatches.
 
-Run the 35 default cases covering TTNN tensor transfers, single-core
+[Loop tests](test_loops.py) compare both outputs of a five-iteration,
+three-stage pipeline under each wait policy. The shared-state cases
+check each update and the last result after the loop with one and two
+blocks. A nested fragment case sums six distinct input tiles. All five
+cases use exact FP32 integer references, NaN-filled output tensors and a
+120-second timeout. These checks cover completion and values. They do
+not measure transfer overlap.
+
+Run the 40 default cases covering TTNN tensor transfers, single-core
 correctness, shared GEMM with zero and nonzero products, repeated launches,
-reduction workloads and collectives.
+reduction workloads, collectives and loops.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \
