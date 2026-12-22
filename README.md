@@ -296,7 +296,7 @@ python -m pytest -v testing/python/tenstorrent/hardware \
 ```
 
 The suite requires a device or a configured simulator. The default run covers
-40 cases and skips the experimental 2x2 BF16 SUMMA case. To include SUMMA, enable
+42 cases and skips the experimental 2x2 BF16 SUMMA case. To include SUMMA, enable
 it explicitly. The test runs in an isolated subprocess:
 
 ```bash

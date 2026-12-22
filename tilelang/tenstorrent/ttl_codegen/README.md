@@ -148,6 +148,23 @@ missing outputs, serializes calls that share mutable runtime-resource lifetime,
 and delegates Program construction and execution to
 `CompiledTTNNKernel -> ttnn.generic_op`.
 
+The in-process TileLang cache looks up the frontend IR, target, pass
+configuration, flags, generator and dependency builds before lowering.
+The device program hash also covers the verified Device contract, grid,
+Tensor ABI, precision and resolved public compiler options. The pinned
+wheel exposes the compiler's Metal revision. Installed TTNN and Metal
+libraries have separate content digests. Temporary C++ sources are
+checked before reuse and launch. A damaged cache entry is rebuilt on the
+next compile. An existing handle detects changed sources and raises.
+
+TTNN cache clearing drops in-memory references only. A shutdown hook
+runs after user code and before native binding teardown. All adapters
+sharing one runtime cache serialize dispatch on its lock. TileLang waits
+for outstanding owned Pipe resources before retiring them. This can add
+synchronization cost. Calls without hidden resources remain asynchronous.
+An attempted compiler pipeline consumes its mutable TTL module even on
+failure. Start a new compilation from the original program to retry.
+
 Frontend construction, Device Lower, initial TTL verification, TT-Lang
 compile-only, TTNN runtime execution, hardware numerics and performance remain
 separate validation levels.

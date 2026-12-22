@@ -14,8 +14,8 @@ environment is unavailable.
 
 Previous Wormhole B0 runs covered the default tests, the original SUMMA
 schedules and DST-resident SUMMA. The shared GEMM tests, revised repeated launches,
-six reduction workload cases, 14 collective cases and five loop cases await
-device validation.
+six reduction workload cases, 14 collective cases five loop cases and two runtime
+cases await device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -78,7 +78,13 @@ cases use exact FP32 integer references, NaN-filled output tensors and a
 120-second timeout. These checks cover completion and values. They do
 not measure transfer overlap.
 
-Run the 40 default cases covering TTNN tensor transfers, single-core
+[Program cache](test_program_cache.py) checks that new Tensor addresses
+reuse a TT-Metal program and a dtype change creates a new entry. The
+[concurrent Pipe test](test_runtime_lifetime.py) submits eight distinct
+AllReduce inputs from four threads after an invalid invocation. These
+checks require device execution even when offline compilation succeeds.
+
+Run the 42 default cases covering TTNN tensor transfers, single-core
 correctness, shared GEMM with zero and nonzero products, repeated launches,
 reduction workloads, collectives and loops.
 
