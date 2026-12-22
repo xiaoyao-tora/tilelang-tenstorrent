@@ -36,11 +36,14 @@ def test_summa_pipe_schedule_compiles_to_cpp(monkeypatch, schedule, grid):
     artifact = codegen.build_ttl_without_compile(device, TARGET)
 
     # Run the real compiler and C++ translator up to the TTNN packaging boundary.
+    kernels = {}
+
     def sources(module, *args, **kwargs):
-        return {name: ttl_api.ttkernel_to_cpp_by_name(module, name) for name, _ in ttl_api.get_ttkernel_names(module)}
+        for name, _ in ttl_api.get_ttkernel_names(module):
+            kernels[name] = ttl_api.ttkernel_to_cpp_by_name(module, name)
 
     monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", sources)
-    kernels = compile_ttl_module(artifact)
+    compile_ttl_module(artifact)
     assert set(kernels) == {"main_trisc", "main_ncrisc", "main_brisc"}
     assert all("kernel_main" in source for source in kernels.values())
     if schedule == "row_col":

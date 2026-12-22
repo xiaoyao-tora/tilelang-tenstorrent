@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import importlib
+from dataclasses import asdict, is_dataclass
+from functools import lru_cache
 import hashlib
+import importlib
 import json
 from importlib import metadata as package_metadata
+from pathlib import Path
 
 from .contracts import PrecisionPolicy, destination_width_enabled, validate_matmul_precision
 from .ttkernel_passes import run_wormhole_passes
@@ -34,11 +37,19 @@ def stable_program_hash(
     *,
     compiler_options=None,
 ) -> int:
+    metadata = artifact.metadata
     payload = {
-        "contract": artifact.metadata.contract_digest,
-        "dependencies": artifact.metadata.dependency_revisions,
-        "compiler_options": repr(compiler_options),
-        "packages": {name: _package_version(name) for name in ("tt-lang", "ttnn")},
+        "contract": metadata.contract_digest,
+        "arch": metadata.target_arch,
+        "grid": metadata.launch_grid,
+        "tensors": [asdict(entry) for entry in metadata.tensor_abi],
+        "precision": metadata.precision_policy,
+        "codegen": metadata.build_digest,
+        "dependencies": metadata.dependency_revisions,
+        "compiler_options": {k: v for k, v in asdict(compiler_options).items() if not k.startswith("_")}
+        if is_dataclass(compiler_options)
+        else compiler_options,
+        "builds": compiler_builds(),
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     return int(digest[:16], 16)
@@ -49,6 +60,61 @@ def _package_version(name: str) -> str:
         return package_metadata.version(name)
     except package_metadata.PackageNotFoundError:
         return "source"
+
+
+@lru_cache(maxsize=16)
+def _binary_digest(path: Path, stamp: tuple[int, ...]) -> str:
+    # The stamp invalidates the local memoization only. Identical builds in
+    # different installation directories must have identical program hashes.
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def compiler_builds() -> dict:
+    """Identify both the Metal revision used by TT-Lang and the installed runtime."""
+    builds = {name: _package_version(name) for name in ("tt-lang", "ttnn")}
+    for package, patterns in (
+        ("ttl", ("_mlir_libs/libTTLangPythonCAPI.so",)),
+        ("ttnn", ("_ttnn*.so", "build/lib/libtt_metal.so")),
+    ):
+        spec = importlib.util.find_spec(package)
+        if spec is None or not spec.origin:
+            continue
+        if package == "ttl":
+            builds["ttl.build_info"] = importlib.import_module("ttl").build_info()
+        directory = Path(spec.origin).parent
+        for pattern in patterns:
+            for path in directory.glob(pattern):
+                stat = path.stat()
+                builds[path.name] = _binary_digest(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return builds
+
+
+class KernelSourceError(RuntimeError):
+    """An external TT-Metal kernel source is missing or has changed."""
+
+
+def _kernel_sources(compiled_kernel):
+    sources = []
+    for path, kind in compiled_kernel.kernel_paths:
+        try:
+            content = Path(path).read_bytes()
+        except OSError as exc:
+            raise KernelSourceError(f"Cannot read TT-Metal kernel source {path}") from exc
+        if not content:
+            raise KernelSourceError(f"Empty TT-Metal kernel source {path}")
+        sources.append((kind, hashlib.sha256(content).hexdigest()))
+    return tuple(sources)
+
+
+def verify_kernel_sources(compiled_kernel):
+    """Check the external C++ files before cache reuse or dispatch."""
+    expected = getattr(compiled_kernel, "_tilelang_source_digests", None)
+    if expected is not None and _kernel_sources(compiled_kernel) != expected:
+        raise KernelSourceError("TT-Metal kernel source digest mismatch. Recompile the kernel.")
 
 
 def _compile_prebuilt_module(
@@ -194,7 +260,7 @@ def compile_ttl_module(
             compiler_options=compiler_options,
         )
     with artifact.exclusive_mutation() as module:
-        return _compile_prebuilt_module(
+        compiled = _compile_prebuilt_module(
             ttl_api,
             module,
             tensor_abi=metadata.tensor_abi,
@@ -208,6 +274,9 @@ def compile_ttl_module(
             verbose=verbose,
             bindings=bindings,
         )
+    if compiled is not None:
+        compiled._tilelang_source_digests = _kernel_sources(compiled)
+    return compiled
 
 
 __all__ = ["compile_ttl_module", "stable_program_hash"]

@@ -136,27 +136,11 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
 def _codegen_build_digest() -> str:
     directory = Path(__file__).resolve().parent
     digest = hashlib.sha256()
-    for name in ("contracts.py", "ttlang_adapter.py", "ttkernel_passes.py"):
-        digest.update(name.encode())
-        digest.update((directory.parent / name).read_bytes())
-    for name in (
-        "artifact.py",
-        "attributes.py",
-        "bindings.py",
-        "dst.py",
-        "verify_dst.py",
-        "expression.py",
-        "function.py",
-        "module.py",
-        "precision.py",
-        "records.py",
-        "resources.py",
-        "scalar.py",
-        "stmt.py",
-        "types.py",
-    ):
-        path = directory / name
-        digest.update(name.encode())
+    # Include new emitters automatically, as well as the Python Lower
+    # pipeline, compiler handoff and precision contracts outside this package.
+    files = [directory.parent / name for name in ("contracts.py", "pipeline.py", "ttlang_adapter.py", "ttkernel_passes.py")]
+    for path in [*files, *sorted(directory.glob("*.py"))]:
+        digest.update(path.relative_to(directory.parent).as_posix().encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
 

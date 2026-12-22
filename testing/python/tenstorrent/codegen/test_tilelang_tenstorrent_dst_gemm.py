@@ -25,11 +25,16 @@ def _compile(monkeypatch, *, device=None, **options):
     assert "ttl.compiler_allocated" not in source
     assert source.count("ttl.tile_store") == artifact.metadata.dst_gemm.slots
 
+    captured = None
+
     def inspect(module, *args, **kwargs):
-        return ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc"), args[4]
+        nonlocal captured
+        captured = ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc"), args[4]
 
     monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
-    return ttlang_adapter.compile_ttl_module(artifact)
+    ttlang_adapter.compile_ttl_module(artifact)
+    assert captured is not None
+    return captured
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])

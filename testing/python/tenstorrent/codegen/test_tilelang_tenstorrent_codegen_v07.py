@@ -361,7 +361,7 @@ def _real_bindings():
 
 
 @pytest.mark.parametrize("consumer", ["gemm", "add"])
-def test_wormhole_fp32_transpose_rejects_shared_unpack(consumer):
+def test_wormhole_fp32_transpose_checks_shared_unpack(consumer):
     _real_bindings()
     from tilelang.tenstorrent import language as T, ttlang_adapter
 
@@ -382,8 +382,20 @@ def test_wormhole_fp32_transpose_rejects_shared_unpack(consumer):
 
     device = lower_tenstorrent_ir(tvm.IRModule({"main": main}), TARGET)
     artifact = codegen.build_ttl_without_compile(device, TARGET)
-    with pytest.raises(NotImplementedError, match=r"FP32 transpose.*CB 0.*incompatible.*ttkernel\."):
-        ttlang_adapter.compile_ttl_module(artifact)
+    if consumer == "gemm":
+        with pytest.raises(NotImplementedError, match=r"FP32 transpose.*CB 0.*incompatible.*ttkernel\."):
+            ttlang_adapter.compile_ttl_module(artifact)
+        return
+
+    # The FP32 separation pass gives transpose its own input CB before
+    # Wormhole checks the physical allocation for incompatible uses.
+    with artifact.context:
+        compute = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_trisc"))
+        ops = list(_nested_ops(compute))
+        (transpose,) = [op for op in ops if op.name == "ttl.transpose"]
+        (add,) = [op for op in ops if op.name == "ttl.add"]
+        assert transpose.operands[0].owner.operands[1] != add.operands[0].owner.operands[1]
+    assert ttlang_adapter.compile_ttl_module(artifact).kernel_paths
 
 
 def test_wormhole_fp32_transpose_checks_physical_cb_reuse(monkeypatch):
@@ -415,14 +427,18 @@ def test_wormhole_fp32_transpose_checks_physical_cb_reuse(monkeypatch):
         artifact = codegen.build_ttl_without_compile(device, TARGET)
         return ttlang_adapter.compile_ttl_module(artifact, compiler_options=CompilerOptions(reuse_user_dfbs=reuse))
 
+    generated = []
+
     def inspect(module, *args, **kwargs):
-        return ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc")
+        generated.append(ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc"))
 
     monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
     # The pinned allocator can reuse c for e. Only c is a matmul input.
     with pytest.raises(NotImplementedError, match=r"FP32 transpose.*CB 2.*incompatible.*ttkernel\."):
         compile_with_reuse(True)
-    assert "transpose_wh_tile(" in compile_with_reuse(False)
+    assert not generated
+    compile_with_reuse(False)
+    assert "transpose_wh_tile(" in generated[0]
 
 
 @pytest.mark.parametrize(

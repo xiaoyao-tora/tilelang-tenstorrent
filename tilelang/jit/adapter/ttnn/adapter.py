@@ -9,7 +9,7 @@ import threading
 
 from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter
-from tilelang.tenstorrent.ttlang_adapter import compile_ttl_module
+from tilelang.tenstorrent.ttlang_adapter import compile_ttl_module, verify_kernel_sources
 from tilelang.tenstorrent.ttl_codegen.artifact import TenstorrentTTLModuleNode, TensorABI
 
 
@@ -213,6 +213,7 @@ class TTNNKernelAdapter(BaseKernelAdapter):
                 raise TypeError("TTNNKernelAdapter accepts positional Tensor arguments only")
             tensors = self._prepare_tensors(args)
             with self._call_lock:
+                verify_kernel_sources(self.compiled_kernel)
                 self.compiled_kernel(*tensors)
             outputs = [tensors[index] for index in self.result_idx]
             if not outputs:
@@ -224,6 +225,7 @@ class TTNNKernelAdapter(BaseKernelAdapter):
         return launcher
 
     def get_kernel_source(self, kernel_only: bool = True) -> str:
+        verify_kernel_sources(self.compiled_kernel)
         sources = []
         for path, _thread_type in self.compiled_kernel.kernel_paths:
             sources.append(Path(path).read_text(encoding="utf-8"))
