@@ -16,6 +16,11 @@ class ScalarEmitter:
 
     @contextmanager
     def loop_indices(self, loop):
+        # SCF loops become size_t comparisons. The exclusive upper bound
+        # must fit as well as the last index. Negative starts use a zero
+        # based counter in emit_for.
+        if max(0, int(loop.min)) + int(loop.extent) >= 1 << 32:
+            raise NotImplementedError("loop upper bound must fit the 32-bit device index")
         previous = self._bounds
         try:
             self._bounds = self._bounds.clone()
@@ -122,6 +127,13 @@ class ScalarEmitter:
         if operation is not None:
             if isinstance(expression, (tirx.FloorDiv, tirx.FloorMod)):
                 return self._index_division(expression, operation)
+            if isinstance(expression, (tirx.Min, tirx.Max)):
+                # TT-Lang emits std::min/max<int32_t> even for index operands.
+                # Narrowing either side can change which operand is selected.
+                for operand in (expression.a, expression.b):
+                    bounds = self._index_bounds(operand)
+                    if bounds.min_value < -(1 << 31) or bounds.max_value >= 1 << 31:
+                        raise NotImplementedError("index min/max requires both operands to fit a signed 32-bit integer")
             return operation(self.emit(expression.a), self.emit(expression.b))
         predicates = {
             tirx.EQ: arith.CmpIPredicate.eq,

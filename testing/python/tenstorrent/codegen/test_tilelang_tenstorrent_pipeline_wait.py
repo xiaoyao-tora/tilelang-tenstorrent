@@ -25,6 +25,10 @@ def _index(value, iv=None, iteration=0, *, mask=-1):
     if op.name in ("arith.floordivsi", "arith.remsi"):
         assert lhs >= 0 and rhs > 0, "the generated size_t operation must preserve signed TIR semantics"
         return lhs // rhs if op.name == "arith.floordivsi" else lhs % rhs
+    if op.name in ("arith.minsi", "arith.maxsi"):
+        # The pinned TTKernel emitter uses std::min/max<int32_t> for index.
+        left, right = ((value + (1 << 31)) % (1 << 32) - (1 << 31) for value in (lhs, rhs))
+        return (min(left, right) if op.name == "arith.minsi" else max(left, right)) & mask
     arithmetic = {"arith.addi": operator.add, "arith.subi": operator.sub, "arith.muli": operator.mul}
     return arithmetic[op.name](lhs, rhs) & mask
 
@@ -62,6 +66,65 @@ def test_serial_negative_dividends(arch, start):
             for offset, expected in ((a_view.operands[2], [2, 1, 0, 2, 1]), (b_view.operands[1], [0, 0, 1, 1, 1])):
                 pages = [_index(offset, loop.induction_variable, k, mask=(1 << bits) - 1) for k in iterations]
                 assert pages == expected
+
+
+@pytest.mark.parametrize("op", [T.min, T.max])
+@pytest.mark.parametrize("base", [-(1 << 31) - 2, -2, (1 << 31) - 5, (1 << 31) - 2])
+def test_min_max_before_page_remainder(op, base):
+    pytest.importorskip("ttl")
+
+    @T.prim_func
+    def program(a: T.Tensor((96, 32), "bfloat16"), out: T.Tensor((160, 32), "bfloat16")):
+        with T.Kernel(1, 1, threads=1):
+            panel = T.alloc_shared((32, 32), "bfloat16")
+            for k in T.serial(5):
+                page = op(T.Cast("int64", k) + base, base + 3) % 3
+                T.copy(a[page * 32 : (page + 1) * 32, :], panel)
+                T.copy(panel, out[k * 32 : (k + 1) * 32, :])
+
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    if base < -(1 << 31) or base + 4 >= 1 << 31:
+        with pytest.raises(NotImplementedError, match="min/max.*signed 32-bit"):
+            codegen.build_ttl_without_compile(device, target)
+        return
+    artifact = codegen.build_ttl_without_compile(device, target)
+    with artifact.context:
+        ncrisc = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
+        (loop,) = [op for op in ncrisc.body.blocks[0].operations if op.operation.name == "scf.for"]
+        row = next(op.operands[1] for op in loop.body.operations if op.operation.name == "ttl.tensor_slice")
+        reference = min if op is T.min else max
+        for bits in (32, 64):
+            pages = [_index(row, loop.induction_variable, k, mask=(1 << bits) - 1) for k in range(5)]
+            assert pages == [reference(k + base, base + 3) % 3 for k in range(5)]
+
+
+@pytest.mark.parametrize("start", [(1 << 32) - 6, (1 << 32) - 5, (1 << 32) - 2])
+def test_device_loop_exclusive_end(start):
+    pytest.importorskip("ttl")
+
+    @T.prim_func
+    def program(a: T.Tensor((160, 32), "bfloat16"), out: T.Tensor((160, 32), "bfloat16")):
+        with T.Kernel(1, 1, threads=1):
+            panel = T.alloc_shared((32, 32), "bfloat16")
+            for k in T.serial(start, start + 5):
+                row = (k - start) * 32
+                T.copy(a[row : row + 32, :], panel)
+                T.copy(panel, out[row : row + 32, :])
+
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": "blackhole"})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    if start + 5 >= 1 << 32:
+        with pytest.raises(NotImplementedError, match="loop upper bound.*32-bit"):
+            codegen.build_ttl_without_compile(device, target)
+        return
+    artifact = codegen.build_ttl_without_compile(device, target)
+    with artifact.context:
+        ncrisc = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
+        (loop,) = [op for op in ncrisc.body.blocks[0].operations if op.operation.name == "scf.for"]
+        for bits in (32, 64):
+            iterations = range(*(_index(arg, mask=(1 << bits) - 1) for arg in loop.operands))
+            assert list(iterations) == list(range(start, start + 5))
 
 
 @pytest.mark.parametrize("nx,ny", [(5, 1), (1, 5)])
