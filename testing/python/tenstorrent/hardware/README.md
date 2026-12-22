@@ -30,7 +30,7 @@ six reduction workload cases await device validation.
 The suite checks launch, numerical correctness, and completion for these
 cases. Blackhole silicon validation is pending.
 Full-K FP32 fragment accumulation requires the explicit DST strategy.
-Dynamic DFB family selection remains unsupported.
+Guarded DFB selection is supported for balanced loads, receives and AllGather copies.
 
 ## Environment
 

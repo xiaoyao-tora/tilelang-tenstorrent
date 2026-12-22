@@ -6,6 +6,40 @@ from contextlib import contextmanager
 
 from tvm import tirx
 
+from .resources import ResourceResolutionError, stream_selector
+
+
+# Only self-contained sequences can be guarded without an SSA value or CB
+# escaping the branch. Each entry specifies the acquire, transfer and release
+# or completion operations and their selected DFB operand positions.
+_STREAM_TRANSACTIONS = {
+    "tl.tt.tensor_to_dfb_nd": ("tl.tt.dfb_reserve", 1, "tl.tt.dfb_copy_wait", 0),
+    "tl.tt.dfb_pipe_recv_record": ("tl.tt.dfb_reserve", 1, "tl.tt.dfb_pipe_wait_record", 1),
+    "tl.tt.dfb_gather_copy": ("tl.tt.dfb_wait", 0, "tl.tt.dfb_release", 0),
+}
+
+
+def _call(statement):
+    if isinstance(statement, tirx.Evaluate) and isinstance(statement.value, tirx.Call):
+        return statement.value
+    return None
+
+
+def _transaction(sequence, index, selector):
+    if index + 2 < len(sequence):
+        first, transfer, last = map(_call, sequence[index : index + 3])
+        pattern = _STREAM_TRANSACTIONS.get(str(transfer.op.name)) if transfer is not None else None
+        if pattern is not None and last is not None:
+            start, operand, end, completion = pattern
+            if (
+                str(first.op.name) == start
+                and str(last.op.name) == end
+                and stream_selector(transfer.args[operand]) == selector
+                and stream_selector(last.args[completion]) == selector
+            ):
+                return transfer
+    raise ResourceResolutionError("dynamic DFB selection requires a balanced load, receive or gather transaction")
+
 
 _TRANSIENT_STATE_FACTORIES = {
     "reserved": dict,
@@ -64,8 +98,7 @@ class TTLStatementEmitterMixin:
             if str(self.device_mod.attrs.get("tt.dm_schedule", "")) == "row_col" and self.selected_pipe is None:
                 self._emit_pipe_sequence(iter(statement.seq))
                 return
-            for child in statement.seq:
-                self.emit_statement(child)
+            self._emit_sequence(list(statement.seq))
             return
         if isinstance(statement, tirx.Bind):
             if isinstance(statement.value, tirx.Call) and str(statement.value.op.name) in {
@@ -97,8 +130,46 @@ class TTLStatementEmitterMixin:
             return
         raise NotImplementedError(f"TTL statement emitter has no mapping for {type(statement).__name__}")
 
+    def _emit_sequence(self, sequence):
+        index = 0
+        while index < len(sequence):
+            call = _call(sequence[index])
+            selector = None
+            if call is not None and str(call.op.name) in ("tl.tt.dfb_wait", "tl.tt.dfb_reserve"):
+                selector = stream_selector(call.args[0])
+            if selector is None:
+                self.emit_statement(sequence[index])
+                index += 1
+                continue
+            transfer = _transaction(sequence, index, selector)
+            # Guard the effects, so every operand still traces to a static
+            # bind_cb and neither a CB nor a pending handle crosses scf.if.
+            selected = self.scalar.emit(call.args[0].args[0])
+            b = self.bindings
+            for identifier in selector.identifiers(self.core_domain):
+                condition = b.arith.cmpi(b.arith.CmpIPredicate.eq, selected, self.scalar.index_constant(identifier))
+                branch = b.scf.IfOp(cond=condition, results_=[], has_else=False)
+                with self._isolated_transient_state(), b.ir.InsertionPoint(branch.then_block):
+                    self.selected_stream = (selector, identifier)
+                    try:
+                        for child in sequence[index : index + 3]:
+                            self.emit_statement(child)
+                        b.scf.YieldOp([])
+                    finally:
+                        self.selected_stream = None
+            if str(transfer.op.name) == "tl.tt.dfb_gather_copy":
+                self.finish_gather(transfer)
+            index += 3
+
     def emit_sblock(self, realize) -> None:
-        block = realize.block
+        previous = self.core_domain
+        try:
+            self.core_domain = realize.block.annotations.get("tt.core_domain", previous)
+            self._emit_block_body(realize.block)
+        finally:
+            self.core_domain = previous
+
+    def _emit_block_body(self, block) -> None:
         name = str(block.name_hint)
         if name in ("root", "tt_device_core_work"):
             self.emit_statement(block.body)
@@ -120,9 +191,19 @@ class TTLStatementEmitterMixin:
     @contextmanager
     def pipe_region(self, pipe_net_id, role):
         try:
-            records = self.pipenet_attributes[pipe_net_id]
+            binding = self.pipenet_bindings[pipe_net_id]
         except KeyError as error:
             raise RuntimeError(f"Device communication region references missing PipeNet {pipe_net_id}") from error
+        if binding.partitioned:
+            # Reserve and publish once under the Device guard. Each leaf copy
+            # below selects its own record, including multiple peers at a root.
+            yield
+            return
+        with self._pipe_region(role, pipe_net_id, binding.attributes[0]):
+            yield
+
+    @contextmanager
+    def _pipe_region(self, role, pipe_net_id, records):
         if role == "source":
             operation = self.bindings.ttl.pipenet_foreach_src(records)
             pipe_type = self.bindings.ttl.SelectedPipeSrcType.get(self.context)

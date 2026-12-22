@@ -574,14 +574,42 @@ def test_real_bfp_communication_compiles(storage_format, route):
 
 @pytest.mark.parametrize("storage_format", ["", "bfp_bf8", "bfp_bf4"])
 @pytest.mark.parametrize("gather", [False, True])
-def test_collective_codegen_reports_unsupported_dynamic_resource_selection(storage_format, gather):
+def test_collective_codegen_uses_static_bindings(storage_format, gather):
     _real_bindings()
     from testing.python.tenstorrent.frontend.test_tilelang_tenstorrent_storage_format import collective_program
-    from tilelang.tenstorrent.ttl_codegen.resources import ResourceResolutionError
+    from tilelang.tenstorrent.ttl_codegen.resources import resolve_current_function_groups
 
     device = lower_tenstorrent_ir(tvm.IRModule({"main": collective_program(storage_format, gather)}), TARGET)
-    with pytest.raises(ResourceResolutionError, match="dynamic.*family-row selection"):
-        codegen.build_ttl_without_compile(device, TARGET)
+    groups = resolve_current_function_groups(device)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    assert artifact.operation.verify()
+    with artifact.context:
+        assert len(groups) == len(artifact.body.operations) == 3
+        for function in artifact.body.operations:
+            ops = list(_nested_ops(function))
+            # The reduction root retains its local input in a private CB.
+            # Only the Device IR bindings carry logical DFB identifiers.
+            bindings = [op for op in ops if op.name == "ttl.bind_cb"]
+            private = [op for op in bindings if "ttl.compiler_allocated" in op.attributes]
+            assert len(private) == int(not gather and function.sym_name.value.endswith("_trisc"))
+            ids = [int(op.attributes["dfb_id"]) for op in bindings if "ttl.compiler_allocated" not in op.attributes]
+            assert tuple(ids) == groups[function.sym_name.value]
+            for op in ops:
+                for operand in op.operands:
+                    if str(operand.type).startswith("!ttl.cb<"):
+                        assert operand.owner.name == "ttl.bind_cb"
+    source = artifact.inspect_source()
+    assert "scf.if" in source
+    assert (storage_format or "bf16") in source
+    assert ("tensor.extract_slice" if gather else "ttl.add") in source
+
+
+def _nested_ops(op):
+    for region in op.regions:
+        for block in region.blocks:
+            for child in block.operations:
+                yield child.operation
+                yield from _nested_ops(child)
 
 
 def test_real_current_loop_state_emits_explicit_dfb_state():
@@ -716,7 +744,7 @@ def test_row_broadcast_sources_require_matching_sender(monkeypatch):
     assert records.resolve_row_broadcast_sources(mod, record) is None
 
 
-def test_fp32_all_gather_reports_unsupported_dfb_assembly():
+def test_fp32_all_gather_uses_dfb_slices():
     from testing.python.tenstorrent.workloads.tensor_parallel_linear import make_tensor_parallel_linear
 
     _real_bindings()
@@ -725,16 +753,117 @@ def test_fp32_all_gather_reports_unsupported_dfb_assembly():
     (policy,) = build_module_metadata(device).precision_policy
     assert policy.destination_width == "bits32_required"
     assert policy.matmul_full_fp32 == "allowed"
-    with pytest.raises(NotImplementedError, match="all-gather.*dfb_gather_copy"):
-        codegen.build_ttl_without_compile(device, TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    assert "tensor.extract_slice" in artifact.inspect_source()
+    assert "tensor.insert_slice" not in artifact.inspect_source()
 
 
-def test_real_dynamic_dfb_family_selection_is_explicitly_unsupported():
+def test_real_gather_stores_rank_slices_before_one_publication():
     _real_bindings()
-    from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_shared_grid_v04 import (
-        all_gather,
-    )
+    from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_shared_grid_v04 import all_gather
 
     device = lower_tenstorrent_ir(tvm.IRModule({"main": all_gather}), TARGET)
-    with pytest.raises(NotImplementedError, match="resource-selection support"):
-        codegen.build_ttl_without_compile(device, TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with artifact.context:
+        compute = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_trisc"))
+        ops = list(_nested_ops(compute))
+        slices = [op for op in ops if op.name == "tensor.extract_slice"]
+        assert {tuple(op.attributes["static_offsets"]) for op in slices} == {(0, 0), (1, 0)}
+        reserved = slices[0].operands[0]
+        assert reserved.owner.name == "ttl.cb_reserve"
+        assert all(op.operands[0] == reserved for op in slices)
+        stores = [next(iter(op.result.uses)).owner for op in slices]
+        assert all(op.name == "ttl.store" for op in stores)
+        pushes = [op for op in ops if op.name == "ttl.cb_push" and op.operands[0] == reserved.owner.operands[0]]
+        assert len(pushes) == 1 and all(ops.index(store) < ops.index(pushes[0]) for store in stores)
+
+
+def test_non_affine_dfb_selection_is_unsupported():
+    from tilelang.tenstorrent.ttl_codegen.resources import CoreSelector, ResourceResolutionError
+
+    variable = tvm.tirx.Var("iteration", "int32")
+    with pytest.raises(ResourceResolutionError, match="affine Core selector"):
+        CoreSelector.parse(variable * variable)
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("posts", [0, 2], ids=["missing", "duplicate"])
+def test_all_reduce_rejects_unmatched_receiver_posts(arch, posts):
+    compiler = _real_bindings()
+    from testing.python.tenstorrent._support.collective_cases import COLLECTIVE_CASES, make_collective
+    from ttl.passmanager import PassManager
+
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
+    program = make_collective(**COLLECTIVE_CASES["sum-grid"])
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    artifact = codegen.build_ttl_without_compile(device, target)
+    with artifact.context:
+        guards = PassManager.parse("builtin.module(ttl-verify-pipenet-guards)", context=artifact.context)
+        schedule = PassManager.parse("builtin.module(ttl-verify-pipenet-schedule)", context=artifact.context)
+        guards.run(artifact.operation)
+        schedule.run(artifact.operation)
+
+        ops = list(_nested_ops(artifact.operation))
+        receivers = [op for op in ops if op.name == "ttl.pipenet_foreach_dst"]
+        sends = [op for op in ops if op.name == "ttl.pipenet_foreach_src"]
+        # Three reductions and three broadcasts. Repeated rounds share
+        # their static records and remain inside the Device loops.
+        assert len(sends) == len(receivers) == 6
+        assert any(op.name == "scf.for" for op in ops)
+        assert {str(op.attributes["records"]) for op in receivers} == {str(op.attributes["records"]) for op in sends}
+        assert len({str(op.attributes["records"]) for op in receivers}) == 6
+        receiver = receivers[0]
+        if posts == 0:
+            receiver.erase()
+        else:
+            receiver.clone(ip=compiler.ir.InsertionPoint.after(receiver))
+
+        # Each remaining callback still has a valid endpoint guard. Only the
+        # schedule check compares the number of sends and receiver posts.
+        assert artifact.operation.verify()
+        guards.run(artifact.operation)
+        with pytest.raises(compiler.ir.MLIRError, match=f"found {posts} static receiver post definition.* and 1 static send definition"):
+            schedule.run(artifact.operation)
+
+
+@pytest.mark.parametrize("case", ["gather-tall", "gather-wide"])
+def test_large_gather_stores_preserve_rank_offsets(case):
+    _real_bindings()
+    from testing.python.tenstorrent._support.collective_cases import COLLECTIVE_CASES, make_collective
+
+    options = COLLECTIVE_CASES[case]
+    axis = options["axis"]
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": make_collective(**options)}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with artifact.context:
+        compute = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_trisc"))
+        offsets = set()
+        for op in _nested_ops(compute):
+            if op.name != "ttl.store" or op.operands[1].owner.name != "tensor.extract_slice":
+                continue
+            source, target = (operand.owner for operand in op.operands)
+            assert source.name == "tensor.extract_slice"
+            assert target.operands[0].owner.name == "ttl.cb_reserve"
+            rows, columns = target.result.type.shape
+            assert rows * columns <= 4 and source.result.type == target.result.type
+            shift = target.operands[axis + 1].owner
+            assert shift.name == "arith.addi"
+            assert shift.operands[0] == source.operands[axis + 1]
+            assert target.operands[2 - axis] == source.operands[2 - axis]
+            offsets.add(int(shift.operands[1].owner.attributes["value"]))
+        assert offsets == {0, options["panel"][axis] // 32}
+
+
+def test_incomplete_stream_selection_is_unsupported():
+    from tilelang.tenstorrent.ttl_codegen.resources import ResourceResolutionError
+    from tilelang.tenstorrent.ttl_codegen.stmt import TTLStatementEmitterMixin
+
+    tirx = tvm.tirx
+    core = tirx.call_intrin("int32", tvm.ir.Op.get("tl.tt.core_x"))
+    stream = tirx.call_intrin("handle", tvm.ir.Op.get("tl.tt.dfb_stream_ref"), core)
+    wait = tirx.Evaluate(tirx.call_intrin("void", tvm.ir.Op.get("tl.tt.dfb_wait"), stream))
+    release = tirx.Evaluate(tirx.call_intrin("void", tvm.ir.Op.get("tl.tt.dfb_release"), stream))
+    emitter = TTLStatementEmitterMixin()
+    emitter.device_mod = SimpleNamespace(attrs={})
+    with pytest.raises(ResourceResolutionError, match="balanced"):
+        emitter.emit_statement(tirx.SeqStmt([wait, release]))

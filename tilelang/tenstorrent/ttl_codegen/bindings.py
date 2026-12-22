@@ -18,6 +18,7 @@ class Bindings:
     func: object
     arith: object
     scf: object
+    tensor: object
 
 
 def load_bindings() -> Bindings:
@@ -33,6 +34,7 @@ def load_bindings() -> Bindings:
                 "ttl.dialects.func",
                 "ttl.dialects.arith",
                 "ttl.dialects.scf",
+                "ttl.dialects.tensor",
             )
         ]
     except (ImportError, OSError) as error:
@@ -49,3 +51,18 @@ def load_bindings() -> Bindings:
             "Rebuild the pinned compiler; do not bypass the revision check for an unverified API."
         )
     return Bindings(*modules)
+
+
+def ensure_tensor_dialect(bindings, context):
+    """Load the tensor operations needed for a partial CB store."""
+    if context.is_registered_operation("tensor.extract_slice"):
+        return
+    # The pinned wheel omits tensor from ensure_dialects_registered and has
+    # no separate registration entry point. Ask its loop pass to register its
+    # dependent dialects on an empty module, leaving the emitted module intact.
+    from ttl.passmanager import PassManager
+
+    manager = PassManager.parse("builtin.module(func.func(ttl-lower-to-loops))", context=context)
+    manager.run(bindings.ir.Module.create().operation)
+    if not context.is_registered_operation("tensor.extract_slice"):
+        raise NotImplementedError("the TT-Lang bindings cannot register tensor.extract_slice")

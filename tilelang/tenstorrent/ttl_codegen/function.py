@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+from math import gcd
+
 from tvm import tirx
 
 from .attributes import attach_function_attributes
+from .bindings import ensure_tensor_dialect
 from .dst import emit_dst_gemm
 from .expression import ExpressionEmitter
 from .layout import plan_tensor_slice
 from .precision import separate_fp32_consumers
-from .records import RecordResolutionError, build_pipenet_attributes, resolve_row_broadcast_sources
+from .records import RecordResolutionError, build_pipenet_bindings, resolve_row_broadcast_sources
 from .resources import (
+    CoreSelector,
     CurrentDFBResolver,
     ResourceResolutionError,
     resource_alias_prologue,
     resolve_resource_operand,
+    stream_selector,
 )
 from .scalar import ScalarEmitter
 from .stmt import TTLStatementEmitterMixin
@@ -75,7 +80,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.accumulator_descriptors = _family_descriptor_map(device_mod, "tt.accumulator_families", "accumulator_id")
         self.compute_value_descriptors = _family_descriptor_map(device_mod, "tt.compute_value_families", "value_id")
         try:
-            self.pipenet_attributes = build_pipenet_attributes(bindings, context, device_mod)
+            self.pipenet_bindings = build_pipenet_bindings(bindings, context, device_mod)
         except RecordResolutionError as error:
             raise RuntimeError(f"verified Device transport metadata is inconsistent: {error}") from error
         self.dfb_resolver = CurrentDFBResolver(device_mod)
@@ -105,6 +110,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.next_private_cb = max(self.groups, default=-1) + 1
         self.entry_block = block
         self._reset_transient_state()
+        self.core_domain = None
+        self.selected_stream = None
         self.selected_pipe = None
         self.selected_pipe_net = None
 
@@ -178,7 +185,13 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             raise RuntimeError(f"verified Device resource operand is inconsistent: {error}") from error
 
     def dfb_id(self, operand) -> int:
-        identifier = self.resource_id(operand, "tl.tt.dfb_stream_ref")
+        selector = stream_selector(operand)
+        if selector is None:
+            identifier = self.resource_id(operand, "tl.tt.dfb_stream_ref")
+        elif self.selected_stream is not None and self.selected_stream[0] == selector:
+            identifier = self.selected_stream[1]
+        else:
+            raise ResourceResolutionError(f"dynamic DFB operand outside a balanced transaction: {operand}")
         if identifier not in self.cbs:
             raise RuntimeError(f"function {self.function.attrs['global_symbol']} references unbound DFB stream {identifier}")
         return identifier
@@ -357,8 +370,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             self.assembled[destination] = ttl.attach_cb(value.type, ttl.cb_wait(value.type, cb), cb)
             return
         if name == "tl.tt.dfb_gather_copy":
-            # A generic tensor.insert_slice result has no DFB provenance for ttl.store.
-            raise NotImplementedError("TTL codegen cannot assemble all-gather shards into a shared DFB (tl.tt.dfb_gather_copy)")
+            self.emit_gather_copy(call)
+            return
         if name == "tl.tt.dfb_collective_reduce":
             self.emit_collective_reduce(call)
             return
@@ -518,6 +531,59 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         )
         self.accumulators[accumulator] = self.bindings.ttl.add(current, product)
 
+    def emit_gather_copy(self, call) -> None:
+        source = self.dfb_id(call.args[0])
+        destination = self.dfb_id(call.args[1])
+        axis, source_rank = map(int, call.args[2:4])
+        value = self.values[source]
+        rows, columns = map(int, value.type.shape)
+        ensure_tensor_dialect(self.bindings, self.context)
+        offset = source_rank * (rows, columns)[axis]
+        target = self.reserved[destination]
+        # TT-Lang traces one extract_slice when packing a partial store.
+        # Keep each store within the smallest getDstCapacity in TTLOpsUtils.h
+        # (16 tiles / 2 for double buffering / 2 for FP32), since a second
+        # slice from the DST subblocking pass would lose the rank offset.
+        max_tiles = 4
+        if rows * columns <= max_tiles:
+            offsets = [0, 0]
+            offsets[axis] = offset
+            view = self.bindings.tensor.extract_slice(value.type, target, [], [], [], offsets, [rows, columns], [1, 1])
+            self.bindings.ttl.store(value, view)
+        else:
+            self._store_gather_blocks(value, target, axis, offset, max_tiles)
+        if self.selected_stream is None:
+            self.finish_gather(call)
+
+    def _store_gather_blocks(self, value, target, axis, offset, max_tiles):
+        b = self.bindings
+        rows, columns = map(int, value.type.shape)
+        # Divisible extents keep both views rectangular, with no tail or
+        # code growth proportional to the number of tiles in a contribution.
+        width = gcd(columns, max_tiles)
+        height = gcd(rows, max_tiles // width)
+        shape = [height, width]
+        block = b.ir.RankedTensorType.get(shape, value.type.element_type)
+        dynamic = [b.ir.ShapedType.get_dynamic_size()] * 2
+        index = self.scalar.index_constant
+        row = b.scf.ForOp(index(0), index(rows), index(height), [])
+        with b.ir.InsertionPoint(row.body):
+            column = b.scf.ForOp(index(0), index(columns), index(width), [])
+            with b.ir.InsertionPoint(column.body):
+                offsets = [row.induction_variable, column.induction_variable]
+                part = b.tensor.extract_slice(block, value, offsets, [], [], dynamic, shape, [1, 1])
+                offsets[axis] = b.arith.addi(offsets[axis], index(offset))
+                view = b.tensor.extract_slice(block, target, offsets, [], [], dynamic, shape, [1, 1])
+                b.ttl.store(part, view)
+                b.scf.YieldOp([])
+            b.scf.YieldOp([])
+
+    def finish_gather(self, call) -> None:
+        if int(call.args[3]) + 1 == int(call.args[4]):
+            destination = self.dfb_id(call.args[1])
+            self.bindings.ttl.cb_push(self.cbs[destination])
+            self.reserved.pop(destination)
+
     def emit_collective_reduce(self, call) -> None:
         left = self.dfb_id(call.args[0])
         right = self.dfb_id(call.args[1])
@@ -558,57 +624,52 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self._emit_pipe_record(call, self.resource_id(record.args[0], "tl.tt.pipe_net_ref"))
 
     def _emit_pipe_record(self, call, pipe_net: int) -> None:
-        if self.selected_pipe is None:
-            name = str(call.op.name)
-            if name == "tl.tt.dfb_pipe_wait_record":
-                dfb = self.dfb_id(call.args[1])
-                key = (pipe_net, dfb)
-                if key not in self.completed_pipe_transfers:
-                    raise RuntimeError(f"PipeNet transfer {key} has no preceding send/receive")
+        record = call.args[0]
+        dfb = self.dfb_id(call.args[1])
+        binding = self.pipenet_bindings[pipe_net]
+        selector = CoreSelector.parse(record.args[1]) if binding.partitioned else None
+        key = (pipe_net, selector, dfb)
+        name = str(call.op.name)
+        if self.selected_pipe is not None and pipe_net != self.selected_pipe_net:
+            raise RuntimeError(f"PipeNet stream region selected {self.selected_pipe_net}, operation references {pipe_net}")
+        if name == "tl.tt.dfb_pipe_wait_record":
+            if key in self.completed_pipe_transfers:
                 self.completed_pipe_transfers.remove(key)
                 return
-            role = "source" if name == "tl.tt.dfb_pipe_send_record" else "destination"
-            with self.pipe_region(pipe_net, role):
-                self._emit_selected_pipe_transfer(call, pipe_net, complete=True)
-            self.completed_pipe_transfers.add((pipe_net, self.dfb_id(call.args[1])))
+            if key not in self.pending_pipe_copies:
+                raise RuntimeError(f"PipeNet transfer {key} has no preceding send/receive")
+            self.bindings.ttl.wait(self.pending_pipe_copies.pop(key))
+            self._publish_receive(dfb)
             return
-        self._emit_selected_pipe_transfer(call, pipe_net, complete=False)
 
-    def _emit_selected_pipe_transfer(self, call, pipe_net: int, *, complete: bool) -> None:
-        if pipe_net != self.selected_pipe_net:
-            raise RuntimeError(f"PipeNet stream region selected {self.selected_pipe_net}, operation references {pipe_net}")
-        dfb = self.dfb_id(call.args[1])
-        key = (pipe_net, dfb)
-        name = str(call.op.name)
-        if name == "tl.tt.dfb_pipe_send_record":
-            self.pending_pipe_copies[key] = self.bindings.ttl.copy(
-                self._transfer_handle_type("write"),
-                self.cbs[dfb],
-                self.selected_pipe,
-            )
-        elif name == "tl.tt.dfb_pipe_recv_record":
-            if dfb not in self.reserved:
-                raise RuntimeError(f"PipeNet receive into DFB stream {dfb} has no reservation")
-            self.pending_pipe_copies[key] = self.bindings.ttl.copy(
-                self._transfer_handle_type(),
-                self.selected_pipe,
-                self.reserved[dfb],
-            )
-        else:
-            try:
-                handle = self.pending_pipe_copies.pop(key)
-            except KeyError as error:
-                raise RuntimeError(f"PipeNet transfer {key} has no pending send/receive") from error
-            self.bindings.ttl.wait(handle)
-            if dfb in self.reserved:
-                self.bindings.ttl.cb_push(self.cbs[dfb])
-                self.reserved.pop(dfb)
-        if complete and name != "tl.tt.dfb_pipe_wait_record":
-            handle = self.pending_pipe_copies.pop(key)
-            self.bindings.ttl.wait(handle)
-            if dfb in self.reserved:
-                self.bindings.ttl.cb_push(self.cbs[dfb])
-                self.reserved.pop(dfb)
+        send = name == "tl.tt.dfb_pipe_send_record"
+        if self.selected_pipe is not None:
+            self.pending_pipe_copies[key] = self._pipe_copy(dfb, send)
+            return
+
+        attributes = binding.attributes
+        if binding.partitioned:
+            attributes = binding.select(selector, self.core_domain, send, self.selected_stream)
+        for records in attributes:
+            with self._pipe_region("source" if send else "destination", pipe_net, records):
+                self.bindings.ttl.wait(self._pipe_copy(dfb, send))
+                if not send and not binding.partitioned:
+                    self._publish_receive(dfb)
+        if not send and binding.partitioned:
+            self._publish_receive(dfb)
+        self.completed_pipe_transfers.add(key)
+
+    def _pipe_copy(self, dfb, send):
+        if send:
+            return self.bindings.ttl.copy(self._transfer_handle_type("write"), self.cbs[dfb], self.selected_pipe)
+        if dfb not in self.reserved:
+            raise RuntimeError(f"PipeNet receive into DFB stream {dfb} has no reservation")
+        return self.bindings.ttl.copy(self._transfer_handle_type(), self.selected_pipe, self.reserved[dfb])
+
+    def _publish_receive(self, dfb):
+        if dfb in self.reserved:
+            self.bindings.ttl.cb_push(self.cbs[dfb])
+            self.reserved.pop(dfb)
 
 
 __all__ = ["TTLFunctionEmitter"]

@@ -16,10 +16,26 @@ The emitter consumes the three shared TRISC/NCRISC/BRISC functions in
 `tt.kernel_order`. It creates typed Tensor layouts, logical DFB bindings,
 explicit DFB lifecycle operations, SCF control flow, compute SSA values and
 PipeNet record regions. Resource aliases and inline kinded references are
-resolved from the current Device body; descriptor families are typed lookup
-data and do not create a second operation stream. Dynamic family-row DFB
-selection requires the pinned TT-Lang resource-selection API and fails at the
-operand emitter when that API cannot preserve direct `ttl.bind_cb` provenance.
+resolved from the current Device body. The emitter uses descriptor families
+for typed lookup.
+
+For a Core-affine DFB ID, the emitter guards each reachable static binding
+over the verified Core domain. Each branch contains a complete load, receive
+or gather-copy transaction. The CB operands trace directly to `ttl.bind_cb`
+and the branch yields no handle. Other dynamic DFB uses remain unsupported.
+
+For point-to-point nets with multiple records, a send selects the body record
+at its source and a receive selects it at its destination. Only copy and wait
+run inside each matching PipeNet callback. The enclosing Device guards and
+loops own the reservation, publication and occurrence count. Multicast keeps
+its complete destination range.
+
+AllGather stores each rank into a view of the reserved output before releasing
+that input. Larger contributions use rectangular subblocks of at most four
+tiles so the pinned compiler can trace each destination offset to the original
+reservation. The final rank publishes the output once. AllReduce uses the
+local contribution at rank zero, folds the remaining ranks in order and
+broadcasts the result. A singleton publishes the local copy directly.
 
 On a single row of cores, a broadcast schedule can select PipeNet x by
 `core_x()` when each network has exactly one record from core x to the

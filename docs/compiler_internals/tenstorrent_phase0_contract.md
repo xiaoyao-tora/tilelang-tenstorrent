@@ -65,11 +65,19 @@ For `matmul_full_fp32=required`, TileLang verifies either an explicit
 fragment with one static `matmul_block` covering the full local K in 32-bit
 DST. See the [precision contract](tenstorrent_accumulator_precision.md#initial-ttl-generation).
 
-On a single row, the TTL emitter can expand a `core_x()` PipeNet selector
-into static regions when PipeNet x has exactly one collective record from
-core x to the entire row including itself. Dynamic DFB family-row selection
-remains unsupported. Collectives using that representation can pass Device
-verification but fail codegen for both ordinary BF16 and BFP storage.
+The pinned compiler's boolean preference alone cannot prove the full-K contract.
+The TTL emitter supports Core-affine DFB selection for balanced loads,
+receives and AllGather copies through guarded static bindings. Other dynamic
+DFB uses fail explicitly. Before reusing non-pipelined staging storage,
+Formation checks each Pipe record's issue against its peer's completion.
+This prevents a full send FIFO from blocking the matching receiver post.
+
+Direct AllReduce accepts matching rank-2 BF16 or FP32 contributions and
+outputs. Rank zero applies elementwise sum, max or min in increasing x-first
+rank order using the payload dtype. BFP storage uses logical BF16 computation.
+Exact CPU comparisons cover finite values and exactly representable partial
+results. Hardware rounding, NaN propagation, signed-zero selection and BFP
+quantization error still require device measurements.
 
 Every operation will eventually contain exactly three slot functions in this
 order:

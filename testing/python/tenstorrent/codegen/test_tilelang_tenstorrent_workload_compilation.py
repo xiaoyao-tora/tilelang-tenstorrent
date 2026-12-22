@@ -15,6 +15,7 @@ from tilelang.tenstorrent import codegen, lower_tenstorrent_ir
 from tilelang.tenstorrent import language as T
 from tilelang.tenstorrent.ttl_codegen.artifact import build_module_metadata
 from tilelang.tenstorrent.ttl_codegen.bindings import TTLANG_REVISION, load_bindings
+from testing.python.tenstorrent._support.collective_cases import COLLECTIVE_CASES, collective_tensors, make_collective
 from testing.python.tenstorrent.hardware.utils import compile_kernel
 from testing.python.tenstorrent.workloads import ALL_WORKLOADS, get_workload, workloads_for_stage
 
@@ -209,6 +210,56 @@ def test_workload_public_jit(case, arch, offline_jit):
         _check_package(kernel.adapter, device)
         if case.id in _FP32_REDUCTIONS:
             _check_compute_buffers(kernel.adapter.compiled_kernel)
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("case", COLLECTIVE_CASES)
+def test_collective_public_jit(arch, case, offline_jit):
+    options = COLLECTIVE_CASES[case]
+    program = make_collective(**options)
+    adapter = offline_jit(program, arch).adapter
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    _check_package(adapter, device)
+
+    metadata = adapter.device_artifact.metadata
+    assert metadata.target_arch == arch
+    assert metadata.launch_grid == (options.get("nx", 2), options.get("ny", 2))
+    package = adapter.compiled_kernel
+    grid = package.core_ranges.bounding_box().grid_size()
+    assert (grid.x, grid.y) == metadata.launch_grid
+    assert all(ranges is None for ranges in package.kernel_core_ranges)
+    assert package.num_pipe_sync_semaphores > 0
+    assert package.num_tensors == 2 and adapter.result_idx == [1]
+    for tensor, reference in zip(adapter.tensor_abi, collective_tensors(**options), strict=True):
+        assert tensor.shape == tuple(reference.shape)
+        assert tensor.dtype == options.get("dtype", "float32")
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("op", ["sum", "min", "max", "gather"])
+def test_single_rank_collective_public_jit(arch, op, offline_jit):
+    kind = "all_gather" if op == "gather" else "all_reduce"
+    program = make_collective(kind, "grid", 2, nx=1, ny=1, op=op)
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    adapter = offline_jit(program, arch).adapter
+    _check_package(adapter, device)
+    assert adapter.compiled_kernel.num_pipe_sync_semaphores == 0
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("storage_format", ["bfp_bf8", "bfp_bf4"])
+@pytest.mark.parametrize("gather", [False, True])
+def test_bfp_collective_public_jit(arch, storage_format, gather, offline_jit):
+    from testing.python.tenstorrent.frontend.test_tilelang_tenstorrent_storage_format import collective_program
+
+    program = collective_program(storage_format, gather)
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    adapter = offline_jit(program, arch).adapter
+    _check_package(adapter, device)
+    assert all(tensor.storage_format == storage_format for tensor in adapter.tensor_abi)
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])

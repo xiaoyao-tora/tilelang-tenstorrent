@@ -121,7 +121,32 @@ def resolve_row_broadcast_sources(mod: IRModule, record: tirx.Call) -> range | N
     return range(width)
 
 
-def build_pipenet_attributes(bindings, context, mod: IRModule):
+@dataclass(frozen=True)
+class PipeNetBinding:
+    records: tuple[ResolvedPipeRecord, ...]
+    attributes: tuple
+
+    @property
+    def partitioned(self):
+        return len(self.attributes) > 1
+
+    def select(self, selector, domain, send, stream=None):
+        """Match each static point record at its own issuing endpoint."""
+        matched = []
+        for record, attribute in zip(self.records, self.attributes, strict=True):
+            x, y = record.source if send else record.destination_begin
+            if domain is not None and not (int(domain.begin.x) <= x < int(domain.end.x) and int(domain.begin.y) <= y < int(domain.end.y)):
+                continue
+            if stream is not None and stream[0].at(x, y) != stream[1]:
+                continue
+            if selector.at(x, y) == record.record_index:
+                matched.append(attribute)
+        if not matched:
+            raise RecordResolutionError(f"no matching record in PipeNet {self.records[0].pipe_net_id} for {selector}")
+        return matched
+
+
+def build_pipenet_bindings(bindings, context, mod: IRModule, *, partition_points=True):
     result = {}
     for pipe_net_id, records in resolve_transport_records(mod).items():
         pipe_records = [
@@ -137,18 +162,29 @@ def build_pipenet_attributes(bindings, context, mod: IRModule):
             )
             for record in records
         ]
-        result[pipe_net_id] = bindings.ttl.PipeNetRecordsAttr.get(
-            context,
-            pipe_net_id,
-            pipe_net_name=f"tilelang_pipe_net_{pipe_net_id}",
-            pipes=pipe_records,
+        # A point transaction names one record at each participating Core.
+        # A whole-net callback would repeat its body for every incident edge.
+        # The pinned transport planner also requires a unique stream per copy.
+        point = all(record.contract == "point_to_point" for record in records)
+        partitions = [[pipe] for pipe in pipe_records] if partition_points and point else [pipe_records]
+        attributes = tuple(
+            bindings.ttl.PipeNetRecordsAttr.get(context, pipe_net_id, pipe_net_name=f"tilelang_pipe_net_{pipe_net_id}", pipes=part)
+            for part in partitions
         )
+        result[pipe_net_id] = PipeNetBinding(records, attributes)
     return result
 
 
+def build_pipenet_attributes(bindings, context, mod: IRModule):
+    """Return the complete ordered record attribute for each logical net."""
+    nets = build_pipenet_bindings(bindings, context, mod, partition_points=False)
+    return {key: net.attributes[0] for key, net in nets.items()}
+
+
 __all__ = [
+    "build_pipenet_attributes",
     "RecordResolutionError",
     "ResolvedPipeRecord",
-    "build_pipenet_attributes",
+    "build_pipenet_bindings",
     "resolve_transport_records",
 ]
