@@ -16,6 +16,7 @@ _TRANSIENT_STATE_FACTORIES = {
     "assembled": dict,
     "collective_inputs": dict,
     "compute_values": dict,
+    "widened_values": dict,
     "loop_states": dict,
     "accumulators": dict,
 }
@@ -197,13 +198,13 @@ class TTLStatementEmitterMixin:
             ("accumulators", identifier) for identifier in sorted(accumulators - initialized_accumulators)
         )
 
-    def _allocate_state_cb(self, value, blocks):
-        tensor_type = self.bindings.ir.RankedTensorType(value.type)
-        cb_type = self.bindings.ttl.CircularBufferType.get(self.context, list(tensor_type.shape), tensor_type.element_type, blocks)
+    def bind_private_cb(self, tensor_type, *, block_count):
+        tensor_type = self.bindings.ir.RankedTensorType(tensor_type)
+        cb_type = self.bindings.ttl.CircularBufferType.get(self.context, list(tensor_type.shape), tensor_type.element_type, block_count)
         with self.bindings.ir.InsertionPoint.at_block_begin(self.entry_block):
-            cb = self.bindings.ttl.bind_cb(cb_type, self.next_state_cb, block_count=blocks)
+            cb = self.bindings.ttl.bind_cb(cb_type, self.next_private_cb, block_count=block_count)
             cb.owner.attributes["ttl.compiler_allocated"] = self.bindings.ir.UnitAttr.get(self.context)
-        self.next_state_cb += 1
+        self.next_private_cb += 1
         return cb
 
     def emit_for(self, statement) -> None:
@@ -223,7 +224,7 @@ class TTLStatementEmitterMixin:
         # state is reserved before the old state is consumed. Own that protocol
         # here so both generations fit and allocation still sees the capacity.
         for value in carried:
-            cb = self._allocate_state_cb(value, 2)
+            cb = self.bind_private_cb(value.type, block_count=2)
             state_cbs.append(cb)
             reserved = self.bindings.ttl.cb_reserve(value.type, cb)
             self.bindings.ttl.store(value, reserved)

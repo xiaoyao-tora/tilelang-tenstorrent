@@ -85,6 +85,7 @@ ALL_WORKLOADS = (
         "elementwise_broadcast_reduce.default",
         make_elementwise_broadcast_reduce,
         tags={"broadcast", "elementwise", "reduction"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "flash_attention.multicore",
@@ -114,6 +115,7 @@ ALL_WORKLOADS = (
         "layer_norm.multicore",
         make_layer_norm,
         tags={"broadcast", "multicore", "normalization", "reduction"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "matmul_bias.default",
@@ -150,7 +152,7 @@ ALL_WORKLOADS = (
         "rms_norm.default",
         make_rms_norm,
         tags={"normalization", "reduction", "sfpu"},
-        required_stages=_TTL_STAGES,
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "rotary_qk.default",
@@ -167,7 +169,7 @@ ALL_WORKLOADS = (
         "softmax.default",
         make_softmax,
         tags={"reduction", "sfpu"},
-        required_stages=_TTL_STAGES,
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "summa.multicore",

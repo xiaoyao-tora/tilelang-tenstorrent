@@ -81,7 +81,7 @@ def test_loop_restores_scope_and_publishes_only_carried_results(fail):
     emitter.accumulators[3] = Value("acc_init")
     emitter.context = object()
     emitter.entry_block = object()
-    emitter.next_state_cb = 10
+    emitter.next_private_cb = 10
     emitter.scalar_values = {"i": "outer_i"}
     emitter.scalar = SimpleNamespace(emit=lambda value: value, index_constant=lambda value: value)
     emitter._loop_carried_bindings = lambda body: (("loop_states", 2), ("accumulators", 3))

@@ -1,8 +1,10 @@
 """Compile the registered workloads offline through initial TTL and the public JIT."""
 
+from dataclasses import replace
 import importlib.metadata
 import importlib.util
 from pathlib import Path
+import re
 
 import pytest
 
@@ -10,28 +12,40 @@ import tilelang
 from tilelang import tvm
 from tilelang.jit.adapter.ttnn import TTNNKernelAdapter
 from tilelang.tenstorrent import codegen, lower_tenstorrent_ir
+from tilelang.tenstorrent import language as T
 from tilelang.tenstorrent.ttl_codegen.artifact import build_module_metadata
 from tilelang.tenstorrent.ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from testing.python.tenstorrent.hardware.utils import compile_kernel
-from testing.python.tenstorrent.workloads import ALL_WORKLOADS, workloads_for_stage
+from testing.python.tenstorrent.workloads import ALL_WORKLOADS, get_workload, workloads_for_stage
 
 
-_CASES = [pytest.param(case, arch, id=f"{case.id}-{arch}") for case in ALL_WORKLOADS for arch in case.architectures]
+_CONTROLS = (
+    replace(
+        get_workload("elementwise_broadcast_reduce.default"),
+        id="elementwise_broadcast_reduce.single_tile",
+        parameters=(("rows", 32), ("cols", 32)),
+    ),
+    replace(get_workload("layer_norm.multicore"), id="layer_norm.fp32", parameters=(("input_dtype", "float32"),)),
+)
+_CASES = [pytest.param(case, arch, id=f"{case.id}-{arch}") for case in (*ALL_WORKLOADS, *_CONTROLS) for arch in case.architectures]
 _FULL_K = r"matmul_full_fp32=required needs a TT-Lang hard-require API"
-_UNSUPPORTED_TTL = {
-    "elementwise_broadcast_reduce.default": "cannot lower BF16 broadcast .*32-bit destination registers",
-    "matmul_bias.default": _FULL_K,
-    "matmul_k_accumulation.default": _FULL_K,
-    "norm_mlp_residual.default": _FULL_K,
-    "norm_qkv_projection.default": _FULL_K,
-    "projection_residual.default": _FULL_K,
-    "silu_linear.default": _FULL_K,
-    "tensor_parallel_linear.all_gather": _FULL_K,
-    "tensor_parallel_linear.all_reduce": _FULL_K,
+_REQUIRES_FULL_K = {
+    "matmul_bias.default",
+    "matmul_k_accumulation.default",
+    "norm_mlp_residual.default",
+    "norm_qkv_projection.default",
+    "projection_residual.default",
+    "silu_linear.default",
+    "tensor_parallel_linear.all_gather",
+    "tensor_parallel_linear.all_reduce",
 }
-_INVALID_TTL = {"layer_norm.multicore": r"'ttl\.reduce' op result element type .*f32.* must match input element type .*bf16"}
-_MIXED_TILES = r"'ttl\.compute' op mixed f32 and non-f32 tile arguments"
-_PIPELINE_ERRORS = {"rms_norm.default": _MIXED_TILES, "softmax.default": _MIXED_TILES}
+_FP32_REDUCTIONS = {
+    "elementwise_broadcast_reduce.default",
+    "layer_norm.multicore",
+    "rms_norm.default",
+    "softmax.default",
+    *(case.id for case in _CONTROLS),
+}
 
 
 def test_every_workload_has_a_compilation_expectation():
@@ -39,10 +53,8 @@ def test_every_workload_has_a_compilation_expectation():
     cases = {case.id for case in ALL_WORKLOADS}
     ttl = {case.id for case in workloads_for_stage("ttl")}
     jit = {case.id for case in workloads_for_stage("jit")}
-    assert jit <= ttl
-    assert _UNSUPPORTED_TTL.keys().isdisjoint(_INVALID_TTL)
-    assert cases - ttl == _UNSUPPORTED_TTL.keys() | _INVALID_TTL.keys()
-    assert ttl - jit == _PIPELINE_ERRORS.keys()
+    assert jit == ttl == cases - _REQUIRES_FULL_K
+    assert cases >= _REQUIRES_FULL_K
 
 
 @pytest.fixture(scope="module")
@@ -72,10 +84,52 @@ def ttnn_package(record_testsuite_property):
     record_testsuite_property("ttnn.version", version)
 
 
-def _ttl_rejection(case, compiler):
-    if case.id in _UNSUPPORTED_TTL:
-        return pytest.raises(NotImplementedError, match=_UNSUPPORTED_TTL[case.id])
-    return pytest.raises(compiler.ir.MLIRError, match=_INVALID_TTL[case.id])
+def _check_reduction_types(artifact, case):
+    fp32 = "!ttcore.tile<32x32, f32>"
+    with artifact.context:
+        compute = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_trisc"))
+        ops = list(compute.body.blocks[0].operations)
+        reductions = [op for op in ops if op.operation.name == "ttl.reduce"]
+        assert len(reductions) == (1 if case.id == "rms_norm.default" else 2)
+        for reduce in reductions:
+            source, scaler = reduce.operands
+            assert source.type.element_type == scaler.type.element_type == reduce.result.type.element_type
+            assert str(source.type.element_type) == fp32
+            assert list(scaler.type.shape) == [1, 1]
+        if case.id == "layer_norm.multicore":
+            promotion = reductions[0].operands[0].owner
+            assert promotion.name == "ttl.typecast"
+            assert str(promotion.operands[0].type.element_type) == "!ttcore.tile<32x32, bf16>"
+        if case.id == "layer_norm.fp32":
+            assert not any(op.operation.name == "ttl.typecast" for op in ops)
+
+        broadcasts = [op for op in ops if op.operation.name == "ttl.block.broadcast"]
+        assert broadcasts
+        for op in broadcasts:
+            source = op.operands[0]
+            assert source.type.element_type == op.result.type.element_type
+            assert str(source.type.element_type) == fp32
+        if case.id.startswith("elementwise_broadcast_reduce."):
+            n = dict(case.parameters).get("rows", 64) // 32
+            grids = {(tuple(op.dims), tuple(op.operands[0].type.shape)) for op in broadcasts if tuple(op.result.type.shape) == (n, n)}
+            assert grids == {((0,), (1, n)), ((1,), (n, 1)), ((0, 1), (1, 1))}
+
+
+def _check_compute_buffers(package):
+    # These straight-line kernels have one producer and one consumer per
+    # local block. A successful compilation can still place a wait before
+    # its push when two stores of the same expression are fused.
+    path = next(path for path, kind in package.kernel_paths if kind == "compute")
+    events = {}
+    for cb, op in re.findall(r"(cb_ctarg_\d+)\.(reserve_back|push_back|wait_front|pop_front)\(", Path(path).read_text()):
+        events.setdefault(cb, []).append(op)
+    inputs = ["wait_front", "pop_front"]
+    outputs = ["reserve_back", "push_back"]
+    local = outputs + inputs
+    assert any(len(sequence) >= len(local) for sequence in events.values())
+    for cb, sequence in events.items():
+        if sequence not in (inputs, outputs):
+            assert sequence == local * (len(sequence) // len(local)), (cb, sequence)
 
 
 @pytest.mark.parametrize("case,arch", _CASES)
@@ -83,13 +137,17 @@ def test_workload_initial_ttl(case, arch, compiler):
     target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
     device = lower_tenstorrent_ir(tvm.IRModule({case.symbol: case.build()}), target)
     if "ttl" not in case.required_stages:
-        with _ttl_rejection(case, compiler):
+        with pytest.raises(NotImplementedError, match=_FULL_K):
             codegen.build_ttl_without_compile(device, target)
         return
 
     artifact = codegen.build_ttl_without_compile(device, target)
     assert artifact.metadata.target_arch == arch
     assert artifact.operation.verify()
+    if case.id in _FP32_REDUCTIONS:
+        _check_reduction_types(artifact, case)
+    if case.id in ("deep_unary_chain.default", "fused_elementwise_pipeline.default"):
+        assert "ttl.compiler_allocated" not in artifact.inspect_source()
 
 
 def _check_package(adapter, device):
@@ -130,21 +188,120 @@ def _check_package(adapter, device):
         assert source.suffix == ".cpp" and source.is_file() and source.stat().st_size > 0
 
 
-@pytest.mark.parametrize("case,arch", _CASES)
-@pytest.mark.usefixtures("ttnn_package")
-def test_workload_public_jit(case, arch, compiler, monkeypatch):
+@pytest.fixture
+def offline_jit(compiler, ttnn_package, monkeypatch):
     monkeypatch.setenv("TTLANG_COMPILE_ONLY", "1")
     monkeypatch.setenv("TILELANG_DISABLE_CACHE", "1")
+    return compile_kernel
+
+
+@pytest.mark.parametrize("case,arch", _CASES)
+def test_workload_public_jit(case, arch, offline_jit):
     program = case.build()
     if "ttl" not in case.required_stages:
-        with _ttl_rejection(case, compiler):
-            compile_kernel(program, arch)
-    elif "jit" not in case.required_stages:
-        with pytest.raises(compiler.ir.MLIRError, match=_PIPELINE_ERRORS[case.id]):
-            compile_kernel(program, arch)
+        with pytest.raises(NotImplementedError, match=_FULL_K):
+            offline_jit(program, arch)
     else:
-        kernel = compile_kernel(program, arch)
+        kernel = offline_jit(program, arch)
         target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
         device = lower_tenstorrent_ir(tvm.IRModule({case.symbol: program}), target)
         assert kernel.adapter.device_artifact.metadata.target_arch == arch
         _check_package(kernel.adapter, device)
+        if case.id in _FP32_REDUCTIONS:
+            _check_compute_buffers(kernel.adapter.compiled_kernel)
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_shared_widening_publishes_before_each_local_wait(arch, offline_jit):
+    metadata = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 64), "bfloat16"), B: T.Tensor((32, 64), "float32"), C: T.Tensor((32, 64), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 64), "bfloat16", annotations=metadata)
+            b = T.alloc_shared((32, 64), "float32", annotations=metadata)
+            c = T.alloc_shared((32, 64), "float32", annotations=metadata)
+            T.copy(A, a)
+            for i, j in T.Tiles(b):
+                b[i, j] = T.cast(a[i, j], "float32")
+            T.copy(b, B)
+            for i, j in T.Tiles(c):
+                c[i, j] = T.cast(a[i, j], "float32")
+            T.copy(c, C)
+
+    _check_compute_buffers(offline_jit(main, arch).adapter.compiled_kernel)
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_broadcast_promotion_requires_a_direct_cast(direct, offline_jit):
+    metadata = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 64), "bfloat16"), C: T.Tensor((32, 64), "bfloat16")):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 64), "bfloat16", annotations=metadata)
+            c = T.alloc_shared((32, 64), "bfloat16", annotations=metadata)
+            tmp = T.alloc_fragment((32, 64), "float32")
+            T.copy(A, a)
+            for i, j in T.Tiles(tmp):
+                tmp[i, j] = T.exp(T.cast(a[i, j], "float32"))
+            for i, j in T.Tiles(c):
+                if direct:
+                    c[i, j] = T.cast(tmp[i, j] + T.cast(a[0, j], "float32"), "bfloat16")
+                else:
+                    c[i, j] = T.cast(tmp[i, j] + T.cast(a[0, j] * a[0, j], "float32"), "bfloat16")
+            T.copy(c, C)
+
+    if direct:
+        _check_compute_buffers(offline_jit(main, "wormhole_b0").adapter.compiled_kernel)
+    else:
+        with pytest.raises(NotImplementedError, match="cannot lower BF16 broadcast .*32-bit destination registers"):
+            offline_jit(main, "wormhole_b0")
+
+
+@pytest.mark.parametrize("sfpu", [False, True])
+def test_reduction_and_broadcast_share_the_default_unpack_route(sfpu, offline_jit):
+    metadata = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 64), "float32"), B: T.Tensor((32, 64), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 64), "float32", annotations=metadata)
+            b = T.alloc_shared((32, 64), "float32", annotations=metadata)
+            row = T.alloc_fragment((32, 1), "float32")
+            T.copy(A, a)
+            if sfpu:
+                tmp = T.alloc_fragment((32, 64), "float32")
+                for i, j in T.Tiles(tmp):
+                    tmp[i, j] = T.exp(a[i, j])
+            T.reduce_sum(a, row, dim=1, clear=True)
+            for i, j in T.Tiles(b):
+                if sfpu:
+                    b[i, j] = row[i, 0] + a[0, j] + tmp[i, j]
+                else:
+                    b[i, j] = row[i, 0] + a[0, j]
+            T.copy(b, B)
+
+    _check_compute_buffers(offline_jit(main, "wormhole_b0").adapter.compiled_kernel)
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_cast_inside_fp32_state_loop(arch, offline_jit):
+    metadata = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
+
+    @T.prim_func
+    def main(A: T.Tensor((256, 32), "bfloat16"), B: T.Tensor((32, 32), "bfloat16")):
+        with T.Kernel(1, 1, threads=1):
+            panel = T.alloc_shared((32, 32), "bfloat16", annotations=metadata)
+            output = T.alloc_shared((32, 32), "bfloat16", annotations=metadata)
+            state = T.alloc_fragment((32, 32), "float32")
+            T.clear(state)
+            for step in T.serial(8):
+                T.copy(A[step * 32 : (step + 1) * 32, 0:32], panel)
+                for i, j in T.Tiles(state):
+                    state[i, j] = state[i, j] + T.cast(panel[i, j], "float32")
+            for i, j in T.Tiles(output):
+                output[i, j] = T.cast(state[i, j], "bfloat16")
+            T.copy(output, B)
+
+    assert offline_jit(main, arch).adapter.compiled_kernel.num_tensors == 2

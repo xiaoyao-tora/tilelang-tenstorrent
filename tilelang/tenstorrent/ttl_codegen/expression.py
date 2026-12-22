@@ -101,6 +101,19 @@ class ExpressionEmitter:
         attr = self.b.ir.FloatAttr.get(self.b.ir.F32Type.get(self.e.ctx), float(value))
         return self.b.ttl.fill(self.tensor_type(dtype), attr)
 
+    def emit_broadcast(self, expr, *, widen=False):
+        operand = self.emit(expr.args[0])
+        dtype = expr.dtype
+        if widen:
+            # BF16 -> FP32 is exact and commutes with replication. Convert
+            # the source block before changing its tile grid or tile lanes.
+            dtype = "float32"
+            operand = self.e.widen_block(operand)
+        # Equal tile-grid shapes can still require an intra-tile broadcast.
+        dims_attr = self.b.ir.DenseI64ArrayAttr.get([int(axis) for axis in expr.args[1:]])
+        shape_attr = self.b.ir.DenseI64ArrayAttr.get(self.shape)
+        return self.b.ttl.block_broadcast(self.tensor_type(dtype), operand, dims_attr, shape_attr)
+
     def emit(self, expr, scalar_dtype=None):
         ttl = self.b.ttl
         if isinstance(expr, (tirx.IntImm, tirx.FloatImm)):
@@ -117,6 +130,10 @@ class ExpressionEmitter:
             # Constants are materialized directly in the explicitly requested dtype.
             if isinstance(expr.value, (tirx.IntImm, tirx.FloatImm)):
                 return self.fill(expr.value.value, expr.dtype)
+            if str(expr.value.dtype) == "bfloat16" and str(expr.dtype) == "float32":
+                if isinstance(expr.value, tirx.Call) and expr.value.op.name == "tl.tt.compute_broadcast":
+                    return self.emit_broadcast(expr.value, widen=True)
+                return self.e.widen_block(self.emit(expr.value))
             return ttl.typecast(self.tensor_type(expr.dtype), self.emit(expr.value))
         if type(expr) in _BINARY:
             return getattr(ttl, _BINARY[type(expr)])(self.emit(expr.a, expr.dtype), self.emit(expr.b, expr.dtype))
@@ -136,11 +153,7 @@ class ExpressionEmitter:
                 raise NotImplementedError(
                     "pinned TT-Lang cannot lower BF16 broadcast in a kernel that requires 32-bit destination registers"
                 )
-            operand = self.emit(expr.args[0])
-            # Equal tile-grid shapes can still require an intra-tile broadcast.
-            dims_attr = self.b.ir.DenseI64ArrayAttr.get([int(axis) for axis in expr.args[1:]])
-            shape_attr = self.b.ir.DenseI64ArrayAttr.get(self.shape)
-            return ttl.block_broadcast(self.tensor_type(expr.dtype), operand, dims_attr, shape_attr)
+            return self.emit_broadcast(expr)
         operation = _UNARY[expr.op.name]
         value = self.emit(expr.args[0])
         if operation == "log2":

@@ -156,6 +156,7 @@ def _codegen_build_digest() -> str:
         "expression.py",
         "function.py",
         "module.py",
+        "precision.py",
         "records.py",
         "resources.py",
         "scalar.py",

@@ -8,6 +8,7 @@ from .attributes import attach_function_attributes
 from .dst import emit_dst_gemm
 from .expression import ExpressionEmitter
 from .layout import plan_tensor_slice
+from .precision import separate_fp32_consumers
 from .records import RecordResolutionError, build_pipenet_attributes, resolve_row_broadcast_sources
 from .resources import (
     CurrentDFBResolver,
@@ -101,7 +102,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.tensor_arguments = dict(zip(indices, block.arguments))
         self.scalar_values = {}
         self.cbs = {}
-        self.next_state_cb = max(self.groups, default=-1) + 1
+        self.next_private_cb = max(self.groups, default=-1) + 1
         self.entry_block = block
         self._reset_transient_state()
         self.selected_pipe = None
@@ -119,7 +120,22 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             for group_id in tuple(self.assembled):
                 self.publish_assembled(group_id)
             self.bindings.func.ReturnOp([])
+        if slot == "trisc":
+            separate_fp32_consumers(self, operation)
         return operation
+
+    def _cast_to_fp32(self, value):
+        tile = self.bindings.ttcore.ir.TileType.maybe_downcast(value.type.element_type)
+        result_type = self.bindings.ir.RankedTensorType.get(
+            list(value.type.shape), self.type_converter.tile_type("float32", tile.shape), value.type.encoding
+        )
+        return self.bindings.ttl.typecast(result_type, value)
+
+    def widen_block(self, value):
+        # Reuse a conversion only for the same SSA input in a dominating scope.
+        if value not in self.widened_values:
+            self.widened_values[value] = self._cast_to_fp32(value)
+        return self.widened_values[value]
 
     def _bind_group(self, group_id: int) -> None:
         group = self.groups[group_id]
@@ -334,7 +350,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             # The root of a multi-core reduction must retain its contribution
             # across release(src), without publishing a partial output.
             value = self.value_for_dfb_operand(call.args[0])
-            cb = self._allocate_state_cb(value, 1)
+            cb = self.bind_private_cb(value.type, block_count=1)
             ttl.store(value, ttl.cb_reserve(value.type, cb))
             ttl.cb_push(cb)
             self.collective_inputs[destination] = cb
@@ -388,6 +404,14 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             if reduction not in reduce_types:
                 raise NotImplementedError(f"pinned TT-Lang has no TTL reduce mapping for {reduction!r}")
             input_value = self.value_for_dfb_operand(call.args[1])
+            output_type = self.type_converter.logical_block_type(self.groups[output])
+            if (
+                str(self.groups[output].element_dtype) == "float32"
+                and str(self.groups[self.dfb_id(call.args[1])].element_dtype) == "bfloat16"
+            ):
+                # ttl.reduce requires matching input, scaler and result tiles.
+                # Do not share the default unpack route with SFPU consumers.
+                input_value = self._cast_to_fp32(input_value)
             i32 = self.bindings.ir.IntegerType.get_signless(32, self.context)
             reduce_type = self.bindings.ir.IntegerAttr.get(i32, reduce_types[reduction])
             axis = int(call.annotations["tt.reduce_axis"])
@@ -400,7 +424,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             one = self.bindings.ir.FloatAttr.get(self.bindings.ir.F32Type.get(self.context), 1.0)
             scaler = self.bindings.ttl.fill(scaler_type, one)
             value = self.bindings.ttl.reduce(
-                self.type_converter.logical_block_type(self.groups[output]),
+                output_type,
                 input_value,
                 scaler,
                 reduce_type,

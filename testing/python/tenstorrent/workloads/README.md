@@ -25,14 +25,25 @@ run each combination at two further stages.
 
 | Stage | Required success on each architecture | Checks |
 | --- | ---: | --- |
-| `ttl` | 11 of 21 | Emit the initial TTL module and verify MLIR |
-| `jit` | 9 of 21 | Use the public TTNN JIT to generate a package and three nonempty C++ files |
+| `ttl` | 13 of 21 | Emit the initial TTL module and verify MLIR |
+| `jit` | 13 of 21 | Use the public TTNN JIT to generate a package and three nonempty C++ files |
 
 The JIT tests compare the logical thread roles, tensor argument indices and
 output ABI with Device IR. They check physical CB configurations and PipeNet
 synchronization and addressing metadata. Every remaining combination must
 raise its designated exception at the expected stage. A previously rejected
 combination that starts compiling requires an update to the registry and test.
+
+The additional single-tile broadcast and all-FP32 LayerNorm controls are
+outside the 21 registered variants. Both targets also compile the mixed
+broadcast/reduction, LayerNorm, RMSNorm and Softmax variants. The other
+eight variants require full-K FP32 matmul accumulation and fail before TTL
+emission until the pinned compiler can guarantee that schedule.
+
+FP32 storage, reduction operands and destination registers alone cannot
+guarantee full-precision arithmetic inside the reduction. The pinned
+compiler treats `reduce-full-fp32` as a preference. It does not offer full
+FP32 row reduction on either target and warns about fallback on Blackhole.
 
 The initial TTL tests require the pinned TT-Lang compiler. Only the public
 JIT tests also require TTNN. Missing dependencies produce explicit skips.
