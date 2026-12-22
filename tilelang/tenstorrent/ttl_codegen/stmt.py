@@ -53,6 +53,7 @@ _TRANSIENT_STATE_FACTORIES = {
     "collective_inputs": dict,
     "compute_values": dict,
     "widened_values": dict,
+    "loop_counters": dict,
     "loop_states": dict,
     "accumulators": dict,
 }
@@ -332,6 +333,7 @@ class TTLStatementEmitterMixin:
                 if rebase:
                     index = self.bindings.arith.addi(index, self.scalar.emit(statement.min))
                 self.scalar_values[statement.loop_var] = index
+                self.loop_counters[statement.loop_var] = (operation.induction_variable, int(statement.min), int(statement.extent))
                 for (name, identifier), initial, cb in zip(carried_bindings, carried, state_cbs, strict=True):
                     value = self.bindings.ttl.cb_wait(initial.type, cb)
                     getattr(self, name)[identifier] = self.bindings.ttl.attach_cb(initial.type, value, cb)

@@ -12,6 +12,9 @@ _BINARY = {tirx.Add: "add", tirx.Sub: "sub", tirx.Mul: "mul", tirx.Div: "div", t
 _INTEGER_BINARY = {tirx.Add, tirx.Sub, tirx.Mul}
 _INTEGER_DTYPES = ("int32", "uint32", "uint16")
 _FLOAT_DTYPES = ("bfloat16", "float32")
+# ttl.fill takes a constant F32Attr. Bound the number of static fill/store
+# alternatives per loop scalar even for loops with much larger trip counts.
+_MAX_LOOP_FILLS = 32
 _UNARY = {
     "tirx.exp": "exp",
     "tirx.exp2": "exp2",
@@ -51,7 +54,7 @@ def check_expression(expr, scalar_dtype=None):
             "elementwise add, sub, mul and broadcast (ConvertTTLTileOpsToTTKernel.cpp:427,487)"
         )
     if isinstance(expr, tirx.Cast):
-        if dtype in _INTEGER_DTYPES or (str(expr.value.dtype) in _INTEGER_DTYPES and not isinstance(expr.value, tirx.IntImm)):
+        if dtype in _INTEGER_DTYPES or (str(expr.value.dtype) in _INTEGER_DTYPES and not isinstance(expr.value, (tirx.IntImm, tirx.Var))):
             raise NotImplementedError("TTL casts involving integer tiles are unsupported")
         check_expression(expr.value, expr.dtype)
     elif type(expr) in _BINARY:
@@ -86,6 +89,7 @@ class ExpressionEmitter:
         self.shape = list(result_type.shape)
         self.result_type = result_type
         self.dtype = str(dtype)
+        self.loop_tiles = {}
         tile_type = self.b.ttcore.ir.TileType.maybe_downcast(result_type.element_type)
         if tile_type is None:
             raise ValueError(f"TTL expression result must use a tile element type, got {result_type}")
@@ -100,6 +104,56 @@ class ExpressionEmitter:
     def fill(self, value, dtype):
         attr = self.b.ir.FloatAttr.get(self.b.ir.F32Type.get(self.e.ctx), float(value))
         return self.b.ttl.fill(self.tensor_type(dtype), attr)
+
+    def _loop_tile(self, var, dtype):
+        """Select one constant block without duplicating the compute loop body."""
+        dtype = str(dtype)
+        key = (var, dtype)
+        if key in self.loop_tiles:
+            return self.loop_tiles[key]
+
+        def unsupported(reason):
+            span = var.span or self.call.span or self.e.function.span
+            raise NotImplementedError(f"{self.e.location(span)}: TTL cannot broadcast loop variable {var.name!r} to a tile: {reason}")
+
+        if var not in self.e.loop_counters or dtype not in _FLOAT_DTYPES:
+            unsupported("requires an enclosing static loop and a floating-point tile")
+        counter, start, extent = self.e.loop_counters[var]
+        if not 1 <= extent <= _MAX_LOOP_FILLS:
+            unsupported(f"ttl.fill requires a compile-time constant, expected a loop extent in [1, {_MAX_LOOP_FILLS}], got {extent}")
+        # Avoid relying on device-specific rounding of integer fill values.
+        exact = 1 << (8 if dtype == "bfloat16" else 24)
+        if start < -exact or start + extent - 1 > exact:
+            unsupported(f"loop index outside the exact integer range of {dtype}")
+        if extent == 1:
+            self.loop_tiles[key] = self.fill(start, dtype)
+            return self.loop_tiles[key]
+
+        b = self.b
+        tensor = self.tensor_type(dtype)
+        cb = self.e.bind_private_cb(tensor, block_count=1)
+        reserved = b.ttl.cb_reserve(tensor, cb)
+
+        def select(lo, hi):
+            if hi - lo == 1:
+                b.ttl.store(self.fill(lo, dtype), reserved)
+                return
+            mid = (lo + hi) // 2
+            # emit_for rebases negative starts to a nonnegative size_t counter.
+            threshold = self.e.scalar.index_constant(mid - min(start, 0))
+            cond = b.arith.cmpi(b.arith.CmpIPredicate.slt, counter, threshold)
+            branch = b.scf.IfOp(cond, has_else=True)
+            for block, left, right in ((branch.then_block, lo, mid), (branch.else_block, mid, hi)):
+                with b.ir.InsertionPoint(block):
+                    select(left, right)
+                    b.scf.YieldOp([])
+
+        select(start, start + extent)
+        b.ttl.cb_push(cb)
+        # TT-Lang inserts the matching pop after the last use of this block.
+        tile = b.ttl.attach_cb(tensor, b.ttl.cb_wait(tensor, cb), cb)
+        self.loop_tiles[key] = tile
+        return tile
 
     def emit_broadcast(self, expr, *, widen=False):
         operand = self.emit(expr.args[0])
@@ -119,17 +173,11 @@ class ExpressionEmitter:
         if isinstance(expr, (tirx.IntImm, tirx.FloatImm)):
             return self.fill(expr.value, scalar_dtype or self.dtype)
         if isinstance(expr, tirx.Var):
-            # A loop index is an SSA scalar. Both ttl.fill and ttl.tile_fill
-            # take a compile-time F32Attr in the pinned TT-Lang dialect.
-            span = expr.span or self.call.span or self.e.function.span
-            raise NotImplementedError(
-                f"{self.e.location(span)}: TTL cannot broadcast loop variable {expr.name!r} to a tile "
-                "because ttl.fill requires a compile-time constant"
-            )
+            return self._loop_tile(expr, scalar_dtype or self.dtype)
         if isinstance(expr, tirx.Cast):
-            # Constants are materialized directly in the explicitly requested dtype.
-            if isinstance(expr.value, (tirx.IntImm, tirx.FloatImm)):
-                return self.fill(expr.value.value, expr.dtype)
+            # Materialize scalar leaves directly in the requested tile dtype.
+            if isinstance(expr.value, (tirx.IntImm, tirx.FloatImm, tirx.Var)):
+                return self.emit(expr.value, expr.dtype)
             if str(expr.value.dtype) == "bfloat16" and str(expr.dtype) == "float32":
                 if isinstance(expr.value, tirx.Call) and expr.value.op.name == "tl.tt.compute_broadcast":
                     return self.emit_broadcast(expr.value, widen=True)
