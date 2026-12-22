@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import wraps
 import importlib
 from pathlib import Path
@@ -11,6 +12,24 @@ from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter
 from tilelang.tenstorrent.ttlang_adapter import compile_ttl_module, verify_kernel_sources
 from tilelang.tenstorrent.ttl_codegen.artifact import TenstorrentTTLModuleNode, TensorABI
+
+
+_active_calls = threading.local()
+
+
+@contextmanager
+def _serialized_call(lock):
+    # TT-Lang uses an RLock internally. A synchronous callback attempting
+    # another dispatch through this same owner must not retire outer resources.
+    active = getattr(_active_calls, "locks", ())
+    if lock in active:
+        raise RuntimeError("cannot recursively dispatch a TTNN kernel with active runtime resources")
+    with lock:
+        _active_calls.locks = (*active, lock)
+        try:
+            yield
+        finally:
+            _active_calls.locks = active
 
 
 class TTNNKernelAdapter(BaseKernelAdapter):
@@ -54,7 +73,11 @@ class TTNNKernelAdapter(BaseKernelAdapter):
         )
         if self.compiled_kernel is None:
             raise RuntimeError("TT-Lang did not produce a CompiledTTNNKernel")
-        self._call_lock = threading.Lock()
+        # TT-Lang attaches the same RLock to every user of a runtime cache.
+        # Only kernels that created their own cache register its finalizer.
+        cache = getattr(self.compiled_kernel, "_runtime_resource_cache", None)
+        self._call_lock = cache.lock if cache is not None else threading.Lock()
+        self._owned_cache = cache if hasattr(self.compiled_kernel, "_runtime_resource_finalizer") else None
         super().__init__(func_or_mod, params=params, result_idx=normalized)
 
     def _dtype(self, dtype: str, storage_format: str = ""):
@@ -206,15 +229,41 @@ class TTNNKernelAdapter(BaseKernelAdapter):
         self._validate_aliases(tensors)
         return tensors
 
+    def _dispatch(self, tensors):
+        if self._owned_cache is None:
+            self.compiled_kernel(*tensors)
+            return
+
+        from ttl.kernel_runner import release_cached_runtime_resources
+
+        # A previous failed synchronization leaves the owners live. Retry
+        # before the runner can reuse that generation's scratch addresses.
+        release_cached_runtime_resources(self._owned_cache)
+        try:
+            self.compiled_kernel(*tensors)
+        except BaseException as failure:
+            # The runner handles generic_op failures itself. Descriptor
+            # construction may also fail after allocating hidden resources.
+            try:
+                release_cached_runtime_resources(self._owned_cache)
+            except BaseException as cleanup:
+                if hasattr(failure, "add_note"):
+                    failure.add_note(f"TT-Lang runtime resource cleanup failed: {cleanup}")
+            raise
+
+        # The public release helper waits for device completion only when
+        # there are persistent resources. Ordinary kernels stay asynchronous.
+        release_cached_runtime_resources(self._owned_cache)
+
     def _convert_torch_func(self):
         @wraps(self.compiled_kernel)
         def launcher(*args, **kwargs):
             if kwargs:
                 raise TypeError("TTNNKernelAdapter accepts positional Tensor arguments only")
-            tensors = self._prepare_tensors(args)
-            with self._call_lock:
+            with _serialized_call(self._call_lock):
                 verify_kernel_sources(self.compiled_kernel)
-                self.compiled_kernel(*tensors)
+                tensors = self._prepare_tensors(args)
+                self._dispatch(tensors)
             outputs = [tensors[index] for index in self.result_idx]
             if not outputs:
                 return None

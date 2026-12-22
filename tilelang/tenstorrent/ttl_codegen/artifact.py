@@ -157,7 +157,7 @@ class TenstorrentTTLModuleNode:
         self.metadata = metadata
         self.bindings = bindings
         self._mutation_lock = threading.Lock()
-        self._compiled = False
+        self._consumed = False
 
     @property
     def context(self):
@@ -183,10 +183,12 @@ class TenstorrentTTLModuleNode:
         if not self._mutation_lock.acquire(blocking=False):
             raise RuntimeError("the same initial TTL Module cannot run concurrent TT-Lang pipelines")
         try:
-            if self._compiled:
+            if self._consumed:
                 raise RuntimeError("the initial TTL Module has already been consumed by TT-Lang")
+            # A failed pass can mutate the module before raising. Never
+            # expose a partially lowered module to a second pipeline.
+            self._consumed = True
             yield self._module
-            self._compiled = True
         finally:
             self._mutation_lock.release()
 
