@@ -196,6 +196,9 @@ In a `T.Tiles` expression, `T.gt(x, y)`, `T.lt`, `T.eq` and `T.ne` return 1
 or 0 in the common BF16 or FP32 input dtype. Lower retains the predicate and
 a typed Select. TTL emission recognizes exactly those masks. General Select,
 Boolean tensor storage and integer comparisons are unsupported.
+The verifier substitutes scalar core coordinates without simplifying
+tile-dependent arithmetic or predicates. In particular, self-comparisons
+and `x - x` retain their input, including when it contains NaNs.
 
 Use `T.neg`, `T.relu`, `T.sigmoid`, `T.recip`, `T.tan`, `T.asin`, `T.acos`,
 `T.atan`, `T.sign`, `T.gelu`, `T.silu`, `T.hardsigmoid`, `T.expm1`, `T.square`,

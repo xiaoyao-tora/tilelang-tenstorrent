@@ -17,17 +17,21 @@ TARGET = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
 
 def _specialize_expr(expr, bindings, core, *, collapse_resource_refs=True):
     expr = tirx.stmt_functor.substitute(expr, bindings)
-    if core is not None:
+    reads_tile = False
 
-        def rewrite(node):
-            if isinstance(node, tirx.Call) and node.op.name == "tl.tt.core_x":
-                return tirx.IntImm(node.dtype, core[0])
-            if isinstance(node, tirx.Call) and node.op.name == "tl.tt.core_y":
-                return tirx.IntImm(node.dtype, core[1])
-            return None
+    def rewrite(node):
+        nonlocal reads_tile
+        name = node.op.name
+        if name in ("tl.tt.dfb_operand", "tl.tt.dfb_load", "tl.tt.compute_value_operand", "tl.tt.compute_value_load"):
+            reads_tile = True
+        if core is not None and name in ("tl.tt.core_x", "tl.tt.core_y"):
+            return tirx.IntImm(node.dtype, core[0 if name == "tl.tt.core_x" else 1])
+        return None
 
-        expr = tirx.stmt_functor.ir_transform(tirx.Evaluate(expr), rewrite, None, ["tirx.Call"]).value
-    expr = tvm.arith.Analyzer().simplify(expr)
+    expr = tirx.stmt_functor.ir_transform(tirx.Evaluate(expr), rewrite, None, ["tirx.Call"]).value
+    # Keep scalar address folding, but evaluate tile comparisons with the actual data (including NaNs).
+    if not reads_tile:
+        expr = tvm.arith.Analyzer().simplify(expr)
     if collapse_resource_refs:
 
         def collapse_ref(node):

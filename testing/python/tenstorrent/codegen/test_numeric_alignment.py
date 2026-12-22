@@ -91,3 +91,36 @@ def test_nonmask_select_and_integer_comparison_are_rejected():
         check_expression(tirx.Select(lhs > rhs, lhs, rhs))
     with pytest.raises(TypeError, match="matching"):
         T.gt(lhs, tirx.Var("i", "int32"))
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("operation", ["eq", "ne", "sub"])
+def test_repeated_float_operand(arch, dtype, operation):
+    import operator
+
+    from tilelang.tenstorrent import language as T
+
+    op = operator.sub if operation == "sub" else getattr(T, operation)
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), dtype), C: T.Tensor((32, 32), dtype)):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 32), dtype)
+            c = T.alloc_shared((32, 32), dtype)
+            T.copy(A, a)
+            for i, j in T.Tiles(c):
+                c[i, j] = op(a[i, j], a[i, j])
+            T.copy(c, C)
+
+    result = lower_and_roundtrip(main, symbol="main", arch=arch)
+    # A constant result would be wrong for a NaN input.
+    x = np.ones((32, 32), dtype="float32")
+    x[0, 0] = np.nan
+    actual, _ = interpret_values(result.device, [x, np.zeros_like(x)])
+    expected = getattr(torch, operation)(torch.from_numpy(x), torch.from_numpy(x)).float().numpy()
+    np.testing.assert_array_equal(actual[-1], expected)
+    pytest.importorskip("ttl")
+    pytest.importorskip("ttnn")
+    assert f"ttl.{operation} " in str(emit_ttl(result.restored_tirx))
+    assert compile_kernel(main, arch).adapter.compiled_kernel.kernel_paths

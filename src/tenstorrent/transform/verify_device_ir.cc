@@ -374,9 +374,9 @@ public:
       return tirx::make_const(op->dtype, x_);
     if (op->op.same_as(tenstorrent::core_y()))
       return tirx::make_const(op->dtype, y_);
-    // Binding core coordinates must preserve the tile expression being
-    // verified. Scalar algebra can rewrite an INT32 x + x into x * 2 and
-    // introduce a literal tile that neither the program nor the backend uses.
+    // Simplify scalar indices, never a subtree that reads a tile. Scalar
+    // algebra can invent an integer literal (x + x -> x * 2) or remove
+    // a floating operand (x == x -> true), including in a Bool predicate.
     if (op->op.same_as(tenstorrent::dfb_operand()) ||
         op->op.same_as(tenstorrent::dfb_load()) ||
         op->op.same_as(tenstorrent::compute_value_operand()) ||
@@ -398,7 +398,7 @@ public:
   PrimExpr VisitExpr(const PrimExpr &expr) final {
     const size_t before = tile_reads_;
     PrimExpr result = StmtExprMutator::VisitExpr(expr);
-    if (before != tile_reads_ && IsSupportedIntegerComputeDType(result.dtype()))
+    if (before != tile_reads_)
       return result;
     return result.dtype().is_handle() ||
                    tirx::SideEffect(result) > tirx::CallEffectKind::kPure
@@ -4792,7 +4792,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               if (current_resource_aliases)
                 value = ResourceRefEraser(current_resource_aliases)(value);
               // Re-bind erased resource IDs. The visitor already simplifies
-              // scalar indices without folding integer tile operations.
+              // scalar indices without folding tile operations.
               return bind_core.VisitExpr(value);
             };
             auto args = concrete->args;
