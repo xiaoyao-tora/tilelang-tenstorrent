@@ -140,3 +140,44 @@ def test_serial_gemm_retains_unit_contribution(output_dtype):
     for seed in range(3):
         actual, _ = interpret(device, inputs, seed=seed)
         np.testing.assert_array_equal(actual[-1], np.ones((32, 64), "float32"))
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_explicit_grid_keeps_full_k_for_large_output(arch):
+    """One full-K transaction per core avoids a nine-slot accumulator."""
+    import numpy as np
+
+    from testing.python.tenstorrent._support.numeric import compile_numeric
+    from testing.python.tenstorrent._support.reference import interpret
+
+    @T.prim_func
+    def main(A: T.Tensor((96, 96), "bfloat16"), B: T.Tensor((96, 96), "bfloat16"), C: T.Tensor((96, 96), "bfloat16")):
+        with T.Kernel(3, 3, threads=1) as (x, y):
+            a = T.alloc_shared((32, 96), "bfloat16")
+            b = T.alloc_shared((96, 32), "bfloat16")
+            acc = T.alloc_fragment((32, 32), "float32")
+            out = T.alloc_shared((32, 32), "bfloat16")
+            T.copy(A[x * 32 : x * 32 + 32, :], a)
+            T.copy(B[:, y * 32 : y * 32 + 32], b)
+            T.clear(acc)
+            T.gemm(a, b, acc)
+            T.copy(acc, out)
+            T.copy(out, C[x * 32 : x * 32 + 32, y * 32 : y * 32 + 32])
+
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": main}), target)
+    # The middle product varies by row and column. Rounding 4096 + [1,9]
+    # to BF16 would lose the entire contribution before cancellation.
+    lhs = np.zeros((96, 96), dtype="float32")
+    rhs = np.ones_like(lhs)
+    lhs[:, 0], lhs[:, 32], lhs[:, 64] = 4096, 1 + np.arange(96) % 3, -4096
+    rhs[32, :] = 1 + np.arange(96) % 3
+    actual, _ = interpret(device, [lhs, rhs, np.full_like(lhs, np.nan)])
+    np.testing.assert_array_equal(actual[-1], lhs @ rhs)
+
+    artifact, _ = compile_numeric(main, arch)
+    (block,) = artifact.metadata.dst_gemm.blocks
+    assert artifact.metadata.dst_gemm.fp32 and block.slots == 1 and block.k == 3
+    source = str(artifact)
+    assert "ttl.launch_grid = [3, 3]" in source
+    assert source.index("ttl.tile_matmul_block") < source.index("ttl.tile_store") < source.index("ttl.typecast")

@@ -265,7 +265,14 @@ requires two input waits, one update and two releases on each iteration.
 The adapter verifies each physical CB against its own storage type.
 
 These plans require native 32×32 tiles and at most four FP32 output tiles
-per live accumulator. A 64×64 result occupies four slots. A 96×96 result
-would need nine and is rejected. An intermediate BF16 spill cannot satisfy
-the full-K requirement. The serial regression sums 256, 1 and −256.
+per live accumulator. A 64×64 block occupies four slots. A single 96×96
+block would need nine and is rejected. The compiler does not split it
+automatically. For a 96×96×96 product, an [explicit 3×3 grid](../../../testing/python/tenstorrent/codegen/test_tilelang_tenstorrent_mixed_precision_codegen.py)
+can assign each core a 32×96 left panel and a 96×32 right panel.
+Each core produces a distinct 32×32 result using one slot and all three
+K tiles in a single block product. This proof does not cover a serial loop
+over output blocks on one core.
+
+An intermediate BF16 spill cannot satisfy the full-K requirement.
+The serial regression sums 256, 1 and −256.
 An intermediate BF16 round would lose the unit contribution.
