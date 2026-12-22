@@ -105,6 +105,14 @@ class ExpressionEmitter:
         ttl = self.b.ttl
         if isinstance(expr, (tirx.IntImm, tirx.FloatImm)):
             return self.fill(expr.value, scalar_dtype or self.dtype)
+        if isinstance(expr, tirx.Var):
+            # A loop index is an SSA scalar. Both ttl.fill and ttl.tile_fill
+            # take a compile-time F32Attr in the pinned TT-Lang dialect.
+            span = expr.span or self.call.span or self.e.function.span
+            raise NotImplementedError(
+                f"{self.e.location(span)}: TTL cannot broadcast loop variable {expr.name!r} to a tile "
+                "because ttl.fill requires a compile-time constant"
+            )
         if isinstance(expr, tirx.Cast):
             # Constants are materialized directly in the explicitly requested dtype.
             if isinstance(expr.value, (tirx.IntImm, tirx.FloatImm)):
