@@ -12,6 +12,8 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
   execution tests.
 - `backend/`: target registration, capabilities, and lazy backend imports.
 - `codegen/`: TTL emission and optional TT-Lang boundary tests.
+- [`e2e/`](e2e/README.md) runs complete kernels through TTNN and checks every
+  output against a PyTorch reference. Each kernel has its own parameterized tests.
 - `hardware/`: gated end-to-end tests that execute compiled kernels through
   TTNN. The [recorded Wormhole B0 run](hardware/README.md#recorded-hardware-results)
   passed all 13 cases with experimental SUMMA enabled.
