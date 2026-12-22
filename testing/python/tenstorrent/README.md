@@ -16,7 +16,8 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
   output against a PyTorch reference. Each kernel has its own parameterized tests.
 - `hardware/`: gated end-to-end tests that execute compiled kernels through
   TTNN. The [recorded Wormhole B0 run](hardware/README.md#recorded-hardware-results)
-  passed all 13 cases with experimental SUMMA enabled.
+  covered 13 cases with experimental SUMMA enabled. See the hardware README
+  for newer cases awaiting device validation.
 - `workloads/`: the first-class kernel corpus shared by compiler-stage tests.
   Its registry records stable variants, capability tags, required stages, and
   architectures; workload modules contain no pytest assertions or generated IR.
@@ -40,6 +41,19 @@ Run the complete frontend-to-Device-IR workload matrix with:
 python -m pytest -q \
   testing/python/tenstorrent/lower/test_tilelang_tenstorrent_workload_corpus.py
 ```
+
+Run both offline compilation stages and save the package versions, source
+locations and per-architecture results to a JUnit report.
+
+```bash
+python -m pytest -q -rs --junitxml=build/tenstorrent-compilation.xml \
+  testing/python/tenstorrent/codegen/test_tilelang_tenstorrent_workload_compilation.py
+```
+
+The [workload matrix](workloads/README.md#validation-boundaries) includes
+supported cases and known compiler limitations. All public JIT cases use
+compile-only mode with the TileLang cache disabled for the duration of each
+test. They require TTNN and the pinned TT-Lang compiler, without a device.
 
 Changes to native Tenstorrent passes must be rebuilt before running the suite.
 Passing frontend, Lower, Device IR, or CPU reference tests does not establish

@@ -20,10 +20,24 @@ Device verification, JSON serialization, and textual TIRX parse/reverification
 on Wormhole B0 and Blackhole. These stages run from
 `lower/test_tilelang_tenstorrent_workload_corpus.py`.
 
-TTL compilation and hardware execution are separate stages. A workload must
-not claim either stage until the corresponding codegen or hardware test consumes
-it from the registry. Passing the base corpus does not establish physical L1/DFB
-allocation, numerical correctness, deadlock freedom, or performance.
+The [offline compile tests](../codegen/test_tilelang_tenstorrent_workload_compilation.py)
+run each combination at two further stages.
+
+| Stage | Required success on each architecture | Checks |
+| --- | ---: | --- |
+| `ttl` | 11 of 21 | Emit the initial TTL module and verify MLIR |
+| `jit` | 9 of 21 | Use the public TTNN JIT to generate a package and three nonempty C++ files |
+
+The JIT tests compare the logical thread roles, tensor argument indices and
+output ABI with Device IR. They check physical CB configurations and PipeNet
+synchronization and addressing metadata. Every remaining combination must
+raise its designated exception at the expected stage. A previously rejected
+combination that starts compiling requires an update to the registry and test.
+
+The initial TTL tests require the pinned TT-Lang compiler. Only the public
+JIT tests also require TTNN. Missing dependencies produce explicit skips.
+A successful package still needs device validation for numerical correctness,
+deadlock freedom and performance.
 
 The [hardware suite](../hardware/README.md#recorded-hardware-results) records
 13 passing cases on Wormhole B0 for its own test matrix.
@@ -36,7 +50,7 @@ needed, belong under `device_ir/fixtures/`; ad hoc exports belong under `build/`
 1. Add one factory module with no pytest assertions or artifact-writing entry
    point.
 2. Add every supported variant to `ALL_WORKLOADS` with a stable ID and tags.
-3. Extend stage-specific tests before adding `ttl` or `hardware` to the case's
-   required stages.
-4. Keep expected failures and intentionally unsupported programs in focused
-   negative tests rather than the active workload corpus.
+3. Select the required stages in the registry. Use `_TTL_STAGES` for verified
+   initial TTL and `_JIT_STAGES` for a compiled TTNN package.
+4. For any unsupported stage, specify its first failing operation and diagnostic
+   in the offline compile tests. Keep failure assertions out of the factories.

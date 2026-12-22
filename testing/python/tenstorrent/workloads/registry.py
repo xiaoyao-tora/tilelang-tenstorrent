@@ -34,11 +34,15 @@ from testing.python.tenstorrent.workloads.rms_norm import make_rms_norm
 from testing.python.tenstorrent.workloads.rotary_qk import make_rotary_qk
 from testing.python.tenstorrent.workloads.silu_linear import make_silu_linear
 from testing.python.tenstorrent.workloads.softmax import make_softmax
-from testing.python.tenstorrent.workloads.spec import WORKLOAD_STAGES, WorkloadCase
+from testing.python.tenstorrent.workloads.spec import BASE_REQUIRED_STAGES, WORKLOAD_STAGES, WorkloadCase
 from testing.python.tenstorrent.workloads.tensor_parallel_linear import (
     make_tensor_parallel_linear,
 )
 from testing.python.tenstorrent.workloads.transpose_copy import make_transpose_copy
+
+
+_TTL_STAGES = BASE_REQUIRED_STAGES | {"ttl"}
+_JIT_STAGES = _TTL_STAGES | {"jit"}
 
 
 def _case(
@@ -47,12 +51,14 @@ def _case(
     *,
     tags,
     parameters=(),
+    required_stages=BASE_REQUIRED_STAGES,
 ):
     return WorkloadCase(
         id=workload_id,
         factory=factory,
         tags=frozenset(tags),
         parameters=tuple(parameters),
+        required_stages=required_stages,
     )
 
 
@@ -61,16 +67,19 @@ ALL_WORKLOADS = (
         "broadcast_elementwise.default",
         make_broadcast_elementwise,
         tags={"broadcast", "elementwise"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "deep_unary_chain.default",
         make_deep_unary_chain,
         tags={"elementwise", "sfpu", "stress"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "elementwise_add.multicore",
         make_elementwise_add,
         tags={"elementwise", "multicore"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "elementwise_broadcast_reduce.default",
@@ -81,6 +90,7 @@ ALL_WORKLOADS = (
         "flash_attention.multicore",
         make_flash_attention,
         tags={"attention", "broadcast", "gemm", "multicore", "reduction"},
+        required_stages=_JIT_STAGES,
         parameters=(
             ("batch", 1),
             ("heads", 1),
@@ -98,6 +108,7 @@ ALL_WORKLOADS = (
         "fused_elementwise_pipeline.default",
         make_fused_elementwise_pipeline,
         tags={"elementwise", "pipeline", "sfpu"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "layer_norm.multicore",
@@ -118,6 +129,7 @@ ALL_WORKLOADS = (
         "max_min_fusion.default",
         make_max_min_fusion,
         tags={"elementwise", "sfpu"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "norm_mlp_residual.default",
@@ -138,11 +150,13 @@ ALL_WORKLOADS = (
         "rms_norm.default",
         make_rms_norm,
         tags={"normalization", "reduction", "sfpu"},
+        required_stages=_TTL_STAGES,
     ),
     _case(
         "rotary_qk.default",
         make_rotary_qk,
         tags={"elementwise", "transformer"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "silu_linear.default",
@@ -153,11 +167,13 @@ ALL_WORKLOADS = (
         "softmax.default",
         make_softmax,
         tags={"reduction", "sfpu"},
+        required_stages=_TTL_STAGES,
     ),
     _case(
         "summa.multicore",
         make_summa,
         tags={"broadcast", "gemm", "multicore"},
+        required_stages=_JIT_STAGES,
         parameters=(
             ("core_m", 2),
             ("core_n", 2),
@@ -184,6 +200,7 @@ ALL_WORKLOADS = (
         "transpose_copy.non_square",
         make_transpose_copy,
         tags={"data_movement", "elementwise", "transpose"},
+        required_stages=_JIT_STAGES,
     ),
 )
 
