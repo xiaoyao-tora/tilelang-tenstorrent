@@ -159,7 +159,12 @@ pair below:
 | --- | --- |
 | Python | CPython 3.12 |
 | TT-Lang | commit `4ca4b89de95242ccb9bca8ade71200ac81a59e38`, package `1.1.9.dev20260824+light` |
-| TTNN | `0.75.0` |
+| TTNN | [`0.77.0`](requirements-tenstorrent.txt) |
+
+The TT-Lang `+light` wheel uses an externally installed TTNN runtime.
+If the environment already has the TT-Lang revision above, upgrade TTNN
+with `python -m pip install -r requirements-tenstorrent.txt` and keep
+the TT-Lang wheel and submodule unchanged.
 
 On Linux x86-64, install Git, a C/C++ compiler, CMake 3.26 or newer, Ninja,
 Python 3.12 development files, zlib, and libedit. Then initialize the checkout
@@ -172,23 +177,17 @@ python3.12 -m venv .venv-tt
 source .venv-tt/bin/activate
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements.txt -r requirements-dev.txt
-python -m pip install "ttnn==0.75.0" pytest-timeout
 ```
 
-Install the exact cp312 manylinux 2.34 TT-Lang wheel for the pinned commit. In
-this development workspace it is stored at:
+For a new environment, install TTNN and the exact cp312 manylinux 2.34
+TT-Lang wheel for the pinned commit together. Use the following commands
+from the repository root in this development workspace.
 
 ```bash
 export TILELANG_TT_WHEEL=../code/build/ttlang/dist/tt_lang-1.1.9.dev20260824+light-cp312-cp312-manylinux_2_34_x86_64.whl
 test -f "$TILELANG_TT_WHEEL"
-sha256sum "$TILELANG_TT_WHEEL"
-python -m pip install --no-deps "$TILELANG_TT_WHEEL"
-```
-
-The expected SHA256 is:
-
-```text
-0d562db2d8b80e6a12854b9f8c699d06c179cbd196b1453c70c96c530319d784
+echo "0d562db2d8b80e6a12854b9f8c699d06c179cbd196b1453c70c96c530319d784  $TILELANG_TT_WHEEL" | sha256sum --check - && \
+  python -m pip install -r requirements-tenstorrent.txt "$TILELANG_TT_WHEEL" pytest-timeout
 ```
 
 Do not substitute a nearby TT-Lang nightly. TileLang checks
@@ -219,15 +218,17 @@ import ttl
 import ttnn
 
 assert ttl.build_info()["ttlang"] == "4ca4b89de95242ccb9bca8ade71200ac81a59e38"
-assert version("ttnn") == "0.75.0"
+assert version("ttnn") == "0.77.0"
 assert callable(ttnn.generic_op)
 print("tilelang", tilelang.__version__)
 print("tt-lang", ttl.build_info())
 print("ttnn", version("ttnn"))
 PY
 
+python -m pip check
 python -m pytest -q \
-  testing/python/tenstorrent/codegen/test_tilelang_tenstorrent_codegen_v07.py
+  testing/python/tenstorrent/codegen/test_tilelang_tenstorrent_codegen_v07.py \
+  testing/python/tenstorrent/runtime/test_tilelang_tenstorrent_cache.py
 ```
 
 #### Additional hardware requirements
@@ -240,12 +241,16 @@ must also provide:
 - configured hugepages, normally under `/dev/hugepages` and, on some systems,
   `/dev/hugepages-1G`;
 - `tt-smi` or equivalent Tenstorrent device-health tooling;
-- the SFPI runtime installed after TT-Lang with `tt-lang-setup-sfpi`;
+- SFPI 7.69.0, installed after TTNN and TT-Lang with `tt-lang-setup-sfpi`;
 - `pytest-timeout`, using the thread timeout method for device deadlocks.
 
 Driver, firmware, hugepage, and device-permission setup is machine-specific and
 is not installed by this repository. Keep those components compatible with the
-pinned TTNN/TT-Metal runtime.
+pinned TTNN/TT-Metal runtime. Check the
+[TT-Metal 0.77.0 hardware requirements](https://github.com/tenstorrent/tt-metal/blob/v0.77.0/INSTALLING.md)
+for the host. When upgrading an environment with an older SFPI installation,
+run `tt-lang-setup-sfpi --force` once. The installer otherwise skips an
+existing compiler without checking its version.
 
 Before running TileLang kernels, ensure the target device is idle and verify
 that TTNN can open it:

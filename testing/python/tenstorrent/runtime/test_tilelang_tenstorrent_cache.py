@@ -153,10 +153,33 @@ def test_clear_cache_releases_compiled_objects_only(compiler_cache, monkeypatch)
         assert package() is None and another() is None
 
 
-def test_default_cache_releases_nanobind_objects_before_exit(tmp_path):
-    import os
+def _check_nanobind_shutdown(script, *, cwd, env=None):
     import subprocess
     import sys
+
+    child = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=120,
+    )
+    assert child.returncode == 0, child.stdout
+    assert "nanobind: leaked" not in child.stdout, child.stdout
+    return child.stdout
+
+
+def test_standalone_ttnn_import_releases_nanobind_objects(tmp_path):
+    """Isolate TTNN shutdown from TileLang's compilation cache and import order."""
+    if find_spec("ttnn") is None:
+        pytest.skip("requires TTNN")
+    _check_nanobind_shutdown("import ttnn", cwd=tmp_path)
+
+
+def test_default_cache_releases_nanobind_objects_before_exit(tmp_path):
+    import os
 
     if find_spec("ttl") is None or find_spec("ttnn") is None:
         pytest.skip("requires TT-Lang and TTNN")
@@ -170,14 +193,5 @@ assert len(TTNNKernelCache()._memory_cache) == 2
 print("cache populated")
 """
     env = dict(os.environ, TTLANG_COMPILE_ONLY="1", TILELANG_DISABLE_CACHE="0", TILELANG_CACHE_DIR=str(tmp_path))
-    child = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=Path(__file__).resolve().parents[4],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=120,
-    )
-    assert child.returncode == 0 and "cache populated" in child.stdout, child.stdout
-    assert "nanobind: leaked" not in child.stdout, child.stdout
+    output = _check_nanobind_shutdown(script, cwd=Path(__file__).resolve().parents[4], env=env)
+    assert "cache populated" in output, output

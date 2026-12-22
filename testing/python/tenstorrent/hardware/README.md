@@ -36,8 +36,10 @@ Guarded DFB selection is supported for balanced loads, receives and AllGather co
 
 ## Environment
 
-Use the pinned local environment and ensure TT-Metal device nodes and hugepages
-are available:
+Use the [pinned environment](../../../../README.md#tenstorrent-development-installation)
+with TTNN 0.77.0 and SFPI 7.69.0. If the host previously used TTNN 0.75.0,
+refresh SFPI as described in the installation guide. Ensure TT-Metal device
+nodes and hugepages are available.
 
 ```bash
 source /home/xiaoyao/.venvs/ttlang-4ca4b89/bin/activate
