@@ -372,7 +372,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             if bool(int(call.annotations.get("tt.transpose_a", 0))):
                 raise NotImplementedError("TTL matmul does not support transpose_a")
             value = self._matmul_value(
-                result_type,
+                self.type_converter.logical_block_type(self.groups[output]),
                 self.value_for_dfb_operand(call.args[1]),
                 self.value_for_dfb_operand(call.args[2]),
                 transpose_rhs=bool(int(call.annotations.get("tt.transpose_b", 0))),

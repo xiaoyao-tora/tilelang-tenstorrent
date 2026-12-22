@@ -13,7 +13,8 @@ environment is unavailable.
 ## Recorded hardware results
 
 The Wormhole B0 runs covered the default tests, the original SUMMA
-schedules and DST-resident SUMMA.
+schedules and DST-resident SUMMA. The two shared GEMM accumulation tests were
+added later and await device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -53,8 +54,8 @@ device deadlocks.
 
 ## Run
 
-Run the 12 default cases, covering TTNN tensor transfers, single-core
-correctness, and repeated launches:
+Run the 14 default cases covering TTNN tensor transfers, single-core
+correctness, shared GEMM with zero and nonzero products, and repeated launches.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \
