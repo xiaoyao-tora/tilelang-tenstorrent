@@ -4554,6 +4554,24 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   std::map<int64_t, int64_t> accumulator_k_tiles;
   std::map<int64_t, int64_t> accumulator_init_multiplicity;
   std::vector<std::vector<int64_t>> event_successors;
+  // A lexical event may run once per iteration of several nested loops.
+  // Loop IDs are unique to this concrete Core and slot traversal.
+  struct EventContext {
+    int64_t multiplicity;
+    size_t loop;
+  };
+  std::vector<EventContext> event_contexts;
+  std::vector<size_t> loop_parents{0};
+  auto check_multiplicity = [](const LocalKey &key, const char *operation,
+                               int64_t actual, int64_t expected) {
+    if (actual == expected)
+      return;
+    auto [x, y, resource, transaction] = key;
+    Fail("DFB stream " + std::to_string(resource) + " on Core (" +
+         std::to_string(x) + ", " + std::to_string(y) + ") transaction " +
+         std::to_string(transaction) + " has " + operation + " multiplicity " +
+         std::to_string(actual) + ", expected " + std::to_string(expected));
+  };
   ComputeValueVerifier compute_values(mod);
   std::vector<std::pair<int64_t, DataType>> value_exports;
   using RecordKey = std::pair<int64_t, int64_t>;
@@ -4568,19 +4586,19 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   std::map<CollectiveLocalKey, std::map<int64_t, int64_t>> collective_local_epochs;
   bool raw_resource_operand = false;
   const DeviceResourceAliases *current_resource_aliases = nullptr;
-  std::function<void(const Stmt &, std::vector<Call> *, std::vector<int64_t> *,
-                     int64_t, int64_t, const ffi::Map<Var, PrimExpr> &,
-                     int64_t)>
+  std::function<void(const Stmt &, std::vector<Call> *, size_t, int64_t,
+                     int64_t, const ffi::Map<Var, PrimExpr> &, int64_t)>
       collect_calls = [&](const Stmt &stmt, std::vector<Call> *calls,
-                          std::vector<int64_t> *multipliers, int64_t core_x,
-                          int64_t core_y,
+                          size_t current_loop, int64_t core_x, int64_t core_y,
                           const ffi::Map<Var, PrimExpr> &bindings,
                           int64_t multiplier) {
         if (const auto *seq = stmt.as<SeqStmtNode>()) {
           for (const Stmt &child : seq->seq)
-            collect_calls(child, calls, multipliers, core_x, core_y, bindings,
+            collect_calls(child, calls, current_loop, core_x, core_y, bindings,
                           multiplier);
         } else if (const auto *loop = stmt.as<ForNode>()) {
+          Check(loop->HasTrivialStep(),
+                "current Device structured loop requires unit step");
           if (std::string(loop->loop_var->name_hint).rfind("tt_compact_", 0) ==
               0) {
             int64_t minimum =
@@ -4594,13 +4612,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               nested.Set(loop->loop_var, iteration);
               collect_calls(
                   Substitute(loop->body, {{loop->loop_var, iteration}}), calls,
-                  multipliers, core_x, core_y, nested, multiplier);
+                  current_loop, core_x, core_y, nested, multiplier);
             }
           } else {
             int64_t extent =
                 RequireStaticInteger(loop->extent, "Device loop extent");
+            if (extent > 1) {
+              loop_parents.push_back(current_loop);
+              current_loop = loop_parents.size() - 1;
+            }
             collect_calls(
-                loop->body, calls, multipliers, core_x, core_y, bindings,
+                loop->body, calls, current_loop, core_x, core_y, bindings,
                 CheckedProduct(multiplier, extent,
                                "Device operation dynamic multiplicity"));
           }
@@ -4609,21 +4631,18 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           PrimExpr condition = arith::Analyzer().Simplify(
               bind_core.VisitExpr(Substitute(branch->condition, bindings)));
           if (is_one(condition)) {
-            collect_calls(branch->then_case, calls, multipliers, core_x, core_y,
-                          bindings, multiplier);
+            collect_calls(branch->then_case, calls, current_loop, core_x,
+                          core_y, bindings, multiplier);
           } else if (is_zero(condition)) {
             if (branch->else_case.has_value())
-              collect_calls(branch->else_case.value(), calls, multipliers,
+              collect_calls(branch->else_case.value(), calls, current_loop,
                             core_x, core_y, bindings, multiplier);
           } else {
-            collect_calls(branch->then_case, calls, multipliers, core_x, core_y,
-                          bindings, multiplier);
-            if (branch->else_case.has_value())
-              collect_calls(branch->else_case.value(), calls, multipliers,
-                            core_x, core_y, bindings, multiplier);
+            Fail("Device operation predicate must resolve on each Core "
+                 "before counting DFB lifecycle events");
           }
         } else if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
-          collect_calls(realize->block->body, calls, multipliers, core_x,
+          collect_calls(realize->block->body, calls, current_loop, core_x,
                         core_y, bindings, multiplier);
         } else if (const auto *evaluate = stmt.as<EvaluateNode>()) {
           if (const auto *call = evaluate->value.as<CallNode>()) {
@@ -4713,7 +4732,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
             PostOrderVisit(concrete, [&](const ffi::ObjectRef &object) {
               if (const auto *nested = object.as<CallNode>()) {
                 calls->push_back(ffi::GetRef<Call>(nested));
-                multipliers->push_back(multiplier);
+                event_contexts.push_back({multiplier, current_loop});
               }
             });
           }
@@ -5255,67 +5274,25 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           if (compute_values.Enabled() && owner == "trisc")
             compute_values.EnterCoreInstance(x, y);
           std::vector<Call> calls;
-          std::vector<int64_t> call_multipliers;
-          collect_calls(core_body, &calls, &call_multipliers, x, y, {}, 1);
-          Check(calls.size() == call_multipliers.size(),
+          const size_t first_event = event_successors.size();
+          collect_calls(core_body, &calls, 0, x, y, {}, 1);
+          Check(event_contexts.size() == first_event + calls.size(),
                 "Device call multiplicity analysis is incomplete");
+          // Use the same concrete Core path and loop extents for reservations
+          // and their matching lifecycle events.
           std::map<int64_t, int64_t> block_reservations;
-          std::function<void(const Stmt &, int64_t)> count_reservations =
-              [&](const Stmt &stmt, int64_t multiplier) {
-                if (const auto *seq = stmt.as<SeqStmtNode>()) {
-                  for (const Stmt &child : seq->seq)
-                    count_reservations(child, multiplier);
-                } else if (const auto *loop = stmt.as<ForNode>()) {
-                  Check(loop->HasTrivialStep(),
-                        "current Device structured loop requires unit step");
-                  int64_t extent =
-                      RequireStaticInteger(loop->extent, "Device loop extent");
-                  if (std::string(loop->loop_var->name_hint)
-                          .rfind("tt_compact_", 0) == 0) {
-                    int64_t minimum =
-                        RequireStaticInteger(loop->min, "compact loop minimum");
-                    for (int64_t offset = 0; offset < extent; ++offset)
-                      count_reservations(
-                          Substitute(loop->body,
-                                     {{loop->loop_var,
-                                       make_const(loop->loop_var.dtype(),
-                                                  minimum + offset)}}),
-                          multiplier);
-                  } else {
-                    count_reservations(
-                        loop->body,
-                        CheckedProduct(multiplier, extent,
-                                       "Device DFB transaction count"));
-                  }
-                } else if (const auto *branch = stmt.as<IfThenElseNode>()) {
-                  PrimExpr condition =
-                      arith::Analyzer().Simplify(branch->condition);
-                  if (is_one(condition)) {
-                    count_reservations(branch->then_case, multiplier);
-                  } else if (is_zero(condition)) {
-                    if (branch->else_case.has_value())
-                      count_reservations(branch->else_case.value(), multiplier);
-                  } else {
-                    count_reservations(branch->then_case, multiplier);
-                    if (branch->else_case.has_value())
-                      count_reservations(branch->else_case.value(), multiplier);
-                  }
-                } else if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
-                  count_reservations(realize->block->body, multiplier);
-                } else if (const auto *evaluate = stmt.as<EvaluateNode>()) {
-                  const auto *call = evaluate->value.as<CallNode>();
-                  if (call && call->op.same_as(dfb_reserve())) {
-                    int64_t resource = ResolveResourceRef(
-                        call->args[0], DeviceResourceKind::kDFBStream,
-                        resource_aliases, "reserved DFB transaction identity");
-                    Check(block_reservations[resource] <=
-                              std::numeric_limits<int64_t>::max() - multiplier,
-                          "Device DFB transaction count overflows");
-                    block_reservations[resource] += multiplier;
-                  }
-                }
-              };
-          count_reservations(core_body, 1);
+          for (size_t index = 0; index < calls.size(); ++index) {
+            const Call &call = calls[index];
+            if (!call->op.same_as(dfb_reserve()))
+              continue;
+            int64_t resource = RequireStaticInteger(
+                call->args[0], "reserved DFB transaction identity");
+            int64_t count = event_contexts[first_event + index].multiplicity;
+            Check(block_reservations[resource] <=
+                      std::numeric_limits<int64_t>::max() - count,
+                  "Device DFB transaction count overflows");
+            block_reservations[resource] += count;
+          }
           for (const auto &[resource, transactions] : block_reservations) {
             Check(dfb_table.count(resource),
                   "DFB reservation references a missing logical stream");
@@ -5434,6 +5411,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                   "DFB transaction is published more than once");
             if (partial)
               producer->second = event;
+            else
+              check_multiplicity(
+                  key, "publication", event_contexts[event].multiplicity,
+                  event_contexts[reserve_events.at(key)].multiplicity);
             entry.produced = true;
             if (compute_values.Enabled())
               compute_values.PublishDFB(resource, std::get<3>(key));
@@ -5548,7 +5529,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               event_successors[previous->second].push_back(event);
             last_slot_event[slot] = event;
             try {
-              verify_communication_call(call, call_multipliers[call_index]);
+              verify_communication_call(call,
+                                        event_contexts[event].multiplicity);
               if (call->op.same_as(accumulator_init())) {
                 int64_t accumulator = accumulator_id(call, 0);
                 Check(current_accumulators.count(accumulator),
@@ -5563,7 +5545,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                       "accumulator initialized more than once");
                 accumulator_state[accumulator] = 1;
                 accumulator_init_multiplicity[accumulator] =
-                    call_multipliers[call_index];
+                    event_contexts[event].multiplicity;
               } else if (call->op.same_as(dfb_reserve())) {
                 int64_t resource = id(call, 0);
                 LocalKey key = begin_producer(resource);
@@ -5633,7 +5615,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 if (dst)
                   dst_outputs.Store({x, y}, resource, tensor_table.at(tensor),
                                     call, dfb_table.at(resource),
-                                    call_multipliers[call_index]);
+                                    event_contexts[event].multiplicity);
                 use(resource);
                 LocalKey key = consumer_key(resource);
                 Check(copy_issues.emplace(key, std::make_pair(event, false))
@@ -5650,6 +5632,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 auto issue = copy_issues.find(key);
                 Check(issue != copy_issues.end(),
                       "DFB copy completion has no matching issue");
+                check_multiplicity(
+                    key, "copy completion", event_contexts[event].multiplicity,
+                    event_contexts[issue->second.first].multiplicity);
                 Check(copy_completions.emplace(key, event).second,
                       "DFB transaction has multiple copy completions");
                 if (call->annotations.count("tt.forward_reserved")) {
@@ -5712,7 +5697,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                       "GEMM update K shapes disagree");
                 const AccumulatorDescriptor &descriptor =
                     current_accumulators.at(accumulator);
-                int64_t updates = call_multipliers[call_index];
+                int64_t updates = event_contexts[event].multiplicity;
                 if (accumulator_init_multiplicity[accumulator] == updates)
                   updates = 1;
                 Check(updates > 0 &&
@@ -5796,7 +5781,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 }
                 RecordTransferKey record{id(call, 0), id(call, 1), resource};
                 pipe_sends[{id(call, 0), id(call, 1)}].push_back(
-                    {event, call_multipliers[call_index]});
+                    {event, event_contexts[event].multiplicity});
                 Check(sent_records.emplace(record, forwarding).second,
                       "Pipe record is sent more than once in one Core work "
                       "item");
@@ -5805,7 +5790,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 state(producer_key(resource));
                 RecordTransferKey record{id(call, 0), id(call, 1), resource};
                 pipe_posts[{id(call, 0), id(call, 1), x, y}].push_back(
-                    {event, call_multipliers[call_index]});
+                    {event, event_contexts[event].multiplicity});
                 Check(received_records.insert(record).second,
                       "Pipe record is received more than once in one Core work "
                       "item");
@@ -5821,7 +5806,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                   sent_records.erase(sent);
                 } else if (received_records.count(record)) {
                   pipe_completions[{id(call, 0), id(call, 1), x, y}].push_back(
-                      {event, call_multipliers[call_index]});
+                      {event, event_contexts[event].multiplicity});
                   produce(resource, event);
                   received_records.erase(record);
                 } else if (sent != sent_records.end()) {
@@ -5850,10 +5835,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 if (call->op.same_as(compute_value()) ||
                     call->op.same_as(dfb_compute()))
                   compute_values.Expression(call, dfb_table,
-                                            call_multipliers[call_index]);
+                                            event_contexts[event].multiplicity);
                 else if (call->op.same_as(compute_value_gemm()))
                   compute_values.Gemm(call, dfb_table,
-                                      call_multipliers[call_index]);
+                                      event_contexts[event].multiplicity);
                 else if (call->op.same_as(compute_value_store()))
                   compute_values.Store(call, dfb_table);
                 else if (call->op.same_as(compute_value_state_init()) ||
@@ -6021,6 +6006,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       auto release = release_events.find(key);
       Check(release != release_events.end(),
             "Tensor export DFB is missing release");
+      check_multiplicity(key, "Tensor export",
+                         event_contexts[completion->second].multiplicity,
+                         event_contexts[release->second].multiplicity);
       event_successors[completion->second].push_back(release->second);
     }
   }
@@ -6106,6 +6094,11 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   }
   Check(actual_symbols == ordered_symbols,
         "tt.kernel_order does not match Device function symbols");
+  // Same-slot loop-carried values consume the seed in the loop and release
+  // the last result outside it. Formation can allocate distinct streams for
+  // these two generations. Pair only opposite crossings of the same loops.
+  using LoopEdge = std::pair<size_t, size_t>;
+  std::map<LoopEdge, std::vector<LocalKey>> unmatched;
   for (const auto &[key, state] : lifecycles) {
     int64_t resource = std::get<2>(key);
     const DFBDescriptor &descriptor = dfb_table.at(resource);
@@ -6134,6 +6127,53 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           "DFB release precedes its last local use");
     Check(!state.produced || state.released,
           "published DFB transaction is missing release");
+    if (!state.produced)
+      continue;
+    const auto &reserve = event_contexts[reserve_events.at(key)];
+    const auto &release = event_contexts[release_events.at(key)];
+    bool local = descriptor->producer_slot == descriptor->consumer_slot;
+    if (state.waited) {
+      for (int64_t event : wait_events.at(key)) {
+        const auto &wait = event_contexts[event];
+        // An updated value can be read inside the loop before its final
+        // release. Ordinary reads need no one-to-one count with the wait.
+        if (local && reserve.multiplicity > release.multiplicity &&
+            wait.loop == reserve.loop)
+          continue;
+        check_multiplicity(key, "wait", wait.multiplicity,
+                           local ? release.multiplicity : reserve.multiplicity);
+      }
+    }
+    if (reserve.multiplicity == release.multiplicity)
+      continue;
+    size_t inner = std::max(reserve.loop, release.loop);
+    size_t outer = std::min(reserve.loop, release.loop);
+    while (inner > outer)
+      inner = loop_parents[inner];
+    if (!local || inner != outer)
+      check_multiplicity(key, "release", release.multiplicity,
+                         reserve.multiplicity);
+    auto &opposite = unmatched[{release.loop, reserve.loop}];
+    auto match = std::find_if(
+        opposite.begin(), opposite.end(), [&](const LocalKey &candidate) {
+          const auto &other = dfb_table.at(std::get<2>(candidate));
+          return descriptor->element_dtype == other->element_dtype &&
+                 descriptor->storage_format == other->storage_format &&
+                 ffi::StructuralEqual()(descriptor->tile_shape,
+                                        other->tile_shape) &&
+                 ffi::StructuralEqual()(descriptor->block_shape_in_tiles,
+                                        other->block_shape_in_tiles);
+        });
+    if (match == opposite.end())
+      unmatched[{reserve.loop, release.loop}].push_back(key);
+    else
+      opposite.erase(match);
+  }
+  for (const auto &[edge, keys] : unmatched) {
+    for (const LocalKey &key : keys)
+      check_multiplicity(key, "release",
+                         event_contexts[release_events.at(key)].multiplicity,
+                         event_contexts[reserve_events.at(key)].multiplicity);
   }
   VerifyCurrentL1Budget(mod, dfb_table, resource_cores, storage);
   compute_values.Finish();
