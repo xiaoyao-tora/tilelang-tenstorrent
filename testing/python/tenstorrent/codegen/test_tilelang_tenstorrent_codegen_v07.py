@@ -328,6 +328,32 @@ def test_program_hash_includes_compiler_policy(monkeypatch):
     )
 
 
+def test_program_hash_includes_ttkernel_passes(monkeypatch):
+    from pathlib import Path
+    from tilelang.tenstorrent import ttlang_adapter, ttkernel_passes
+
+    device = _device_add()
+    pass_file = Path(ttkernel_passes.__file__).resolve()
+    read_bytes = Path.read_bytes
+
+    def changed_pass(path):
+        data = read_bytes(path)
+        return data + b"\n# pass revision\n" if path == pass_file else data
+
+    def program_identity():
+        metadata = build_module_metadata(device)
+        artifact = TenstorrentTTLModuleNode(object(), _Module(), metadata, object())
+        return metadata.build_digest, metadata.contract_digest, ttlang_adapter.stable_program_hash(artifact)
+
+    build, contract, program = program_identity()
+    monkeypatch.setattr(Path, "read_bytes", changed_pass)
+    new_build, new_contract, new_program = program_identity()
+    assert new_build != build
+    assert new_contract != contract
+    assert new_program != program
+    assert program_identity() == (new_build, new_contract, new_program)
+
+
 def _real_bindings():
     if importlib.util.find_spec("ttl") is None:
         pytest.skip(f"requires pinned TT-Lang compiler {TTLANG_REVISION}")
