@@ -158,9 +158,7 @@ def test_tensor_abi_metadata_preserves_storage_format(monkeypatch, storage_forma
 def test_ttnn_adapter_uses_storage_dtype(monkeypatch, formats, dtype_names, preallocated):
     adapter, compiled, ttnn = _adapter(monkeypatch, formats)
     device = _Device()
-    tensors = tuple(
-        _Tensor((32, 32), getattr(ttnn, name), ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for name in dtype_names
-    )
+    tensors = tuple(_Tensor((32, 32), getattr(ttnn, name), ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for name in dtype_names)
     output = adapter(*(tensors if preallocated else tensors[:2]))
     assert output.dtype is getattr(ttnn, dtype_names[-1])
     assert output.device() is device
@@ -323,7 +321,7 @@ def test_jit_dispatch_selects_ttnn_adapter(monkeypatch):
     assert calls[0]["device_artifact"] is artifact.device_artifact
 
 
-@pytest.mark.parametrize("dtype", ["int32", "uint32", "uint16"])
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "uint16", "uint8"])
 @pytest.mark.parametrize("preallocated", [False, True])
 def test_ttnn_integer_arguments(monkeypatch, dtype, preallocated):
     adapter, compiled, ttnn = _adapter(monkeypatch)

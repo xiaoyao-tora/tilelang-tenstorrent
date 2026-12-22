@@ -1331,6 +1331,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
     int64_t id = RequireStaticInteger(analyzer.Simplify(call->args[i]),
                                       "dfb_compute resource ID");
     Check(dfbs.count(id), "dfb_compute references missing DFB");
+    Check(dfbs.at(id)->element_dtype != DataType::UInt(8),
+          UnsupportedUInt8Message());
     operands.push_back(dfbs.at(id));
     if (i)
       input_ids.insert(id);
@@ -4591,8 +4593,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   std::map<LocalKey, int64_t> reserve_events;
   std::map<LocalKey, int64_t> release_events;
   std::map<LocalKey, ffi::Array<PrimExpr>> tensor_load_shapes;
-  std::map<LocalKey, std::pair<int64_t, bool>> copy_issues;
-  std::map<LocalKey, int64_t> copy_completions;
+  // Direct DM transfers issue a load and an export per DFB transaction.
+  using CopyKey = std::pair<LocalKey, bool>; // transaction, is_load
+  std::map<CopyKey, int64_t> copy_issues;
+  std::map<CopyKey, int64_t> copy_completions;
   std::map<LocalKey, std::vector<int64_t>> forwarding_completions;
   struct InputShapeUse {
     LocalKey key;
@@ -5739,8 +5743,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                           dfb_table.at(resource)->storage_format,
                       "Tensor transfer storage_format mismatch");
                 LocalKey key = producer_key(resource);
-                Check(copy_issues.emplace(key, std::make_pair(event, true))
-                          .second,
+                Check(copy_issues.emplace(CopyKey{key, true}, event).second,
                       "DFB transaction has multiple asynchronous copy issues");
                 ffi::Array<PrimExpr> shape;
                 for (size_t index = 3; index < call->args.size(); index += 2)
@@ -5762,8 +5765,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                                     event_contexts[event].multiplicity);
                 use(resource);
                 LocalKey key = consumer_key(resource);
-                Check(copy_issues.emplace(key, std::make_pair(event, false))
-                          .second,
+                Check(copy_issues.emplace(CopyKey{key, false}, event).second,
                       "DFB transaction has multiple asynchronous copy issues");
               } else if (call->op.same_as(dfb_copy_wait())) {
                 int64_t resource = id(call, 0);
@@ -5773,20 +5775,21 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 LocalKey key = active_producer_transaction.count(resource)
                                    ? producer_key(resource)
                                    : consumer_key(resource);
-                auto issue = copy_issues.find(key);
+                CopyKey copy{key,
+                             active_producer_transaction.count(resource) != 0};
+                auto issue = copy_issues.find(copy);
                 Check(issue != copy_issues.end(),
                       "DFB copy completion has no matching issue");
-                check_multiplicity(
-                    key, "copy completion", event_contexts[event].multiplicity,
-                    event_contexts[issue->second.first].multiplicity);
-                Check(copy_completions.emplace(key, event).second,
+                check_multiplicity(key, "copy completion",
+                                   event_contexts[event].multiplicity,
+                                   event_contexts[issue->second].multiplicity);
+                Check(copy_completions.emplace(copy, event).second,
                       "DFB transaction has multiple copy completions");
                 if (call->annotations.count("tt.forward_reserved")) {
-                  Check(issue->second.second &&
-                            active_producer_transaction.count(resource),
+                  Check(copy.second,
                         "forwarding requires a completed Tensor load");
                   reserved_for_send.insert(key);
-                } else if (issue->second.second) {
+                } else if (copy.second) {
                   produce(resource, event);
                 }
               } else if (call->op.same_as(dfb_compute())) {
@@ -6199,12 +6202,13 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
     for (int64_t wait : waits)
       event_successors[producer->second].push_back(wait);
   }
-  for (const auto &[key, issue] : copy_issues) {
-    auto completion = copy_completions.find(key);
+  for (const auto &[copy, issue] : copy_issues) {
+    const auto &[key, load] = copy;
+    auto completion = copy_completions.find(copy);
     Check(completion != copy_completions.end(),
           "DFB asynchronous copy is missing completion");
-    event_successors[issue.first].push_back(completion->second);
-    if (!issue.second) {
+    event_successors[issue].push_back(completion->second);
+    if (!load) {
       auto release = release_events.find(key);
       Check(release != release_events.end(),
             "Tensor export DFB is missing release");
@@ -6386,9 +6390,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       if (auto found = wait_events.find(key); found != wait_events.end())
         for (int64_t event : found->second)
           same_window(event);
-      if (auto found = copy_issues.find(key); found != copy_issues.end()) {
-        same_window(found->second.first);
-        same_window(copy_completions.at(key));
+      for (bool load : {false, true}) {
+        CopyKey copy{key, load};
+        if (auto found = copy_issues.find(copy); found != copy_issues.end()) {
+          same_window(found->second);
+          same_window(copy_completions.at(copy));
+        }
       }
     }
   }

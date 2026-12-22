@@ -195,3 +195,25 @@ print("cache populated")
     env = dict(os.environ, TTLANG_COMPILE_ONLY="1", TILELANG_DISABLE_CACHE="0", TILELANG_CACHE_DIR=str(tmp_path))
     output = _check_nanobind_shutdown(script, cwd=Path(__file__).resolve().parents[4], env=env)
     assert "cache populated" in output, output
+
+
+def test_math_fidelity_forwarding_and_cache(compiler_cache, monkeypatch):
+    from ttl import ttl_api
+
+    calls = []
+    original = ttl_api._compile_ttnn_kernel
+
+    def record(*args, **kwargs):
+        calls.append(kwargs.get("math_fidelity"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", record)
+    levels = ["LoFi", "HiFi2", "HiFi3", "HiFi4"]
+    kernels = [_compile(flags=[f"--tt-math-fidelity={level}"]).adapter.compiled_kernel for level in levels]
+    assert _compile(flags=["--tt-math-fidelity=LoFi"]).adapter.compiled_kernel is kernels[0]
+    assert len({kernel.program_hash for kernel in kernels}) == len(levels)
+    assert calls == levels
+    with pytest.raises(ValueError, match="math_fidelity"):
+        _compile(flags=["--tt-math-fidelity=HiFi1"])
+    with pytest.raises(ValueError, match="only once"):
+        _compile(flags=["--tt-math-fidelity=LoFi", "--tt-math-fidelity=HiFi2"])

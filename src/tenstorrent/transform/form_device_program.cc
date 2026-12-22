@@ -1786,16 +1786,21 @@ private:
   }
 
   void VisitTensorExports(const std::function<void(int64_t)> &mark) const {
-    VisitDeviceCalls(Body(row_col_schedule_ ? pipe_ : transfer_),
-                     [&](const Call &call) {
-                       if (call->op.same_as(dfb_to_tensor_nd()))
-                         mark(*as_const_int(call->args[0]));
-                     });
+    auto visit = [&](const Call &call) {
+      if (call->op.same_as(dfb_to_tensor_nd()))
+        mark(*as_const_int(call->args[0]));
+    };
+    VisitDeviceCalls(Body(transfer_), visit);
+    VisitDeviceCalls(Body(pipe_), visit);
   }
 
   void ExportTensor(int64_t resource, int64_t tensor, const BufferRegion &dst,
                     const Span &span) {
-    ffi::String slot = row_col_schedule_ ? "brisc" : "ncrisc";
+    // A direct load and its export need independent producer/consumer slots.
+    ffi::String slot =
+        row_col_schedule_ || resources_[resource].producer == "ncrisc"
+            ? "brisc"
+            : "ncrisc";
     resources_[resource].consumer = slot;
     auto *body = DMStatements(slot);
     Wait(body, resource, span);
@@ -2742,11 +2747,20 @@ private:
       return;
     }
     if (src->kind == "logical_dfb_candidate" && dst->kind == "tensor") {
+      int64_t tensor = dst->global_arg_index.value()->value;
+      tensor_writes_[tensor] = true;
+      // UINT8 is a data-movement format. Consume the immutable load on
+      // the writer directly, without introducing a TRISC copy operation.
+      if (copy->src->dtype == DataType::UInt(8)) {
+        int64_t input = Read(copy->src, "brisc");
+        if (!tensor_load_args_.count(input))
+          ThrowUnsupported("uint8 export requires a direct Tensor load");
+        ExportTensor(input, tensor, destination, call->span);
+        return;
+      }
       EnsurePrecision(Call(DataType::Void(), tile_compute(),
                            {source->ToPrimExpr()}, {}, call->span),
                       "copy");
-      int64_t tensor = dst->global_arg_index.value()->value;
-      tensor_writes_[tensor] = true;
       // A separate immutable export snapshot keeps every resource single-slot
       // consumer, even when the original value is used by later computation.
       int64_t input = Read(copy->src, "trisc");
@@ -4314,8 +4328,11 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
   std::map<int64_t, DFBDescriptor> descriptors;
   for (const DFBDescriptor &dfb : dfbs)
     descriptors.emplace(dfb->dfb_id, dfb);
-  std::map<StorageLocalKey, std::pair<int64_t, bool>> copy_issues;
-  std::map<StorageLocalKey, int64_t> copy_completions;
+  // A direct transfer has both a load and a store on the same DFB.
+  // Copy handles and their completions belong to individual DM slots.
+  using CopyKey = std::pair<StorageLocalKey, size_t>;
+  std::map<CopyKey, std::pair<int64_t, bool>> copy_issues;
+  std::map<CopyKey, int64_t> copy_completions;
   std::map<StorageLocalKey, std::vector<int64_t>> waits;
   std::map<StorageLocalKey, std::vector<int64_t>> forwarding_completions;
   using TransferKey = std::tuple<int64_t, int64_t, int64_t, int64_t>;
@@ -4373,15 +4390,16 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
         } else if (call->op.same_as(tenstorrent::dfb_release())) {
           result.releases[key(static_arg(call, 0))] = event;
         } else if (call->op.same_as(tenstorrent::tensor_to_dfb_nd())) {
-          copy_issues.emplace(key(static_arg(call, 1)),
+          copy_issues.emplace(CopyKey{key(static_arg(call, 1)), slot_index},
                               std::make_pair(event, true));
         } else if (call->op.same_as(tenstorrent::dfb_to_tensor_nd())) {
-          copy_issues.emplace(key(static_arg(call, 0)),
+          copy_issues.emplace(CopyKey{key(static_arg(call, 0)), slot_index},
                               std::make_pair(event, false));
         } else if (call->op.same_as(tenstorrent::dfb_copy_wait())) {
           int64_t resource = static_arg(call, 0);
-          copy_completions[key(resource)] = event;
-          auto issue = copy_issues.find(key(resource));
+          CopyKey copy{key(resource), slot_index};
+          copy_completions[copy] = event;
+          auto issue = copy_issues.find(copy);
           if (issue != copy_issues.end() && issue->second.second) {
             if (call->annotations.count("tt.forward_reserved"))
               reserved_for_send.insert(key(resource));
@@ -4497,7 +4515,7 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
       ThrowMalformed("storage planning found a copy without completion");
     add_edge(issue.first, completion->second);
     if (!issue.second) {
-      auto release = result.releases.find(key);
+      auto release = result.releases.find(key.first);
       if (release == result.releases.end())
         ThrowMalformed("storage planning found an export without release");
       add_edge(completion->second, release->second);

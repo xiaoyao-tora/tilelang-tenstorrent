@@ -17,6 +17,7 @@ def separate_fp32_consumers(emitter, function):
     ir, ttl = bindings.ir, bindings.ttl
     fp32 = bindings.ttcore.DataType.Float32
     bf16 = bindings.ttcore.DataType.BFloat16
+    narrow = (bf16, bindings.ttcore.DataType.BFP_BFloat8, bindings.ttcore.DataType.BFP_BFloat4)
     sources = defaultdict(list)
     boundaries = {}  # Stable insertion order determines private CB numbering.
     has_fp32_blocks = False
@@ -33,7 +34,7 @@ def separate_fp32_consumers(emitter, function):
                 sources[op.operands[1]].append(op.result)
         elif op.name == "ttl.typecast":
             source = op.operands[0]
-            if dtype(source) == bf16 and dtype(op.result) == fp32:
+            if dtype(source) in narrow and dtype(op.result) == fp32:
                 boundaries[op.result] = None
             elif dtype(source) == fp32 and dtype(op.result) == bf16 and source.owner.name != "ttl.attach_cb":
                 boundaries[source] = None

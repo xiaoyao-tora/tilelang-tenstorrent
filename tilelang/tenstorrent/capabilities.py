@@ -25,7 +25,7 @@ class CapabilityStatus(str, Enum):
 # src/tenstorrent/transform/dtype_support.h.
 FLOAT_DTYPES = ("bfloat16", "float32")
 INTEGER_DTYPES = ("int32", "uint32", "uint16")
-STORAGE_DTYPES = FLOAT_DTYPES + INTEGER_DTYPES
+STORAGE_DTYPES = FLOAT_DTYPES + INTEGER_DTYPES + ("uint8",)
 # Integer tiles only survive TT-Lang lowering through add/sub/mul/broadcast, so
 # only storage-level and elementwise queries can be satisfied. Fill, typecast,
 # transpose, GEMM, reduction and communication stay float-only.
@@ -43,12 +43,7 @@ def _unsupported_dtype_reason(dtype):
             "Device Lower has no float16 route (BF16/FP32 or INT32/UINT32/UINT16 tiles only): "
             "tt-metal defines no FLOAT16 tensor type (tensor_types.hpp:26-37)"
         )
-    if dtype in ("uint8", "int8"):
-        return (
-            "Device Lower has no uint8 route (BF16/FP32 or INT32/UINT32/UINT16 tiles only): "
-            "TT-Lang compute passthrough rejects uint8 (ComputeTarget.cpp:51-56)"
-        )
-    return "Device Lower storage supports scalar BF16/FP32 or INT32/UINT32/UINT16 tiles only"
+    return "Device Lower storage supports BF16, FP32, INT32, UINT32, UINT16 and movement-only UINT8"
 
 
 @dataclass(frozen=True)
@@ -154,6 +149,10 @@ def lower_capability(
     for dtype in (input_dtype, output_dtype):
         if dtype not in STORAGE_DTYPES:
             return reject(_unsupported_dtype_reason(dtype))
+    if "uint8" in (input_dtype, output_dtype) and (
+        operation != "copy" or input_dtype != output_dtype or (input_value_kind, output_value_kind) != ("shared", "shared")
+    ):
+        return reject("UINT8 only supports data movement without compute")
     if is_integer_dtype(input_dtype) or is_integer_dtype(output_dtype):
         if operation not in INTEGER_OPERATIONS:
             return reject(

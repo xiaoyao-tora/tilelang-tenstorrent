@@ -202,3 +202,15 @@ Use `T.neg`, `T.relu`, `T.sigmoid`, `T.recip`, `T.tan`, `T.asin`, `T.acos`,
 TT-Lang primitives. They preserve the floating tile dtype. The CPU reference
 checks the logical operations. Numerical tolerances on silicon depend on the
 underlying TT-Metal implementation.
+
+UINT8 supports Tensor to shared DFB to Tensor transfer. The writer consumes
+the loaded DFB directly. Compute passthrough and UINT8 arithmetic are rejected.
+A BFP input keeps its logical BF16 interpretation unless the expression
+explicitly uses `T.cast(x, "float32")`, which unpacks directly to FP32.
+Shared BF16 inputs widen before a shared FP32 GEMM, including accumulation
+into an existing FP32 tile. A shared product alone makes no full-K DST claim.
+
+Pass `compile_flags=["--tt-math-fidelity=HiFi4"]` to the TTNN backend or
+`math_fidelity="HiFi4"` to `compile_ttl_module`. The pinned TT-Lang runtime
+validates LoFi, HiFi2, HiFi3 and HiFi4. Each explicit choice participates in
+the program hash. Omitting it preserves the TT-Lang default.

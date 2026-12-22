@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from tvm import tirx
 
 
-_TILE_DTYPES = {"bfloat16": "BFloat16", "float32": "Float32", "int32": "Int32", "uint32": "UInt32", "uint16": "UInt16"}
+_TILE_DTYPES = {"bfloat16": "BFloat16", "float32": "Float32", "int32": "Int32", "uint32": "UInt32", "uint16": "UInt16", "uint8": "UInt8"}
 
 
 def tile_dtype(bindings, dtype):

@@ -209,6 +209,11 @@ class ExpressionEmitter:
             if str(expr.value.dtype) == "bfloat16" and str(expr.dtype) == "float32":
                 if isinstance(expr.value, tirx.Call) and expr.value.op.name == "tl.tt.compute_broadcast":
                     return self.emit_broadcast(expr.value, widen=True)
+                if isinstance(expr.value, tirx.Call):
+                    if expr.value.op.name == "tl.tt.dfb_operand":
+                        return self.e.value_for_dfb_operand(self.call.args[int(expr.value.args[0]) + 1], widen=True)
+                    if expr.value.op.name == "tl.tt.dfb_load":
+                        return self.e.value_for_dfb_operand(expr.value.args[0], widen=True)
                 return self.e.widen_block(self.emit(expr.value))
             return ttl.typecast(self.tensor_type(expr.dtype), self.emit(expr.value))
         if isinstance(expr, tirx.Select):

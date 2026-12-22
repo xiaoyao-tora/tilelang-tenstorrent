@@ -164,13 +164,17 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
     def compute_value_id(self, operand) -> int:
         return self.resource_id(operand, "tl.tt.compute_value_ref")
 
-    def value_for_dfb_operand(self, operand):
+    def value_for_dfb_operand(self, operand, *, widen=False):
         identifier = self.dfb_id(operand)
         try:
             value = self.values[identifier]
         except KeyError as error:
             raise RuntimeError(f"DFB stream {identifier} is used without an active wait") from error
         descriptor = self.groups[identifier]
+        if widen:
+            # BFP B-family values are exactly representable in BF16.
+            # An explicit FP32 consumer can convert the physical block directly.
+            return self.widen_block(value)
         if str(descriptor.storage_format):
             return self.bindings.ttl.typecast(self.type_converter.logical_block_type(descriptor), value)
         return value
@@ -438,10 +442,13 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
     def _matmul_value(self, declared_type, lhs, rhs, transpose_rhs: bool):
         """Emit a matmul whose result tile dtype equals its operand dtype.
 
-        TTL requires the result element type to match the operands, so a
-        differently typed consumer needs an explicit typecast. The destination
-        still accumulates in FP32 when the kernel enables it.
+        Widen both panels before matmul for FP32 consumers. Casting a BF16
+        product would round first and can form an illegal mixed ttl.compute.
         """
+        if lhs.type.element_type != declared_type.element_type:
+            tile = self.bindings.ttcore.ir.TileType.maybe_downcast(declared_type.element_type)
+            if tile.data_type_as_int == int(self.bindings.ttcore.DataType.Float32):
+                lhs, rhs = self.widen_block(lhs), self.widen_block(rhs)
         operand_type = lhs.type.element_type
         matmul_type = self.bindings.ir.RankedTensorType.get(
             list(map(int, declared_type.shape)),

@@ -35,3 +35,18 @@ def compare_program(dtype, operation):
             T.copy(c, C)
 
     return main
+
+
+def unpack_program(fmt):
+    @T.prim_func
+    def main(A: T.Tensor((64, 64), "bfloat16"), C: T.Tensor((64, 64), "float32")):
+        T.annotate_storage_format({A: fmt})
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((64, 64), "bfloat16", annotations={"tt.storage_format": fmt})
+            c = T.alloc_shared((64, 64), "float32")
+            T.copy(A, a)
+            for i, j in T.Tiles(c):
+                c[i, j] = T.cast(a[i, j], "float32")
+            T.copy(c, C)
+
+    return main

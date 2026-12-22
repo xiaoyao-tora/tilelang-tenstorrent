@@ -167,7 +167,7 @@ InferTenstorrentBufferLayout(const TTBufferMetadata &metadata,
   if (!IsSupportedStorageDType(metadata->buffer->dtype)) {
     ThrowUnsupported("buffer '" + buffer_id +
                      "' has an unsupported dtype; Device Lower supports "
-                     "bfloat16, float32, int32, uint32 and uint16: " +
+                     "bfloat16, float32, int32, uint32, uint16 and uint8 (movement only): " +
                      DTypeRejectionReason(metadata->buffer->dtype));
   }
 

@@ -36,6 +36,7 @@ def stable_program_hash(
     artifact: TenstorrentTTLModuleNode,
     *,
     compiler_options=None,
+    math_fidelity: str | None = None,
 ) -> int:
     metadata = artifact.metadata
     payload = {
@@ -51,6 +52,8 @@ def stable_program_hash(
         else compiler_options,
         "builds": compiler_builds(),
     }
+    if math_fidelity is not None:
+        payload["math_fidelity"] = math_fidelity
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     return int(digest[:16], 16)
 
@@ -126,6 +129,7 @@ def _compile_prebuilt_module(
     target_arch,
     compiler_options,
     bindings,
+    math_fidelity=None,
     precision_policy=(),
     dst_gemm=None,
     full_fp32_k_tiles=None,
@@ -232,6 +236,7 @@ def _compile_prebuilt_module(
         num_pipe_global_semaphores=ttl_api._extract_pipe_global_semaphore_count(module),
         target_arch=target_arch,
         operation_name="tilelang",
+        math_fidelity=math_fidelity,
         verbose=verbose,
     )
 
@@ -240,6 +245,7 @@ def compile_ttl_module(
     artifact: TenstorrentTTLModuleNode,
     *,
     compiler_options=None,
+    math_fidelity: str | None = None,
     program_hash: int | None = None,
     verbose: bool = False,
 ):
@@ -254,12 +260,17 @@ def compile_ttl_module(
         raise ImportError(
             f"pinned TT-Lang {TTLANG_REVISION} is missing the private compiler ABI required by TileLang: " + ", ".join(missing)
         )
+    if math_fidelity is not None:
+        importlib.import_module("ttl.constants").validate_math_fidelity(math_fidelity)
+        if program_hash is not None:
+            raise ValueError("math_fidelity requires a configuration-derived program hash")
     if compiler_options is None:
         compiler_options = importlib.import_module("ttl.compiler_options").CompilerOptions()
     if program_hash is None:
         program_hash = stable_program_hash(
             artifact,
             compiler_options=compiler_options,
+            math_fidelity=math_fidelity,
         )
     with artifact.exclusive_mutation() as module:
         compiled = _compile_prebuilt_module(
@@ -269,6 +280,7 @@ def compile_ttl_module(
             grid=metadata.launch_grid,
             target_arch=metadata.target_arch,
             compiler_options=compiler_options,
+            math_fidelity=math_fidelity,
             precision_policy=metadata.precision_policy,
             dst_gemm=metadata.dst_gemm,
             full_fp32_k_tiles=metadata.full_fp32_k_tiles,

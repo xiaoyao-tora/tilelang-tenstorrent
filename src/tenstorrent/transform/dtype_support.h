@@ -17,7 +17,8 @@ namespace tvm::tl::tenstorrent {
 //
 //   storage / copy / passthrough : bfloat16, float32, si32, u32, u16
 //   integer compute              : si32, u32, u16 (add, sub, mul, broadcast)
-//   rejected downstream          : u8 (ComputeTarget.cpp:51-56),
+//   data movement only           : u8 (no compute passthrough)
+//   rejected downstream          :
 //                                  float16 (tt-metal has no FLOAT16 type),
 //                                  integer div/max/min/compare/unary/reduce/
 //                                  transpose/fill/matmul/typecast
@@ -53,7 +54,7 @@ inline bool IsSupportedStorageDType(DataType dtype) {
   if (dtype.is_int())
     return dtype.bits() == 32;
   if (dtype.is_uint())
-    return dtype.bits() == 32 || dtype.bits() == 16;
+    return dtype.bits() == 32 || dtype.bits() == 16 || dtype.bits() == 8;
   return false;
 }
 
@@ -109,9 +110,8 @@ inline std::string UnsupportedFloat16Message() {
 }
 
 inline std::string UnsupportedUInt8Message() {
-  return "Tenstorrent Device Lower does not support uint8: TT-Lang compute "
-         "passthrough accepts bf16, f16, f32, BFP, si32, u32 and u16 only "
-         "(ComputeTarget.cpp:51-56), so no uint8 tile can ever be consumed";
+  return "uint8 is supported only for pure data movement, not compute "
+         "passthrough or arithmetic";
 }
 
 inline std::string UnsupportedBFPTypeMessage() {
@@ -134,7 +134,7 @@ inline std::string DTypeRejectionReason(DataType dtype) {
 
 inline std::string UnsupportedStorageDTypeMessage(DataType dtype) {
   return "Tenstorrent Device Lower storage supports scalar bfloat16, float32, "
-         "int32, uint32 and uint16, got " +
+         "int32, uint32, uint16 and uint8 (movement only), got " +
          DTypeName(dtype) + ": " + DTypeRejectionReason(dtype);
 }
 
