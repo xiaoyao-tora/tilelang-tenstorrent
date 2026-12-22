@@ -69,7 +69,7 @@ def test_bf16_limit(monkeypatch):
         _lower(block_n=160)
 
 
-@pytest.mark.parametrize("mode", ["nonzero", "intermediate", "duplicate", "transpose", "multiple_updates", "pipelined"])
+@pytest.mark.parametrize("mode", ["nonzero", "intermediate", "duplicate", "transpose", "multiple_updates", "pipelined_transpose"])
 def test_invalid_lifetime(mode):
     @T.prim_func
     def invalid(a: T.Tensor((32, 64), "bfloat16"), b: T.Tensor((64, 32), "bfloat16"), out: T.Tensor((32, 32), "bfloat16")):
@@ -82,11 +82,11 @@ def test_invalid_lifetime(mode):
                 T.fill(c, 1)
             else:
                 T.clear(c)
-            if mode == "pipelined":
+            if mode == "pipelined_transpose":
                 for k in T.Pipelined(2, num_stages=2):
                     T.copy(a[:, k * 32 : k * 32 + 32], x)
                     T.copy(b[k * 32 : k * 32 + 32, :], y)
-                    T.gemm(x, y, c, clear_accum=False)
+                    T.gemm(x, y, c, clear_accum=False, transpose_B=True)
             else:
                 for k in T.serial(2):
                     T.copy(a[:, k * 32 : k * 32 + 32], x)
@@ -101,7 +101,7 @@ def test_invalid_lifetime(mode):
                 T.copy(c, out)
 
     target = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
-    with pytest.raises((ValueError, NotImplementedError), match="accumulat|materializ|T.clear|T.Pipelined|GEMM"):
+    with pytest.raises((ValueError, NotImplementedError), match="accumulat|materializ|T.clear|GEMM"):
         lower_tenstorrent_ir(tvm.IRModule({"main": invalid}), target)
 
 

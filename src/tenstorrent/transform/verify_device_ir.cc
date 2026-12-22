@@ -4132,13 +4132,21 @@ void VerifyDstReduction(const Stmt &body) {
             is_call(outer->seq[0], accumulator_init()) &&
             is_call(outer->seq[2], dfb_reserve()) &&
             is_call(outer->seq[3], accumulator_materialize()),
-        "tt.gemm_accumulation=dst requires one zero initialization, a serial "
+        "tt.gemm_accumulation=dst requires one zero initialization, a static "
         "K loop and one final output without intermediate consumers");
   const auto *loop = outer->seq[1].as<ForNode>();
-  Check(loop && loop->kind == ForKind::kSerial && loop->annotations.empty() &&
+  // Pipelining changes how the DMA slot feeds the two input FIFOs. TRISC
+  // still consumes one ordered pair per K iteration. The common verifier
+  // checks depth, policy, matching loop bounds and DFB capacity across slots.
+  Check(loop && loop->kind == ForKind::kSerial && !loop->thread_binding &&
+            (loop->annotations.empty() ||
+             (loop->annotations.size() == 2 &&
+              loop->annotations.count(kPipelineStagesAttr) &&
+              loop->annotations.count("tt.pipeline_wait_policy"))) &&
             as_const_int(loop->min) && as_const_int(loop->extent) &&
             *as_const_int(loop->extent) > 0,
-        "tt.gemm_accumulation=dst requires a positive static serial K loop");
+        "tt.gemm_accumulation=dst requires a positive static serial or "
+        "pipelined K loop");
   const auto *stage = loop->body.as<SeqStmtNode>();
   Check(stage && stage->seq.size() == 5 && is_call(stage->seq[0], dfb_wait()) &&
             is_call(stage->seq[1], dfb_wait()) &&

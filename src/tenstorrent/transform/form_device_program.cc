@@ -4809,9 +4809,6 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
     planner.EliminateDeadWrites();
     planner.FinalizeMulticore();
     if (planner.IsPipeline()) {
-      if (accumulation == "dst")
-        ThrowUnsupported(
-            "tt.gemm_accumulation=dst requires T.serial, not T.Pipelined");
       if (pipeline_extent &&
           (pipeline_extent != planner.PipelineExtent() ||
            pipeline_stages != planner.PipelineStages() ||

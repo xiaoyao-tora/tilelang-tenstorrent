@@ -1,4 +1,4 @@
-"""Prove and emit a complete, explicitly requested DST-resident GEMM."""
+"""Prove and emit a complete DST-resident GEMM."""
 
 from __future__ import annotations
 
@@ -34,23 +34,40 @@ class DstGemm:
 
 def analyze_dst_gemm(mod) -> DstGemm | None:
     strategy = str(mod.attrs.get("tt.gemm_accumulation", "default"))
-    if strategy == "default":
-        return None
-    if strategy != "dst":
+    if strategy not in ("default", "dst"):
         raise ValueError("tt.gemm_accumulation must be default or dst")
+    if strategy == "dst":
+        # Codegen can be invoked directly on a modified Device module.
+        transform.VerifyTenstorrentDeviceIR()(mod)
+    elif not mod.attrs.get("tt.accumulator_families"):
+        return None
 
-    # Codegen can be invoked directly on a modified Device module. Recheck the
-    # exact transaction shape and all per-Core resource and lifetime proofs.
-    transform.VerifyTenstorrentDeviceIR()(mod)
     func = next(f for f in mod.functions.values() if str(f.attrs["tt.kernel_slot"]) == "trisc")
-    aliases = resource_alias_prologue(func)
     body = func.body
     if isinstance(body, tirx.SBlockRealize) and str(body.block.name_hint) == "root":
         body = body.block.body
     items = body.seq if isinstance(body, tirx.SeqStmt) else [body]
     work = [stmt for stmt in items if not isinstance(stmt, tirx.Bind)]
-    if len(work) != 1 or not isinstance(work[0], tirx.SBlockRealize):
+    uniform = len(work) == 1 and isinstance(work[0], tirx.SBlockRealize)
+    if strategy == "default":
+        # A pipelined producer can feed an ordered, static full-K reduction
+        # without spilling partial sums into a loop-carried CB. Select this
+        # only for a hard FP32 requirement. Keep the original Device IR intact.
+        requirements = func.attrs.get("tt.compute_requirements")
+        if not uniform or requirements is None or str(requirements.matmul_full_fp32) != "required":
+            return None
+        reduction = work[0].block.body
+        if not isinstance(reduction, tirx.SeqStmt) or len(reduction.seq) != 4:
+            return None
+        loop = reduction.seq[1]
+        if not isinstance(loop, tirx.For) or "tt.pipeline_stages" not in loop.annotations:
+            return None
+        # Require the same proof of the transaction and per-Core lifetimes.
+        transform.VerifyTenstorrentDeviceIR()(mod.with_attr("tt.gemm_accumulation", "dst"))
+
+    if not uniform:
         raise ValueError("DST GEMM requires a single uniform TRISC reduction")
+    aliases = resource_alias_prologue(func)
     init, loop, reserve, store = work[0].block.body.seq
     wait0, wait1, update, release0, release1 = loop.body.seq
 
