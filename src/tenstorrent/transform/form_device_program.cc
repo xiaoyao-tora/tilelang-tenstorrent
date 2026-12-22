@@ -486,8 +486,32 @@ struct PipeEndpoint {
   int64_t transaction_count{1};
   Span span;
 };
-using TransferKeys =
-    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>, int64_t>;
+struct TransferKeys {
+  static constexpr int64_t kMaxRecords = 1024;
+  using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
+  std::map<Key, int64_t> transfer_ids;
+
+  // A symbolic group can yield multiple disjoint rectangles at one site.
+  // Reserve one contiguous range per rectangle, shared across Core planners
+  // and all occurrences of the same collective.
+  int64_t CollectiveBase(int64_t site, int64_t bx, int64_t by, int64_t ex,
+                         int64_t ey, __int128 record_count) {
+    int64_t &next = next_record_[site];
+    auto [it, inserted] = bases_.emplace(Key{site, bx, by, ex, ey}, next);
+    if (inserted) {
+      if (record_count > kMaxRecords - next)
+        ThrowUnsupported("communication family index exceeds the supported "
+                         "record domain for site " +
+                         std::to_string(site));
+      next += static_cast<int64_t>(record_count);
+    }
+    return it->second;
+  }
+
+private:
+  std::map<Key, int64_t> bases_;
+  std::map<int64_t, int64_t> next_record_;
+};
 
 struct AccumulatorLifetime {
   BufferRegion region;
@@ -2909,13 +2933,20 @@ private:
     int64_t occurrence = collective_occurrences_[site]++;
     int64_t group_size = (ex - bx) * (ey - by);
     int64_t local_rank = GroupRank(core_x_, core_y_, bx, by, ex);
+    const int64_t base = transfers_->CollectiveBase(
+        site, bx, by, ex, ey,
+        static_cast<__int128>(group_size) * (group_size - 1));
+    // Preserve source-major ordering while skipping each diagonal edge.
+    auto record = [&](int64_t src, int64_t dst) {
+      return base + src * (group_size - 1) + dst - (dst > src);
+    };
 
     for (int64_t dy = by; dy < ey; ++dy)
       for (int64_t dx = bx; dx < ex; ++dx) {
         int64_t destination_rank = GroupRank(dx, dy, bx, by, ex);
         if (destination_rank == local_rank)
           continue;
-        int64_t record_index = local_rank * group_size + destination_rank;
+        int64_t record_index = record(local_rank, destination_rank);
         PlanDirectEndpoint(
             true, source,
             DirectRecord(site, record_index, core_x_, core_y_, dx, dy),
@@ -2935,7 +2966,7 @@ private:
           Buffer temporary = MakeCollectiveTemporary(source, site, occurrence,
                                                      source_rank, call->span);
           BufferRegion temporary_region = BufferRegion::FullRegion(temporary);
-          int64_t record_index = source_rank * group_size + local_rank;
+          int64_t record_index = record(source_rank, local_rank);
           PlanDirectEndpoint(
               false, temporary_region,
               DirectRecord(site, record_index, sx, sy, core_x_, core_y_),
@@ -2974,15 +3005,18 @@ private:
     int64_t group_size = (ex - bx) * (ey - by);
     int64_t local_rank = GroupRank(core_x_, core_y_, bx, by, ex);
     const int64_t root_x = bx, root_y = by;
+    const int64_t gather_base = transfers_->CollectiveBase(
+        site, bx, by, ex, ey, 2 * static_cast<__int128>(group_size - 1));
+    const int64_t broadcast_base = gather_base + group_size - 1;
 
     if (local_rank != 0) {
-      PlanDirectEndpoint(
-          true, source,
-          DirectRecord(site, local_rank, core_x_, core_y_, root_x, root_y),
-          call->span);
+      PlanDirectEndpoint(true, source,
+                         DirectRecord(site, gather_base + local_rank - 1,
+                                      core_x_, core_y_, root_x, root_y),
+                         call->span);
       PlanDirectEndpoint(false, destination,
-                         DirectRecord(site, group_size + local_rank, root_x,
-                                      root_y, core_x_, core_y_),
+                         DirectRecord(site, broadcast_base + local_rank - 1,
+                                      root_x, root_y, core_x_, core_y_),
                          call->span);
       return;
     }
@@ -3003,10 +3037,10 @@ private:
         Buffer temporary = MakeCollectiveTemporary(source, site, occurrence,
                                                    source_rank, call->span);
         BufferRegion temporary_region = BufferRegion::FullRegion(temporary);
-        PlanDirectEndpoint(
-            false, temporary_region,
-            DirectRecord(site, source_rank, sx, sy, root_x, root_y),
-            call->span);
+        PlanDirectEndpoint(false, temporary_region,
+                           DirectRecord(site, gather_base + source_rank - 1, sx,
+                                        sy, root_x, root_y),
+                           call->span);
         int64_t input = Read(temporary, "trisc");
         Wait(ComputeStatements(), input, call->span);
         ComputeStatements()->push_back(MakeCollectiveLocalCall(
@@ -3020,7 +3054,8 @@ private:
         if (destination_rank == 0)
           continue;
         PlanDirectEndpoint(true, destination,
-                           DirectRecord(site, group_size + destination_rank,
+                           DirectRecord(site,
+                                        broadcast_base + destination_rank - 1,
                                         root_x, root_y, dx, dy),
                            call->span);
       }
@@ -3214,10 +3249,10 @@ private:
       for (int64_t y = by; y < ey; ++y) {
         auto key = std::make_tuple(record[0]->value, record[1]->value,
                                    occurrence, x, y);
-        auto found = transfers_->find(key);
         int64_t site = record[0]->value, record_index = record[1]->value;
         if (site < 0 || site >= 128 || record_index < 0 ||
-            record_index >= 1024 || occurrence < 0 || occurrence >= 1024)
+            record_index >= TransferKeys::kMaxRecords || occurrence < 0 ||
+            occurrence >= 1024)
           ThrowUnsupported("communication family index exceeds the supported "
                            "site/record/occurrence domain: site=" +
                            std::to_string(site) +
@@ -3226,16 +3261,18 @@ private:
         int64_t destination_rank = x * grid_y_ + y;
         int64_t grid_size = grid_x_ * grid_y_;
         __int128 identity =
-            ((static_cast<__int128>(site) * 1024 + record_index) * 1024 +
+            ((static_cast<__int128>(site) * TransferKeys::kMaxRecords +
+              record_index) *
+                 1024 +
              occurrence) *
                 grid_size +
             destination_rank;
         if (identity < 0 || identity > std::numeric_limits<int64_t>::max())
           ThrowUnsupported("communication transfer identity exceeds int64");
         int64_t transfer = static_cast<int64_t>(identity);
-        if (found != transfers_->end() && found->second != transfer)
+        auto [it, inserted] = transfers_->transfer_ids.emplace(key, transfer);
+        if (!inserted && it->second != transfer)
           ThrowMalformed("communication transfer identity is not stable");
-        (*transfers_)[key] = transfer;
         endpoints_.push_back(
             {transfer, occurrence, record, x, y, id, send, false, 1, span});
       }
@@ -3471,9 +3508,15 @@ public:
                call->op.same_as(tenstorrent::accumulator_materialize())) {
       if (call->op.same_as(tenstorrent::accumulator_materialize()))
         shift(1);
-    } else if (call->op.same_as(tenstorrent::gemm_update())) {
+    } else if (call->op.same_as(tenstorrent::gemm_update()) ||
+               call->op.same_as(tenstorrent::dfb_local_copy()) ||
+               call->op.same_as(tenstorrent::dfb_gather_copy())) {
       shift(0);
       shift(1);
+    } else if (call->op.same_as(tenstorrent::dfb_collective_reduce())) {
+      shift(0);
+      shift(1);
+      shift(2);
     } else if (call->op.same_as(tenstorrent::dfb_compute())) {
       for (size_t index = 0; index < args.size(); ++index)
         shift(index);
