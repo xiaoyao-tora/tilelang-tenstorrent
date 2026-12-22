@@ -14,6 +14,7 @@ from typing import Any
 from tilelang import tvm
 
 from ..contracts import PrecisionPolicy, TTLANG_REFERENCE_COMMIT
+from .dst import DstGemm, analyze_dst_gemm
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,7 @@ class TTLModuleMetadata:
     dependency_revisions: tuple[tuple[str, str], ...]
     source_map_summary: tuple[tuple[str, str, int, int], ...]
     build_digest: str
+    dst_gemm: DstGemm | None = None
 
 
 def _static_int(value: Any, name: str) -> int:
@@ -103,6 +105,7 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
         dependency_revisions=(("tt-lang", TTLANG_REFERENCE_COMMIT),),
         source_map_summary=tuple(sorted(source_map)),
         build_digest=build_digest,
+        dst_gemm=analyze_dst_gemm(device_mod),
     )
 
 
@@ -115,6 +118,8 @@ def _codegen_build_digest() -> str:
         "artifact.py",
         "attributes.py",
         "bindings.py",
+        "dst.py",
+        "verify_dst.py",
         "expression.py",
         "function.py",
         "module.py",

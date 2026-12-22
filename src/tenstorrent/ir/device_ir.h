@@ -41,6 +41,7 @@ constexpr const char *kComputeRequirementsAttr = "tt.compute_requirements";
 constexpr const char *kDFBTableAttr = "tt.dfb_table";
 constexpr const char *kDFBFamiliesAttr = "tt.dfb_families";
 constexpr const char *kDFBStorageGroupsAttr = "tt.dfb_storage_groups";
+constexpr const char *kGemmAccumulationAttr = "tt.gemm_accumulation";
 constexpr const char *kAccumulatorFamiliesAttr = "tt.accumulator_families";
 constexpr const char *kComputeValueFamiliesAttr = "tt.compute_value_families";
 constexpr const char *kTransportFamiliesAttr = "tt.transport_families";

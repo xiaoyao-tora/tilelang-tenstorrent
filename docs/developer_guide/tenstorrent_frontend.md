@@ -48,22 +48,54 @@ Ambiguous aliases, conditional lifetimes, intermediate materialization,
 ordinary overwrites, and unsupported dtype combinations are diagnosed.
 An unrelated FP32 temporary does not create a GEMM precision requirement.
 
-Frontend acceptance is distinct from Device Lower support. Device TIR does
-not yet represent a fragment's complete DST lifetime, so lowering a verified
-fragment GEMM reports that limitation explicitly. It does not silently turn
-the fragment into a lower-precision DFB. The existing shared-output GEMM path
-remains available, including the BF16/BF16/BF16 bring-up path, with precision
-requirements checked against the actual operand and output storage types.
+## DST-resident GEMM
+
+The default `tt.gemm_accumulation` value is `"default"`. Select `"dst"` to
+require one destination register acquisition across all serial K stages.
+This option works with either `tt.dm_schedule` setting. The SUMMA factory
+exposes both options.
+
+```python
+from examples.tenstorrent.summa import make_summa
+
+kernel = make_summa(
+    core_m=4, core_n=4, k_stages=4,
+    block_m=64, block_n=64, block_k=64,
+    input_dtype="bfloat16", accum_dtype="float32",
+    dm_schedule="row_col", gemm_accumulation="dst",
+)
+```
+
+In a custom `@T.prim_func`, set `T.func_attr({"tt.gemm_accumulation": "dst"})`.
+Use a full rank-2 fragment. Call `T.clear` before a static, positive
+`T.serial` loop. Supply two DFB panels and issue one
+`T.gemm(a, b, acc, clear_accum=False)` per iteration. After the loop,
+copy the complete result to a disjoint output block on each core.
+Intermediate consumers, fused epilogues, transposes, Split-K, dynamic
+shapes and `T.Pipelined` are unsupported.
+
+On Wormhole B0 and Blackhole the output block needs
+`(block_m // 32) * (block_n // 32)` slots in double-buffered DST.
+Each tile is 32 × 32. BF16 accumulation allows eight output tiles.
+FP32 accumulation allows four, including when the final output is BF16.
+The K panel width determines the inner tile loop and does not consume
+additional output slots.
+
+The Device verifier checks the lifetime and output ownership. TileLang emits
+one TTL DST section and checks the resulting TTKernel operations before
+EmitC conversion. The check covers destination precision, the full K
+iteration space, per-stage panel synchronization, and packing every output
+slot exactly once. A failed proof stops compilation. The generic path still
+rejects fragment GEMMs that require full-K FP32 accumulation.
+
+FP32 destination precision applies to accumulation. The hardware can reduce
+the precision of FP32 operands before multiplication. See the
+[Wormhole results](../../benchmark/tenstorrent/summa_dst.md) for the
+operand probe, accuracy and device-cycle measurements.
 
 ## Validation boundary
 
-Hardware-independent tests cover frontend construction, semantic capture,
-metadata preservation, fragment contract validation, Device IR verification,
-and logical interpretation of communication combined with Tiles broadcast.
-The logical interpreter is not a TT-Lang or hardware simulator.
-
-TTL code generation and TTNN execution are still unimplemented. These tests
-therefore do not establish generated TTL validity, physical DST scheduling,
-or device numerical accuracy. Tensor-backed DFBs and cross-device topology
-remain deferred. No user-visible transfer token, DFB lifecycle method,
-processor role, or physical DST configuration is introduced.
+Hardware-independent tests check the frontend, Device IR, initial TTL
+and TTKernel schedule on both targets. The opt-in tests under
+`testing/python/tenstorrent/hardware` run the generated kernels with TTNN.
+Blackhole silicon validation remains pending.

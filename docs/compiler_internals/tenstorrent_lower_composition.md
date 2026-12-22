@@ -40,14 +40,43 @@ verifier 独立检查池形状/dtype/归属、容量、copy completion、最后�
 保存的旧值和 identity 链仍借用原 DFB，不能在最后的传递消费者读取前释放。
 诊断包含当前 PrimFunc、operation/resource ID，并在可用时附带源位置。
 
-source-inclusive SUMMA 的 source panel 将完整 Tensor-load/send transaction 放在
+默认的 `endpoint` 策略下，source-inclusive SUMMA 的 source panel 将完整 Tensor-load/send transaction 放在
 BRISC；NCRISC 只发布 loopback/remote receive generation。其余输入保留窗口预取，
 避免接收端读取尚未发布的数据。
 
-共享 BRISC 保留一个完整 grid core-work 和原 structured stage loop。A、B source
+该策略的共享 BRISC 保留一个完整 grid core-work 和原 structured stage loop。A、B source
 transaction 分别形成 `x == 0` 与 `y == 0` 的 stream-work；两个 domain 可以在
 `(0, 0)` 重叠，因为它们属于不同 DFB 连通分量并保持共同无环次序。非通信稀疏分量
 不使用该转换。
+
+### 按行、列分配搬运线程
+
+在 Tenstorrent `@T.prim_func` 的函数体开头设置
+`T.func_attr({"tt.dm_schedule": "row_col"})`，或从示例创建
+`make_summa(accum_dtype="bfloat16", dm_schedule="row_col")`。省略属性时使用 `endpoint`。
+
+| SUMMA 工作 | `endpoint` | `row_col` |
+| --- | --- | --- |
+| A 行广播 | BRISC 加载和发送，NCRISC 接收 | NCRISC 加载、发送和接收 |
+| B 列广播 | BRISC 加载和发送，NCRISC 接收 | BRISC 加载、发送和接收 |
+| C 写回 | NCRISC | BRISC |
+
+`row_col` 识别目的范围包含源核、覆盖至少两个核的单行或单列广播，源面板须来自
+尚未消费的 tensor load。其他拓扑沿用端点分工。这个函数级策略把所有 tensor 写回
+放在 BRISC，要求输入与输出分开。TRISC 仍根据两路面板的就绪情况执行原来的 GEMM。
+
+对紧跟 Tensor 面板加载的原地广播，若源核位于行或列的一端，且当前使用普通串行循环或直线代码，
+planner 从物理目的区间中去掉源核。源核的 DM 将 Tensor 读到预留的 DFB 写槽，
+等读取完成，从同一个写指针发送到远端，等发送完成后发布给本核 TRISC。
+远端核继续按接收、发布和计算的顺序使用同一个逻辑面板。源码中的目的范围仍包含源核。
+
+中间源核、分开的发送和接收面板等情形沿用回环路径。
+在这条路径上，源核先为本地接收流预留 DFB 并提交接收，再发出暂存面板，最后等待收发完成。
+发送暂存区和接收区各有独立的 DFB 事务。verifier 将每个目的核的接收提交、
+源核的发送和接收完成加入事务依赖图，与每个 slot 的执行顺序一同检查环路。
+TTL emitter 将发送放在接收的 PipeNet 区域内，使接收 handle 在发送之后仍可用于等待。
+编译回归覆盖 2×2、矩形、单行和单列网格，并将三个 slot 都翻译到 C++。
+实机用例与设备计时见 [Wormhole B0 SUMMA 测试记录](../../testing/python/tenstorrent/hardware/README.md#summa-data-movement-schedules)。
 
 Core proof 和 Device body commit 共享同一份包含 `tt.core_x()`/`tt.core_y()` 的符号
 statement template。proof evaluator 为当前 Core 临时代入坐标以解析分支、端点和 bounds；

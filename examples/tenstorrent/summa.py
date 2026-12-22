@@ -1,7 +1,7 @@
 """Construct frontend IR for SUMMA using collective broadcast syntax.
 
 ``T.comm.broadcast`` constructs initial TIRX containing ``tl.tt.transfer``.
-Executable TTL lowering and device execution are not implemented by this example.
+Run the opt-in multicore SUMMA hardware test to compile and execute the returned PrimFunc.
 
 The frontend captures the following contract for subsequent lowering:
 
@@ -9,13 +9,10 @@ The frontend captures the following contract for subsequent lowering:
 * ``dst_cores`` as one Core coordinate selects a point-to-point contract.
 * ``dst_cores`` as ``CoreRange`` selects a collective contract. A singleton
   ``CoreRange`` remains collective and is not rewritten as point-to-point.
-* The collective destination range includes the source. Lowering keeps the
-  source payload in a private send generation and delivers the multicast into
-  the same logical compute buffer on every Core.
-* The same symbolic shared buffer may appear as ``src`` and ``dst`` because it
-  denotes a different Core-local instance on every Core. Source-inclusive
-  delivery creates a new local generation instead of sharing one transaction
-  between the send and compute consumers.
+* The logical destination range includes the source. The default endpoint
+  schedule delivers its panel via loopback. On eligible row/column broadcasts
+  the source forwards the locally loaded block before publishing it to TRISC.
+* The same symbolic shared buffer names a separate L1 instance on each core.
 * The statement is logically synchronous. Transfer handles, waits, DFB
   lifecycle operations, Pipe records, and physical NoC details are generated
   by the backend.
@@ -44,11 +41,17 @@ def make_summa(
     input_dtype: str = "bfloat16",
     accum_dtype: str = "float32",
     output_dtype: str | None = None,
+    *,
+    dm_schedule: str = "endpoint",
+    gemm_accumulation: str = "default",
 ):
     """Return a fixed-source SUMMA PrimFunc using ``T.comm.broadcast``.
 
     Each Core owns one output block. Column zero loads and broadcasts one A
     panel per row; row zero loads and broadcasts one B panel per column.
+    With dm_schedule="row_col", NCRISC owns the row broadcast and BRISC
+    owns the column broadcast and the output writeback.
+    Set gemm_accumulation="dst" to require a single DST section across K.
     """
 
     for name, value in (
@@ -68,7 +71,9 @@ def make_summa(
         if block % _DFB_TILE:
             raise ValueError(f"{name} must be a multiple of {_DFB_TILE}; tail blocks are not supported")
     accumulator_tiles = (block_m // _DFB_TILE) * (block_n // _DFB_TILE)
-    if accumulator_tiles > _MAX_MVP_ACCUMULATOR_TILES:
+    if gemm_accumulation not in ("default", "dst"):
+        raise ValueError("tt.gemm_accumulation must be default or dst")
+    if gemm_accumulation == "default" and accumulator_tiles > _MAX_MVP_ACCUMULATOR_TILES:
         raise ValueError(
             "SUMMA MVP supports at most "
             f"{_MAX_MVP_ACCUMULATOR_TILES} accumulator tiles, got "
@@ -118,14 +123,14 @@ def make_summa(
                 k_begin = stage * block_k
 
                 # A: the leftmost Core loads and broadcasts along its complete
-                # row, including loopback delivery to the source.
+                # row, including the source as a logical consumer.
                 if core_x == 0:
                     T.copy(A[row_begin : row_begin + block_m, k_begin : k_begin + block_k], a_panel)
                 if core_n > 1:
                     T.comm.broadcast(src=a_panel, dst=a_panel, src_core=(0, core_y), dst_cores=T.comm.CoreRange(begin=(0, core_y), end=(core_n, core_y + 1)))
 
                 # B: the topmost Core loads and broadcasts along its complete
-                # column, including loopback delivery to the source.
+                # column, including the source as a logical consumer.
                 if core_y == 0:
                     T.copy(B[k_begin : k_begin + block_k, col_begin : col_begin + block_n], b_panel)
                 if core_m > 1:
@@ -135,7 +140,9 @@ def make_summa(
 
             T.copy(c_local, C[row_begin : row_begin + block_m, col_begin : col_begin + block_n])
 
-    return summa
+    if dm_schedule != "endpoint":
+        summa = summa.with_attr("tt.dm_schedule", dm_schedule)
+    return summa if gemm_accumulation == "default" else summa.with_attr("tt.gemm_accumulation", gemm_accumulation)
 
 
 def make_summa_2x2(

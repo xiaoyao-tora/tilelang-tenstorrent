@@ -10,6 +10,7 @@ from importlib import metadata as package_metadata
 from .contracts import PrecisionPolicy, destination_width_enabled
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
+from .ttl_codegen.verify_dst import bind_dst_gemm, verify_dst_gemm
 
 
 _REQUIRED_TTL_API = (
@@ -58,6 +59,7 @@ def _compile_prebuilt_module(
     target_arch,
     compiler_options,
     precision_policy=(),
+    dst_gemm=None,
     program_hash=None,
     verbose=False,
 ):
@@ -69,12 +71,22 @@ def _compile_prebuilt_module(
     unknown_policies = full_fp32_policies - {"required", "forbidden", "allowed"}
     if unknown_policies:
         raise ValueError("invalid matmul_full_fp32 policy: " + ", ".join(sorted(unknown_policies)))
-    if "required" in full_fp32_policies:
+    if dst_gemm is not None:
+        expected = PrecisionPolicy(
+            dst_gemm.symbol,
+            "bits32_required" if dst_gemm.fp32 else "bits16_required",
+            "required" if dst_gemm.fp32 else "forbidden",
+        )
+        if precision_policy != (expected,):
+            raise ValueError("DST GEMM requires a matching hard destination and full-K precision policy")
+    elif "required" in full_fp32_policies:
         raise NotImplementedError(
             "matmul_full_fp32=required needs a TT-Lang hard-require API and "
             "resolved-schedule query; the current boolean is only a preference"
         )
     matmul_full_fp32 = False if "forbidden" in full_fp32_policies else compiler_options.matmul_full_fp32
+    if dst_gemm is not None:
+        matmul_full_fp32 = dst_gemm.fp32
 
     options = {
         "lower-to-emitc": False,
@@ -98,16 +110,33 @@ def _compile_prebuilt_module(
         "specialize-cores": compiler_options.specialize_cores,
     }
     option_string = " ".join(f"{name}={str(value).lower() if isinstance(value, bool) else value}" for name, value in options.items())
-    manager = ttl_api.PassManager.parse(
-        # The pinned LLVM form-expressions rewrite indexes duplicate operands
-        # incorrectly. EmitC translation also accepts the unformed operations.
-        f"builtin.module(ttl-to-ttkernel-pipeline{{{option_string}}},lower-affine,convert-ttkernel-to-emitc,canonicalize)",
-        context=module.context,
-    )
-    manager.enable_verifier(True)
-    with module.context.attach_diagnostic_handler(ttl_api._forward_mlir_warning):
-        manager.run(module.operation)
-    module.operation.verify()
+
+    def run(pipeline):
+        manager = ttl_api.PassManager.parse(f"builtin.module({pipeline})", context=module.context)
+        manager.enable_verifier(True)
+        with module.context.attach_diagnostic_handler(ttl_api._forward_mlir_warning):
+            manager.run(module.operation)
+        module.operation.verify()
+
+    # The pinned LLVM form-expressions rewrite indexes duplicate operands
+    # incorrectly. EmitC translation also accepts the unformed operations.
+    lower = f"ttl-to-ttkernel-pipeline{{{option_string}}},lower-affine"
+    emit = "convert-ttkernel-to-emitc,canonicalize"
+    if dst_gemm is None:
+        run(f"{lower},{emit}")
+    else:
+        # Split the expanded pass list at the last point where ttl.bind_cb
+        # still exists. Let the pinned compiler resolve all pass options.
+        expanded = str(ttl_api.PassManager.parse(f"builtin.module({lower})", context=module.context))
+        passes = expanded.removeprefix("builtin.module(").removesuffix(")")
+        boundary = passes.find(",convert-ttl-to-ttkernel{")
+        if boundary < 0 or "ttl-finalize-dfb-indices" not in passes[:boundary]:
+            raise RuntimeError("TT-Lang pipeline is missing the DST GEMM allocation boundary")
+        run(passes[:boundary])
+        bound_gemm = bind_dst_gemm(module, dst_gemm)
+        run(passes[boundary + 1 :])
+        verify_dst_gemm(ttl_api, module, bound_gemm)
+        run(emit)
 
     compute_kernels = [name for name, thread_type in ttl_api.get_ttkernel_names(module) if thread_type == "compute"]
     for policy in precision_policy:
@@ -152,7 +181,7 @@ def compile_ttl_module(
 ):
     if not isinstance(artifact, TenstorrentTTLModuleNode):
         raise TypeError(f"TT-Lang adapter requires TenstorrentTTLModuleNode, got {type(artifact).__name__}")
-    if any(policy == "required" for _, _, policy in artifact.metadata.precision_policy):
+    if artifact.metadata.dst_gemm is None and any(policy == "required" for _, _, policy in artifact.metadata.precision_policy):
         raise NotImplementedError(
             "matmul_full_fp32=required needs a TT-Lang hard-require API and "
             "resolved-schedule query; the current boolean is only a preference"
@@ -181,6 +210,7 @@ def compile_ttl_module(
             target_arch=metadata.target_arch,
             compiler_options=compiler_options,
             precision_policy=metadata.precision_policy,
+            dst_gemm=metadata.dst_gemm,
             program_hash=program_hash,
             verbose=verbose,
         )
