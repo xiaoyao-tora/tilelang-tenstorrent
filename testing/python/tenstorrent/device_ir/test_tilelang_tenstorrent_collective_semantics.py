@@ -1,10 +1,14 @@
 """Device verification of the contributions in each collective result."""
 
+import inspect
+
 import pytest
 from tilelang import tvm
+from tilelang.tenstorrent import device_ir as D
 from tilelang.tenstorrent import language as T, lower_tenstorrent_ir, transform
 from tvm import tirx
 
+from testing.python.tenstorrent._support.reference import _calls
 from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_shared_grid_v04 import (
     all_gather,
     all_reduce,
@@ -41,7 +45,7 @@ def _rewrite(mod, op, edit):
     return modified
 
 
-def _group_program(nx, ny, *, reduce=False):
+def _group_program(nx, ny, *, reduce=False, op="sum"):
     width = 32 if reduce else 32 * nx * ny
     rows = 32 * nx * ny
 
@@ -54,7 +58,7 @@ def _group_program(nx, ny, *, reduce=False):
                 row = (y * nx + x) * 32
                 T.copy(A[i, row : row + 32, 0:32], src)
                 if reduce:
-                    T.comm.all_reduce(src=src, dst=dst, group=T.comm.CoreRange((0, 0), (nx, ny)))
+                    T.comm.all_reduce(src=src, dst=dst, group=T.comm.CoreRange((0, 0), (nx, ny)), op=op)
                 elif ny == 1:
                     T.comm.all_gather(src=src, dst=dst, group=T.comm.CoreRange((0, y), (nx, y + 1)), axis=1)
                 else:
@@ -154,16 +158,64 @@ def test_singleton_gather_has_no_remote_rank():
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
-@pytest.mark.parametrize("program,step", [(all_reduce, 0), (_group_program(2, 2, reduce=True), 2)])
-def test_each_reduction_step_matches_the_declared_operator(arch, program, step):
+@pytest.mark.parametrize("declared,actual", [("sum", "max"), ("max", "min"), ("min", "sum")])
+@pytest.mark.parametrize("ny,step", [(1, 0), (2, 0), (2, 1), (2, 2)])
+def test_each_reduction_step_matches_the_declared_operator(arch, declared, actual, ny, step):
+    mod = _lower(_group_program(2, ny, reduce=True, op=declared), arch)
+    assert all(f.prototype.parameter.value == declared for f in mod.attrs["tt.transport_families"])
+
     def edit(args, _):
         nonlocal step
+        assert args[3].value == declared
         step -= 1
         if step != -1:
             return False
-        args[3] = tirx.StringImm("max")
+        args[3] = tirx.StringImm(actual)
         return True
 
-    malformed = _rewrite(_lower(program, arch), "tl.tt.dfb_collective_reduce", edit)
-    with pytest.raises(ValueError, match="all_reduce reduction"):
+    malformed = _rewrite(mod, "tl.tt.dfb_collective_reduce", edit)
+    with pytest.raises(ValueError, match="all_reduce reduction disagrees"):
         transform.VerifyTenstorrentDeviceIR()(malformed)
+
+
+def test_unknown_reduction_is_invalid_even_when_the_body_agrees():
+    def edit(args, _):
+        args[3] = tirx.StringImm("prod")
+        return True
+
+    mod = _rewrite(_lower(all_reduce), "tl.tt.dfb_collective_reduce", edit)
+    families = []
+    for family in mod.attrs["tt.transport_families"]:
+        fields = {
+            name: getattr(family.prototype, name) for name in inspect.signature(D.PipeDescriptor.__init__).parameters if name != "self"
+        }
+        fields["parameter"] = tirx.StringImm("prod")
+        families.append(D.DeviceIRDescriptorFamily(D.PipeDescriptor(**fields), family.positions, family.fields, family.source_parts))
+    with pytest.raises(ValueError, match="transport all_reduce .*reduction"):
+        transform.VerifyTenstorrentDeviceIR()(mod.with_attr("tt.transport_families", families))
+
+
+@pytest.mark.parametrize("role", ["local", "received", "sent"])
+@pytest.mark.parametrize("change", [{"element_dtype": "int32"}, {"element_dtype": "bfloat16"}, {"block_shape_in_tiles": (1, 2)}])
+def test_all_reduce_payloads_must_preserve_dtype_and_shape(role, change):
+    mod = _lower(all_reduce)
+    # Select the logical stream by its role, independent of storage-group IDs.
+    compute = next(f for f in mod.functions.values() if f.attrs["tt.kernel_slot"] == "trisc")
+    root = list(_calls(compute.body, core=(0, 0)))
+    if role == "sent":
+        records = D.expand_current_device_tables(mod).attrs["tt.transport_table"]
+        stream = next(r.payload_dfb_id for r in records if int(r.src_coord.x) == 1)
+    elif role == "received":
+        stream = next(c.args[1] for c in root if c.op.name == "tl.tt.dfb_collective_reduce")
+    else:
+        stream = next(c.args[0] for c in root if c.op.name == "tl.tt.dfb_local_copy")
+
+    groups = list(mod.attrs["tt.dfb_storage_groups"])
+    fields = {
+        name: getattr(groups[int(stream)], name)
+        for name in inspect.signature(D.DFBStorageGroupDescriptor.__init__).parameters
+        if name != "self"
+    }
+    groups[int(stream)] = D.DFBStorageGroupDescriptor(**(fields | change))
+    with pytest.raises(ValueError, match="all_reduce requires matching rank-2 BF16 or FP32 payloads"):
+        transform.VerifyTenstorrentDeviceIR()(mod.with_attr("tt.dfb_storage_groups", groups))

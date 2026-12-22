@@ -103,6 +103,13 @@ def lower_capability(
     inputs), or ``accumulator``. GEMM accumulator queries use the last as the
     output kind and describe its final materialization with ``output_dtype``.
 
+    AllReduce preserves rank-2 BF16 or FP32 input shape and dtype. The root
+    starts from its own contribution and folds the remaining members in
+    x-fastest rank order. There is no separate accumulation dtype. The
+    numerical reference covers finite values with representable intermediate
+    results. Device rounding, NaN propagation and signed-zero tie breaking
+    are outside this Lower query.
+
     Supported queries still require frontend/dataflow/resource verification.
     ``legalizable`` denotes implemented control-flow normalization;
     ``deferred`` denotes a known form that cannot yet become Device IR. Neither
@@ -212,6 +219,8 @@ def lower_capability(
         return reject("Communication Lower requires multicore shared DFB payloads")
     if operation in communication and input_dtype != output_dtype:
         return reject("Communication Lower preserves the public payload dtype")
+    if operation in ("all_gather", "all_reduce") and rank != 2:
+        return reject("Collectives require rank-2 payloads")
     if operation == "all_reduce" and reduction_kind not in ("sum", "max", "min"):
         return reject("all_reduce supports sum/max/min")
     if control_flow not in ("straight_line", "static_loop", "static_branch", "pure_value_branch", "dynamic_loop", "dynamic_branch"):

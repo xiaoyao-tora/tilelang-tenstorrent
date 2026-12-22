@@ -4223,6 +4223,19 @@ private:
   std::set<std::vector<int64_t>> tiles_;
 };
 
+// The direct fold combines corresponding elements without changing either
+// public geometry or precision. DFB storage alone also permits integer tiles.
+void VerifyAllReducePayload(const DFBDescriptor &input,
+                            const DFBDescriptor &output) {
+  Check(SupportedComputeDType(input->element_dtype) &&
+            input->element_dtype == output->element_dtype &&
+            input->block_shape_in_tiles.size() == 2 &&
+            ffi::StructuralEqual()(input->tile_shape, output->tile_shape) &&
+            ffi::StructuralEqual()(input->block_shape_in_tiles,
+                                   output->block_shape_in_tiles),
+        "all_reduce requires matching rank-2 BF16 or FP32 payloads");
+}
+
 void VerifyGatherSlice(const Call &call, const DFBDescriptor &input,
                        const DFBDescriptor &output, int64_t rank,
                        int64_t group_size, const PipeDescriptor &transport) {
@@ -4522,7 +4535,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
     } else if (transport->kind == "all_reduce") {
       const auto *reduction = transport->parameter.as<StringImmNode>();
       Check(transport->algorithm == "root0_left_fold_broadcast" && reduction &&
-                reduction->value == "sum",
+                (reduction->value == "sum" || reduction->value == "max" ||
+                 reduction->value == "min"),
             "transport all_reduce has an invalid contract, algorithm or "
             "reduction");
     } else {
@@ -5496,6 +5510,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                         dfb_table.at(transport->second->payload_dfb_id)
                             ->storage_format,
                     "Pipe record payload storage_format mismatch");
+              if (!record_wait && transport->second->kind == "all_reduce")
+                VerifyAllReducePayload(
+                    dfb_table.at(id(call, 2)),
+                    dfb_table.at(transport->second->payload_dfb_id));
               CoreCoord source = transport->second->src_coord;
               if (record_send) {
                 Check(source->x == x && source->y == y,
@@ -5551,6 +5569,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                   "local communication operation has the wrong semantic kind");
             auto network = call->annotations.Get("tt.communication_pipe_net");
             int64_t epoch = Downcast<Integer>(occurrence.value())->value;
+            if (local_copy || local_reduce)
+              VerifyAllReducePayload(
+                  dfb_table.at(id(call, local_reduce ? 1 : 0)),
+                  dfb_table.at(id(call, local_reduce ? 2 : 1)));
             if (!network.has_value()) {
               // Singletons have no transport record. Their only contribution
               // is a local copy, or rank zero of a one-member gather.
