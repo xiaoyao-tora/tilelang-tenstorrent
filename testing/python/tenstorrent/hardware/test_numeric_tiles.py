@@ -43,21 +43,24 @@ def test_numeric_tiles(ttnn_module, tt_device, tt_arch, dtype, preallocated):
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("fmt", ["uint8", "bfp_bf4", "bfp_bf8"])
-def test_storage_transfer(ttnn_module, tt_device, tt_arch, fmt):
+@pytest.mark.parametrize(
+    "fmt,raw_copy",
+    [("uint8", True), ("bfp_bf4", False), ("bfp_bf8", False), ("bfp_bf4", True), ("bfp_bf8", True)],
+)
+def test_storage_transfer(ttnn_module, tt_device, tt_arch, fmt, raw_copy):
     ttnn = ttnn_module
     if fmt == "uint8":
         program = storage_program(fmt)
         x = torch.arange(1024).reshape(32, 32).to(torch.uint8)
         dtype = ttnn.uint8
     else:
-        program = unpack_program(fmt)
+        program = physical_program((32, 32), copy=True, fmt=fmt) if raw_copy else unpack_program(fmt)
         x = torch.linspace(-4, 4, 4096).reshape(64, 64)
         dtype = ttnn.bfloat4_b if fmt == "bfp_bf4" else ttnn.bfloat8_b
     source = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=tt_device)
     expected = from_device(ttnn, source).float()
     result = compile_kernel(program, tt_arch)(source)
-    assert result.dtype == (ttnn.uint8 if fmt == "uint8" else ttnn.float32)
+    assert result.dtype == (source.dtype if raw_copy else ttnn.float32)
     assert torch.equal(from_device(ttnn, result).float(), expected)
 
 

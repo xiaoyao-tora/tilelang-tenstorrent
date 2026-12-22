@@ -2681,6 +2681,38 @@ private:
                        {Integer(id), Integer(output_id)}, call->span));
   }
 
+  // The writer can consume an unchanged BFP load without unpacking it.
+  // Count uses across the entire kernel, including later readers and other
+  // branches. A shared consumer still requires an immutable export snapshot.
+  bool CanForwardBFP(const TTBufferMetadata &src,
+                     const TTBufferMetadata &dst) const {
+    if (src->storage_format.empty() ||
+        src->storage_format != dst->storage_format)
+      return false;
+    const Var &data = src->buffer->data;
+    auto current = current_.find(data);
+    if (current == current_.end() ||
+        !tensor_load_args_.count(current->second) ||
+        !resources_[current->second].consumer.empty())
+      return false;
+    int exports = 0;
+    bool shared_use = false;
+    VisitDeviceCalls(frontend_->body, [&](const Call &call) {
+      if (call->op.same_as(Copy::Get())) {
+        Copy copy = Downcast<Copy>(ParseOperator(call));
+        if (copy->src->data.same_as(data))
+          ++exports;
+        return;
+      }
+      // Legalized compute and communication pass explicit BufferRegions.
+      PostOrderVisit(call, [&](const ffi::ObjectRef &node) {
+        if (const auto *load = node.as<BufferLoadNode>())
+          shared_use |= load->buffer->data.same_as(data);
+      });
+    });
+    return exports == 1 && !shared_use;
+  }
+
   void PlanCopy(const Copy &copy, const Call &call) {
     BufferRegion source(copy->src, copy->src_range);
     BufferRegion destination(copy->dst, copy->dst_range);
@@ -2754,7 +2786,8 @@ private:
       // remains immutable until the writer completes the export.
       if (copy->src->dtype == DataType::UInt(8) ||
           !SupportsElementwiseTile(src->tile_shape) ||
-          (!IsDefaultTile(src->tile_shape) && !src->storage_format.empty())) {
+          (!IsDefaultTile(src->tile_shape) && !src->storage_format.empty()) ||
+          CanForwardBFP(src, dst)) {
         int64_t input = Read(copy->src, "brisc");
         if (!tensor_load_args_.count(input))
           ThrowUnsupported(

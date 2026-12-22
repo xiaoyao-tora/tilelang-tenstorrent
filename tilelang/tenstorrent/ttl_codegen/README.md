@@ -209,7 +209,10 @@ underlying TT-Metal implementation.
 
 UINT8 supports Tensor to shared DFB to Tensor transfer. The writer consumes
 the loaded DFB directly. Compute passthrough and UINT8 arithmetic are rejected.
-A BFP input keeps its logical BF16 interpretation unless the expression
+A same-format BFP4_B or BFP8_B transfer also bypasses compute when a
+single export is the only consumer of the loaded shared buffer. Other
+readers still require an independent export snapshot. For arithmetic,
+a BFP input keeps its logical BF16 interpretation unless the expression
 explicitly uses `T.cast(x, "float32")`, which unpacks directly to FP32.
 Shared BF16 inputs widen before a shared FP32 GEMM, including accumulation
 into an existing FP32 tile. A shared product alone makes no full-K DST claim.
