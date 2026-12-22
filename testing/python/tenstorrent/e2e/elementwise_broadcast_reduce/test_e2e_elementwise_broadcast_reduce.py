@@ -11,6 +11,8 @@ def test_elementwise_broadcast_reduce(check_kernel, rand, rows, cols):
     b = rand(rows, 32, low=-0.2, high=0.2)
     c = rand(32, cols, low=-0.2, high=0.2)
     d = rand(32, 32, low=-0.2, high=0.2)
+    # Make each broadcast large enough to detect a missing term after reduction.
+    b[0, 0], c[0, 0], d[0, 0] = 0.375, 0.4375, 0.3125
     squares = b[:, :1].float().square() + c[:1, :].float().square() + d[:1, :1].float().square()
     y = (a.float().square() + squares).sqrt().sum(dim=1, keepdim=True).expand(rows, 32)
     z = (a.float().square() - squares).sqrt().sum(dim=0, keepdim=True).expand(32, cols)

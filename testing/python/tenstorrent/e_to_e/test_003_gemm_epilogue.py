@@ -173,7 +173,7 @@ def test_003_gemm_numeric(ttnn_module, tt_device, tt_arch, size):
     assert not _fp32_dst_enabled(gemm)
     assert gemm(a, b, output) is output
     actual = from_device(ttnn, output)
-    assert torch.isfinite(actual).all()
+    _assert_bf16_close(actual, expected)
     assert torch.corrcoef(torch.stack((actual.flatten().float(), expected.flatten().float())))[0, 1] > 0.999
     print(f"BF16 GEMM M={m} N={n} K={k} max absolute error {(actual.float() - expected.float()).abs().max().item():.6g}")
     _measure(ttnn, tt_device, lambda: gemm(a, b, output), "gemm", m, n, k)
