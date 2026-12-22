@@ -5940,13 +5940,34 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
     for (const auto &[id, accumulator] : current_accumulators)
       Check(accumulator_state[id] == 2,
             "accumulator lifetime is missing final materialization");
+  auto count_occurrences = [](const PipeDescriptor &transport) {
+    const std::string kind =
+        transport->kind == "transfer" ? "transfer" : "collective";
+    int64_t count = 1;
+    for (const PrimExpr &extent : transport->occurrence_extents) {
+      int64_t size = RequireStaticInteger(extent, kind + " occurrence extent");
+      Check(size > 0 && count <= std::numeric_limits<int64_t>::max() / size,
+            kind + " occurrence multiplicity overflows");
+      count *= size;
+    }
+    return count;
+  };
   for (const auto &[key, transport] : transport_records) {
-    Check(record_send_counts[key] > 0, "transport record has no sender");
+    const int64_t sends = record_send_counts[key];
+    Check(sends > 0, "transport record has no sender");
     for (int64_t x = transport->dst_begin->x; x < transport->dst_end->x; ++x)
       for (int64_t y = transport->dst_begin->y; y < transport->dst_end->y; ++y)
-        Check(record_receive_counts[{key.first, key.second, x, y}] ==
-                  record_send_counts[key],
+        Check(record_receive_counts[{key.first, key.second, x, y}] == sends,
               "transport send/receive multiplicity mismatch");
+    if (transport->kind == "transfer") {
+      // One send per occurrence reaches every destination of this record.
+      const int64_t expected = count_occurrences(transport);
+      Check(sends == expected,
+            "transfer occurrence multiplicity mismatch for PipeNet " +
+                std::to_string(key.first) + " record " +
+                std::to_string(key.second) + ": expected " +
+                std::to_string(expected) + ", got " + std::to_string(sends));
+    }
   }
   using CollectiveGroupKey =
       std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
@@ -5990,14 +6011,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   }
   for (const auto &[group, prototype] : collective_prototypes) {
     auto [pipe, bx, by, ex, ey] = group;
-    int64_t occurrences = 1;
-    for (const PrimExpr &extent : prototype->occurrence_extents) {
-      int64_t size =
-          RequireStaticInteger(extent, "collective occurrence extent");
-      Check(occurrences <= std::numeric_limits<int64_t>::max() / size,
-            "collective occurrence multiplicity overflows");
-      occurrences *= size;
-    }
+    const int64_t occurrences = count_occurrences(prototype);
     std::map<CollectiveEdge, int64_t> expected;
     for (int64_t sx = bx; sx < ex; ++sx)
       for (int64_t sy = by; sy < ey; ++sy)
