@@ -66,3 +66,24 @@ def make_retained_shared(depth):
             T.copy(state, C[96:128, :])
 
     return main
+
+
+LOOP_CASES = ("delayed", "conservative", "shared-1", "shared-2", "nested")
+
+
+def loop_case(case):
+    """Return the program, inputs and exact results, with distinct values per tile."""
+    import torch
+
+    tile = torch.arange(1024, dtype=torch.float32).reshape(32, 32) % 13 - 6
+    if case in ("delayed", "conservative"):
+        a = torch.cat([tile + step * 11 for step in range(5)])
+        b = torch.cat([tile.T + step * 3 + 1 for step in range(5)])
+        return make_pipeline(case, 3, 5, -2), (a, b), (a + b, a - b)
+    if case in ("shared-1", "shared-2"):
+        output = torch.cat([tile + delta for delta in (2, 4, 6, 6)])
+        return make_retained_shared(int(case[-1])), (tile,), (output,)
+    if case == "nested":
+        panels = torch.stack([tile + 2**step for step in range(6)])
+        return make_nested_fragment(2, 3), (panels.flatten(0, 1),), (panels.sum(0),)
+    raise ValueError(f"Unknown loop case {case}")

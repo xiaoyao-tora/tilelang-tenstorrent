@@ -427,7 +427,6 @@ def interpret(mod, inputs, seed=0):
     tensors = [np.array(value, copy=True) for value in inputs]
     deliveries = {}
     record_deliveries, record_receive_cursors = {}, {}
-    groups = {int(group.storage_group_id): int(group.storage_group_id) for group in mod.attrs.get("tt.dfb_storage_groups", [])}
     accumulator_info = {int(a.accumulator_id): a for a in mod.attrs.get("tt.accumulator_table", [])}
     random = np.random.default_rng(seed)
     value_info = {int(value.value_id): value for value in mod.attrs.get("tt.compute_value_table", [])}
@@ -436,10 +435,10 @@ def interpret(mod, inputs, seed=0):
     # transfers belong to a single core across its three slot functions.
     grid = mod.attrs.get("tt.launch_grid")
     cores = [(x, y) for y in range(int(grid.y)) for x in range(int(grid.x))] if grid is not None else [None]
-    local = {core: ({}, {}, set(), {}) for core in cores}
+    local = {core: ({}, {}, set(), {}, {}) for core in cores}
     compute = {core: ({}, {}, {}) for core in cores}
-    jobs = [(core, func.body) for core in cores for func in mod.functions.values()]
-    streams = [list(_calls(body, core=core)) for core, body in jobs]
+    jobs = [(core, func) for core in cores for func in mod.functions.values()]
+    streams = [list(_calls(func.body, core=core)) for core, func in jobs]
     explicit_release = any(call.op.name == "tl.tt.dfb_release" for stream in streams for call in stream)
     cursors = [0] * len(streams)
     value_owners = {
@@ -450,6 +449,19 @@ def interpret(mod, inputs, seed=0):
     }
     precision = {}
     asynchronous = {int(call.args[0]) for stream in streams for call in stream if call.op.name == "tl.tt.dfb_copy_wait"}
+
+    def publish(identifier, value):
+        assert identifier in reserved, "DFB publication without reserve"
+        reserved.remove(identifier)
+        dfbs.setdefault(identifier, []).append(value)
+
+    def current_dfb(identifier):
+        # A consumer uses its latest acquisition. A producer forwarding a
+        # block to a pipe uses the tail, even if another slot holds the head.
+        descriptor = dfb_info[identifier]
+        if descriptor.producer_slot != descriptor.consumer_slot and func.attrs["tt.kernel_slot"] == descriptor.producer_slot:
+            return dfbs[identifier][-1]
+        return dfbs[identifier][acquired.get(identifier, 0) - 1]
 
     def expression(expr, maps):
         if isinstance(expr, (tirx.IntImm, tirx.FloatImm)):
@@ -466,7 +478,7 @@ def interpret(mod, inputs, seed=0):
                 identifier = int(expr.args[0])
                 if expr.op.name in ("tl.tt.dfb_operand", "tl.tt.compute_value_operand"):
                     identifier = maps[(expr.op.name, identifier)]
-                return dfbs[identifier] if expr.op.name in ("tl.tt.dfb_operand", "tl.tt.dfb_load") else values[identifier]
+                return current_dfb(identifier) if expr.op.name in ("tl.tt.dfb_operand", "tl.tt.dfb_load") else values[identifier]
             if expr.op.name == "tl.tt.compute_broadcast":
                 source = expression(expr.args[0], maps)
                 axes = {int(axis) for axis in expr.args[1:]}
@@ -479,11 +491,11 @@ def interpret(mod, inputs, seed=0):
 
     for _ in range(10000):
         if all(cursor == len(stream) for cursor, stream in zip(cursors, streams)):
-            for _, pending, occupied, gathers in local.values():
+            for dfbs, pending, reserved, _, gathers in local.values():
                 assert not pending, "Copies remain incomplete"
                 assert not gathers, "Incomplete AllGather result"
                 if explicit_release:
-                    assert not occupied, "DFB reservations remain live"
+                    assert not reserved and not dfbs, "DFB reservations remain live"
             results = {core: state[0] for core, state in compute.items()}
             return tensors, results[cores[0]] if len(cores) == 1 else results
         advanced = False
@@ -491,8 +503,8 @@ def interpret(mod, inputs, seed=0):
             stream = streams[index]
             if cursors[index] == len(stream):
                 continue
-            core = jobs[index][0]
-            dfbs, pending, occupied, gathers = local[core]
+            core, func = jobs[index]
+            dfbs, pending, reserved, acquired, gathers = local[core]
             values, accumulators, loop_states = compute[core]
             call = stream[cursors[index]]
             name = call.op.name
@@ -505,8 +517,6 @@ def interpret(mod, inputs, seed=0):
                 for identifier in list(values):
                     if value_owners[core, identifier] == index:
                         del values[identifier]
-            if name == "tl.tt.dfb_wait" and args[0] not in dfbs:
-                continue
             if name == "tl.tt.dfb_pipe_recv" and args[0] not in deliveries:
                 continue
             if name == "tl.tt.dfb_pipe_recv_record":
@@ -515,12 +525,21 @@ def interpret(mod, inputs, seed=0):
                 if cursor >= len(record_deliveries.get(key, ())):
                     continue
             if name == "tl.tt.dfb_reserve":
-                group = groups.get(args[0], args[0])
-                if args[0] in occupied:
+                resource = args[0]
+                if resource in reserved or len(dfbs.get(resource, ())) >= int(dfb_info[resource].block_count):
                     continue
-                if sum(groups.get(resource, resource) == group for resource in occupied) >= int(dfb_info[args[0]].block_count):
+                reserved.add(resource)
+            elif name == "tl.tt.dfb_wait":
+                resource = args[0]
+                position = acquired.get(resource, 0)
+                available = len(dfbs.get(resource, ()))
+                # A same-slot loop may read its updated block before yielding
+                # it to the next iteration. The next wait retains that same
+                # acquisition until release. Other slots await a new block.
+                if position < available:
+                    acquired[resource] = position + 1
+                elif not position or dfb_info[resource].producer_slot != dfb_info[resource].consumer_slot:
                     continue
-                occupied.add(args[0])
             elif name == "tl.tt.tensor_to_dfb_nd":
                 region = tuple(slice(args[i], args[i] + args[i + 1]) for i in range(2, len(args), 2))
                 value = tensors[args[0]][region].copy()
@@ -529,47 +548,58 @@ def interpret(mod, inputs, seed=0):
                     assert value.shape[0] == 1
                     value = value[0]
                 if args[1] in asynchronous:
+                    assert args[1] not in pending, "DFB copy already pending"
                     pending[args[1]] = ("load", value)
                 else:
-                    dfbs[args[1]] = value
+                    publish(args[1], value)
             elif name == "tl.tt.dfb_to_tensor_nd":
                 region = tuple(slice(args[i], args[i] + args[i + 1]) for i in range(2, len(args), 2))
                 if args[0] in asynchronous:
-                    pending[args[0]] = ("store", args[1], region, dfbs[args[0]].copy())
+                    assert args[0] not in pending, "DFB copy already pending"
+                    pending[args[0]] = ("store", args[1], region, current_dfb(args[0]).copy())
                 else:
-                    tensors[args[1]][region] = dfbs[args[0]]
+                    tensors[args[1]][region] = current_dfb(args[0])
             elif name == "tl.tt.dfb_copy_wait":
                 action = pending.pop(args[0])
                 if action[0] == "load":
-                    dfbs[args[0]] = action[1]
+                    publish(args[0], action[1])
                 else:
+                    assert action[0] == "store"
                     tensors[action[1]][action[2]] = action[3]
             elif name == "tl.tt.dfb_pipe_send":
-                deliveries[args[0]] = dfbs[args[1]].copy()
+                deliveries[args[0]] = current_dfb(args[1]).copy()
             elif name == "tl.tt.dfb_pipe_recv":
-                dfbs[args[1]] = deliveries[args[0]].copy()
+                assert args[1] not in pending, "DFB copy already pending"
+                pending[args[1]] = ("recv", deliveries[args[0]].copy())
             elif name == "tl.tt.dfb_pipe_send_record":
-                record_deliveries.setdefault(tuple(args[:2]), []).append(dfbs[args[2]].copy())
+                record_deliveries.setdefault(tuple(args[:2]), []).append(current_dfb(args[2]).copy())
             elif name == "tl.tt.dfb_pipe_recv_record":
                 key = tuple(args[:2])
                 cursor_key = (index, key)
                 cursor = record_receive_cursors.get(cursor_key, 0)
-                dfbs[args[2]] = record_deliveries[key][cursor].copy()
+                assert args[2] not in pending, "DFB copy already pending"
+                pending[args[2]] = ("recv", record_deliveries[key][cursor].copy())
                 record_receive_cursors[cursor_key] = cursor + 1
+            elif name in ("tl.tt.dfb_pipe_wait", "tl.tt.dfb_pipe_wait_record"):
+                resource = args[-1]
+                if resource in pending and pending[resource][0] == "recv":
+                    publish(resource, pending.pop(resource)[1])
             elif name == "tl.tt.dfb_local_copy":
                 src, dst = args
-                dfbs[dst] = dfbs[src].copy()
+                publish(dst, current_dfb(src).copy())
             elif name == "tl.tt.dfb_gather_copy":
                 src, dst, axis, rank, size = args
                 parts = gathers.setdefault(dst, [])
                 assert rank == len(parts), "AllGather must publish in source rank order"
-                parts.append(dfbs[src].copy())
+                parts.append(current_dfb(src).copy())
                 if len(parts) == size:
-                    dfbs[dst] = np.concatenate(gathers.pop(dst), axis=axis)
+                    publish(dst, np.concatenate(gathers.pop(dst), axis=axis))
             elif name == "tl.tt.dfb_collective_reduce":
                 lhs, rhs, dst, op = args
                 combine = {"sum": np.add, "max": np.maximum, "min": np.minimum}[op]
-                dfbs[dst] = _round(combine(dfbs[lhs], dfbs[rhs]), dfb_info[dst].element_dtype)
+                # AllReduce folds into the block initialized by local_copy.
+                assert dst == lhs
+                dfbs[dst][-1] = _round(combine(current_dfb(lhs), current_dfb(rhs)), dfb_info[dst].element_dtype)
             elif name in ("tl.tt.compute_value", "tl.tt.dfb_compute"):
                 attrs = call.annotations
                 kind = str(attrs["tt.compute_kind"].value)
@@ -586,11 +616,11 @@ def interpret(mod, inputs, seed=0):
                     else tuple(map(int, attrs["tt.logical_domain"]))
                 )
                 if kind == "transpose":
-                    result = dfbs[args[1]].swapaxes(-1, -2)
+                    result = current_dfb(args[1]).swapaxes(-1, -2)
                 elif kind == "reduce":
-                    result = _reduce(dfbs[args[1]], attrs, domain)
+                    result = _reduce(current_dfb(args[1]), attrs, domain)
                 elif kind == "copy":
-                    result = dfbs[args[1]]
+                    result = current_dfb(args[1])
                 else:
                     maps = {
                         ("tl.tt.dfb_load", identifier): tuple(map(int, axes))
@@ -614,12 +644,12 @@ def interpret(mod, inputs, seed=0):
                 if name == "tl.tt.compute_value":
                     values[args[0]] = _round(result, value_info[args[0]].buffer.dtype)
                 else:
-                    dfbs[args[0]] = _round(result, dfb_info[args[0]].element_dtype)
+                    publish(args[0], _round(result, dfb_info[args[0]].element_dtype))
             elif name == "tl.tt.compute_value_gemm":
                 output, lhs, rhs, old, ta, tb = args
                 if index in precision:
                     assert precision[index] == (1 if value_info[output].buffer.dtype == "float32" else 0)
-                a, b = dfbs[lhs], dfbs[rhs]
+                a, b = current_dfb(lhs), current_dfb(rhs)
                 result = (a.T if ta else a) @ (b.T if tb else b)
                 if old >= 0:
                     result = result + values[old]
@@ -629,16 +659,16 @@ def interpret(mod, inputs, seed=0):
                 accumulators[args[0]] = np.zeros(tuple(int(r.extent) for r in info.accumulator_region.region), "float32")
             elif name == "tl.tt.gemm_update":
                 lhs, rhs, identifier, ta, tb = args
-                a, b = dfbs[lhs], dfbs[rhs]
+                a, b = current_dfb(lhs), current_dfb(rhs)
                 result = accumulators[identifier] + (a.T if ta else a) @ (b.T if tb else b)
                 accumulators[identifier] = _round(result, accumulator_info[identifier].accumulation_dtype)
             elif name == "tl.tt.accumulator_materialize":
-                dfbs[args[1]] = _round(accumulators.pop(args[0]), dfb_info[args[1]].element_dtype)
+                publish(args[1], _round(accumulators.pop(args[0]), dfb_info[args[1]].element_dtype))
             elif name == "tl.tt.compute_value_store":
                 value_dtype = str(value_info[args[0]].buffer.dtype)
                 dfb_dtype = str(dfb_info[args[1]].element_dtype)
                 assert value_dtype == dfb_dtype, "compute_value_store must preserve dtype"
-                dfbs[args[1]] = values[args[0]].copy()
+                publish(args[1], values[args[0]].copy())
             elif name == "tl.tt.compute_value_state_init":
                 state, value = args
                 loop_states[state] = values[value].copy()
@@ -652,18 +682,18 @@ def interpret(mod, inputs, seed=0):
                 value, state = args
                 values[value] = loop_states[state].copy()
             elif name == "tl.tt.dfb_release":
-                assert args[0] not in pending, "Release before copy completion"
-                occupied.remove(args[0])
-                del dfbs[args[0]]
+                resource = args[0]
+                # A pending load fills a future block. Only a store still
+                # depends on the front block that is about to be released.
+                assert resource not in pending or (dfbs.get(resource) and pending[resource][0] != "store"), "Release before copy completion"
+                assert resource in dfbs, "DFB release without publication"
+                dfbs[resource].pop(0)
+                if acquired.get(resource):
+                    acquired[resource] -= 1
+                if not dfbs[resource]:
+                    del dfbs[resource]
             else:
-                assert name in (
-                    "tl.tt.dfb_reserve",
-                    "tl.tt.dfb_wait",
-                    "tl.tt.dfb_copy_wait",
-                    "tl.tt.dfb_pipe_wait",
-                    "tl.tt.dfb_pipe_wait_record",
-                    "tl.tt.compute_precision",
-                ), name
+                assert name == "tl.tt.compute_precision", name
             cursors[index] += 1
             advanced = True
         assert advanced, "Device streams deadlocked"
