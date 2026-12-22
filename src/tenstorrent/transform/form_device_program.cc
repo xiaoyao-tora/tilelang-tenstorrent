@@ -813,6 +813,8 @@ public:
         ThrowMalformed("accumulator has no final materialization");
       inputs[state.output_id] = state.inputs;
     }
+    for (const auto &[seed, feedback] : feedback_edges_)
+      inputs[seed].push_back(feedback);
     std::function<void(int64_t)> mark = [&](int64_t id) {
       if (!live.insert(id).second)
         return;
@@ -1166,11 +1168,36 @@ private:
     hoist(&scope->pipe, PipeStatements());
   }
 
+  void AppendLoopCopy(ffi::Array<Stmt> *body, int64_t input, int64_t output,
+                      const Span &span) {
+    const TTBufferMetadata &metadata = resources_[output].metadata;
+    Wait(body, input, span);
+    Reserve(body, output, span);
+    ffi::Map<ffi::String, ffi::ObjectRef> annotations{
+        {"tt.compute_kind", StringImm("copy")},
+        {"tt.compute_dtype",
+         StringImm(metadata->buffer->dtype == DataType::BFloat(16)
+                       ? "bfloat16"
+                       : "float32")},
+        {"tt.compute_tile_shape", metadata->tile_shape},
+        {"tt.logical_domain", metadata->buffer->shape},
+        {"tt.input_shapes",
+         ffi::Array<ffi::Array<PrimExpr>>{metadata->buffer->shape}}};
+    body->push_back(
+        Evaluate(Call(DataType::Void(), tenstorrent::dfb_compute(),
+                      {Integer(output), Integer(input)}, annotations, span),
+                 span));
+  }
+
   void PlanStructuredLoop(const For &loop, int64_t extent) {
     const size_t resource_begin = resources_.size();
     const size_t endpoint_begin = endpoints_.size();
     const size_t value_begin = values_.size();
     auto entry_resources = current_;
+    std::set<int64_t> acquired_entries;
+    for (const auto &[_, entry] : entry_resources)
+      if (!resources_[entry].consumer.empty())
+        acquired_entries.insert(entry);
     std::vector<int64_t> accumulator_tiles;
     accumulator_tiles.reserve(accumulators_.size());
     for (const AccumulatorLifetime &state : accumulators_)
@@ -1200,6 +1227,7 @@ private:
     statement_scopes_.pop_back();
     const size_t loop_resource_end = resources_.size();
     std::set<int64_t> recurrence_resources;
+    std::vector<int64_t> feedback_results;
 
     for (const auto &[buffer, entry] : entry_resources) {
       auto result = current_.find(buffer);
@@ -1222,7 +1250,17 @@ private:
                          "' changes shape or dtype");
 
       int64_t predecessor = entry;
-      if (resources_[entry].producer != resources_[output].producer ||
+      bool needs_feedback = resources_[output].producer == "trisc" &&
+                            resources_[output].consumer == "trisc" &&
+                            is_one(Capacity(resources_[output])) &&
+                            (extent > 1 || ScopeReadsDFB(scope, output));
+      // A prior read (including the result of a preceding loop) already
+      // owns an acquisition outside the loop. Give the loop its own seed.
+      // Nested one-block recurrences also need separate seeds so each
+      // feedback copy can release its input before reusing the output FIFO.
+      if (acquired_entries.count(entry) ||
+          (needs_feedback && structured_loop_depth_ > 1) ||
+          resources_[entry].producer != resources_[output].producer ||
           resources_[entry].consumer != resources_[output].consumer) {
         const ResourceVersion &next = resources_[output];
         ResourceVersion seed{next.metadata, next.producer, next.consumer,
@@ -1234,27 +1272,7 @@ private:
         resources_.push_back(std::move(seed));
         dfb_roots_[predecessor] = dfb_roots_[entry];
 
-        Wait(ComputeStatements(), entry, loop->span);
-        Reserve(ComputeStatements(), predecessor, loop->span);
-        ffi::Map<ffi::String, ffi::ObjectRef> annotations{
-            {"tt.compute_kind", StringImm("copy")},
-            {"tt.compute_dtype",
-             StringImm(resources_[predecessor].metadata->buffer->dtype ==
-                               DataType::BFloat(16)
-                           ? "bfloat16"
-                           : "float32")},
-            {"tt.compute_tile_shape",
-             resources_[predecessor].metadata->tile_shape},
-            {"tt.logical_domain",
-             resources_[predecessor].metadata->buffer->shape},
-            {"tt.input_shapes",
-             ffi::Array<ffi::Array<PrimExpr>>{
-                 resources_[entry].metadata->buffer->shape}}};
-        ComputeStatements()->push_back(
-            Evaluate(Call(DataType::Void(), tenstorrent::dfb_compute(),
-                          {Integer(predecessor), Integer(entry)}, annotations,
-                          loop->span),
-                     loop->span));
+        AppendLoopCopy(ComputeStatements(), entry, predecessor, loop->span);
         scope = RewriteScopeDFB(std::move(scope), entry, predecessor);
         for (size_t value = value_begin; value < value_dfb_sources_.size();
              ++value) {
@@ -1268,6 +1286,26 @@ private:
       }
       resources_[predecessor].loop_depth =
           std::max(resources_[predecessor].loop_depth, structured_loop_depth_);
+      // A one-block stream cannot reserve a new value while the seed is
+      // still an operand. Produce into a temporary, then copy the result
+      // back after the last use of the seed. Storage planning can now give
+      // the seed and the feedback generation the same FIFO.
+      if (needs_feedback) {
+        int64_t feedback = Write(resources_[output].metadata->buffer, "trisc");
+        resources_[feedback].consumer = "trisc";
+        resources_[feedback].loop_depth = structured_loop_depth_;
+        resources_[feedback].transaction_count = extent;
+        // Intermediate writes to the same buffer must not displace the
+        // feedback generation onto a different FIFO.
+        ffi::String identity = ResourceIdentity(predecessor) + ".feedback";
+        resources_[predecessor].storage_identity = identity;
+        resources_[feedback].storage_identity = identity;
+        dfb_roots_[feedback] = dfb_roots_[output];
+        AppendLoopCopy(&scope.compute, output, feedback, loop->span);
+        feedback_edges_[predecessor] = feedback;
+        feedback_results.push_back(feedback);
+        output = feedback;
+      }
       resources_[output].loop_result = true;
       // The next iteration consumes this generation through the predecessor
       // stream. Its final release belongs outside the recurrence loop.
@@ -1320,6 +1358,8 @@ private:
     --structured_loop_depth_;
     stable_loop_materializations_ = previous_materialization;
     AppendStructuredLoop(loop, std::move(scope));
+    for (int64_t result : feedback_results)
+      Wait(ComputeStatements(), result, loop->span);
     for (const LoopCarriedValuePlan &state : loop_states)
       DefineLoopStateResult(state);
   }
@@ -2410,6 +2450,8 @@ private:
   void EliminateDeadValueWrites() {
     std::unordered_map<int64_t, std::vector<int64_t>> inputs;
     std::unordered_set<int64_t> live;
+    for (const auto &[seed, feedback] : feedback_edges_)
+      inputs[seed].push_back(feedback);
     // Compute values are immutable definitions. Retain their predecessor chains
     // and all input lifetimes even when a value only feeds another fragment.
     VisitDeviceCalls(Body(compute_), [&](const Call &typed) {
@@ -3309,6 +3351,7 @@ private:
   std::vector<std::unordered_set<int64_t>> value_roots_;
   std::vector<std::unordered_set<int64_t>> value_dfb_sources_;
   std::unordered_map<int64_t, std::unordered_set<int64_t>> dfb_roots_;
+  std::map<int64_t, int64_t> feedback_edges_;
   std::unordered_map<Var, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       current_values_;
   std::map<std::string, int64_t> materialization_sites_;

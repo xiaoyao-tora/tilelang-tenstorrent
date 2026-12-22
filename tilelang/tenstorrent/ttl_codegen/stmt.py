@@ -322,6 +322,7 @@ class TTLStatementEmitterMixin:
         operation = self.bindings.scf.ForOp(lower, upper, step, [])
         previous_scalar = self.scalar_values.get(statement.loop_var)
         outer_values = set(self.values)
+        republished = {}
         try:
             with self._isolated_transient_state(), self.bindings.ir.InsertionPoint(operation.body):
                 index = operation.induction_variable
@@ -344,6 +345,7 @@ class TTLStatementEmitterMixin:
                     self.bindings.ttl.store(value, reserved)
                     self.bindings.ttl.cb_pop(cb)
                     self.bindings.ttl.cb_push(cb)
+                    republished[identifier] = value.type
                 for (name, identifier), cb in zip(carried_bindings, state_cbs, strict=True):
                     value = getattr(self, name)[identifier]
                     reserved = self.bindings.ttl.cb_reserve(value.type, cb)
@@ -356,6 +358,13 @@ class TTLStatementEmitterMixin:
                 self.scalar_values.pop(statement.loop_var, None)
             else:
                 self.scalar_values[statement.loop_var] = previous_scalar
+        # The loop-local wait cannot dominate a use after the loop. Acquire
+        # the republished generation in the parent scope, where Device IR
+        # still owns the final read and release.
+        for identifier, tensor_type in republished.items():
+            cb = self.cbs[identifier]
+            value = self.bindings.ttl.cb_wait(tensor_type, cb)
+            self.values[identifier] = self.bindings.ttl.attach_cb(tensor_type, value, cb)
         for (name, identifier), initial, cb in zip(carried_bindings, carried, state_cbs, strict=True):
             # Also handles zero-trip loops: the initializer remains queued.
             value = self.bindings.ttl.cb_wait(initial.type, cb)

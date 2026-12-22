@@ -6277,10 +6277,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   }
   Check(actual_symbols == ordered_symbols,
         "tt.kernel_order does not match Device function symbols");
-  // Same-slot loop-carried values consume the seed in the loop and release
-  // the last result outside it. Formation can allocate distinct streams for
-  // these two generations. Pair only opposite crossings of the same loops.
-  using LoopEdge = std::pair<size_t, size_t>;
+  // A loop must restore every FIFO it consumes from its enclosing scope.
+  // Match opposite crossings of each boundary on the same stream. A
+  // generation crossing several nested loops contributes to each boundary.
+  using LoopEdge = std::tuple<int64_t, size_t, size_t>;
   std::map<LoopEdge, std::vector<LocalKey>> unmatched;
   for (const auto &[key, state] : lifecycles) {
     int64_t resource = std::get<2>(key);
@@ -6331,26 +6331,21 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       continue;
     size_t inner = std::max(reserve.loop, release.loop);
     size_t outer = std::min(reserve.loop, release.loop);
-    while (inner > outer)
-      inner = loop_parents[inner];
+    while (inner > outer) {
+      size_t parent = loop_parents[inner];
+      bool entering = reserve.loop < release.loop;
+      size_t from = entering ? parent : inner;
+      size_t to = entering ? inner : parent;
+      auto &opposite = unmatched[{resource, to, from}];
+      if (opposite.empty())
+        unmatched[{resource, from, to}].push_back(key);
+      else
+        opposite.pop_back();
+      inner = parent;
+    }
     if (!local || inner != outer)
       check_multiplicity(key, "release", release.multiplicity,
                          reserve.multiplicity);
-    auto &opposite = unmatched[{release.loop, reserve.loop}];
-    auto match = std::find_if(
-        opposite.begin(), opposite.end(), [&](const LocalKey &candidate) {
-          const auto &other = dfb_table.at(std::get<2>(candidate));
-          return descriptor->element_dtype == other->element_dtype &&
-                 descriptor->storage_format == other->storage_format &&
-                 ffi::StructuralEqual()(descriptor->tile_shape,
-                                        other->tile_shape) &&
-                 ffi::StructuralEqual()(descriptor->block_shape_in_tiles,
-                                        other->block_shape_in_tiles);
-        });
-    if (match == opposite.end())
-      unmatched[{reserve.loop, release.loop}].push_back(key);
-    else
-      opposite.erase(match);
   }
   for (const auto &[edge, keys] : unmatched) {
     for (const LocalKey &key : keys)

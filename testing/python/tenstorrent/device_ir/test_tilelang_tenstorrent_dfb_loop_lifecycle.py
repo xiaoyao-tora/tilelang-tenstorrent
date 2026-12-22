@@ -75,6 +75,38 @@ def test_loop_carried_dfb_has_a_seed_and_a_final_release(target):
     transform.VerifyTenstorrentDeviceIR()(mod)
 
 
+@pytest.mark.parametrize("iterations", [0, 1, 3])
+def test_nested_one_block_feedback_after_prior_update(target, iterations):
+    import numpy as np
+    from testing.python.tenstorrent._support.reference import interpret
+
+    @T.prim_func
+    def program(A: T.Tensor((32, 32), "float32"), C: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            state = T.alloc_shared((32, 32), "float32", annotations={"tt.tile_shape": (32, 32), "tt.dfb_block_count": 1})
+            T.copy(A, state)
+            # Both a previously unused compute result and a prior loop's
+            # final acquisition can supply the seed for a nested recurrence.
+            for x, y in T.Tiles(state):
+                state[x, y] = state[x, y] + T.float32(7)
+            if iterations:
+                for _i in T.serial(iterations):
+                    for x, y in T.Tiles(state):
+                        state[x, y] = state[x, y] + T.float32(1)
+                    for x, y in T.Tiles(state):
+                        state[x, y] = state[x, y] + T.float32(2)
+            for _j in T.serial(2):
+                for _k in T.serial(3):
+                    for x, y in T.Tiles(state):
+                        state[x, y] = state[x, y] + T.float32(5)
+            T.copy(state, C)
+
+    mod = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    source = np.arange(32 * 32, dtype="float32").reshape(32, 32)
+    tensors, _ = interpret(mod, [source, np.full_like(source, np.nan)])
+    np.testing.assert_array_equal(tensors[1], source + 7 + iterations * 3 + 2 * 3 * 5)
+
+
 def test_one_acquisition_allows_many_reads_in_nested_loops(target):
     @T.prim_func
     def program(A: T.Tensor((32, 32), "float32"), C: T.Tensor((32, 32), "float32")):
@@ -90,3 +122,35 @@ def test_one_acquisition_allows_many_reads_in_nested_loops(target):
 
     mod = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
     transform.VerifyTenstorrentDeviceIR()(mod)
+
+
+def test_split_fifos_cannot_implement_a_loop_backedge(target):
+    import inspect
+
+    from tilelang.tenstorrent import device_ir as D
+    from testing.python.tenstorrent._support.reference import _calls
+
+    # The single-step update can consume and produce on separate one-block
+    # FIFOs. Repeat it and fix the reservation count so the only remaining
+    # fault is the missing path back from the new value to the seed.
+    mod = lower_tenstorrent_ir(tvm.IRModule({"main": make_stateful_serial_update(1)}), target)
+    gv, func = next((gv, f) for gv, f in mod.functions.items() if str(f.attrs["tt.kernel_slot"]) == "trisc")
+    operations = [c for c in _calls(func.body) if c.op.name == "tl.tt.dfb_compute"]
+    seed, result = (int(c.args[0]) for c in operations[:2])
+    assert seed != result and int(operations[1].args[1]) == seed
+
+    def repeat(loop):
+        return tirx.For(loop.loop_var, loop.min, 3, loop.kind, loop.body)
+
+    mod.update_func(gv, func.with_body(tirx.stmt_functor.ir_transform(func.body, None, repeat, ["tirx.For"])))
+    groups = list(mod.attrs["tt.dfb_storage_groups"])
+    fields = {
+        field: getattr(groups[result], field)
+        for field in inspect.signature(D.DFBStorageGroupDescriptor.__init__).parameters
+        if field != "self"
+    }
+    fields["transaction_count_or_loop_relation"] = 3
+    groups[result] = D.DFBStorageGroupDescriptor(**fields)
+    mod = mod.with_attr("tt.dfb_storage_groups", groups)
+    with pytest.raises(ValueError, match=r"DFB stream .* release multiplicity"):
+        transform.VerifyTenstorrentDeviceIR()(mod)

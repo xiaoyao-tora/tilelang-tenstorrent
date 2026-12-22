@@ -31,6 +31,16 @@ Conservative, single-stage and one-direction transfers keep one loop.
 This scheduling test establishes issue order only. Device overlap and
 throughput still need measurement.
 
+For loop-carried compute values, TileLang emits a private two-block CB
+marked `ttl.compiler_allocated` before the pinned TT-Lang synchronization
+pass. The old block stays live until the updated value is stored. The
+loop publishes that value and the parent waits for the final result.
+TT-Lang inserts the final pop and assigns physical indices. User DFBs
+keep their declared capacity and explicit synchronization. A one-block
+recurrence stages its update separately and writes it back to the same
+FIFO after the last read. For an updated block also read inside a loop,
+the parent must acquire the republished generation before using it.
+
 For a Core-affine DFB ID, the emitter guards each reachable static binding
 over the verified Core domain. Each branch contains a complete load, receive
 or gather-copy transaction. The CB operands trace directly to `ttl.bind_cb`
