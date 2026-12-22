@@ -33,4 +33,4 @@ def test_tilelang_add(ttnn_module, tt_device, tt_arch, dtype, preallocate_output
         result = kernel(lhs, rhs)
 
     expected = (lhs_host.float() + rhs_host.float()).to(torch_type)
-    assert_close(from_device(ttnn_module, result), expected, dtype)
+    assert_close(from_device(ttnn_module, result), expected, dtype, seed=11)

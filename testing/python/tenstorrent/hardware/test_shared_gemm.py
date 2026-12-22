@@ -5,6 +5,7 @@ import torch
 
 from tilelang.tenstorrent import language as T
 from testing.python.tenstorrent.hardware.kernels import make_shared_gemm
+from testing.python.tenstorrent.hardware.report import check_close
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device, to_device
 
 
@@ -59,4 +60,4 @@ def test_shared_gemm_accumulates_input(ttnn_module, tt_device, tt_arch, zero_pro
     kernel = compile_kernel(make_shared_gemm(), tt_arch)
     result = from_device(ttnn_module, kernel(*inputs))
     expected = bias.float() + lhs.float() @ rhs.float()
-    torch.testing.assert_close(result.float(), expected, rtol=0, atol=0)
+    check_close(result.float(), expected, rtol=0, atol=0)

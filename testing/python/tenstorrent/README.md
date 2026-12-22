@@ -15,8 +15,8 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
 - [`e2e/`](e2e/README.md) runs complete kernels through TTNN and checks every
   output against a PyTorch reference. Each kernel has its own parameterized tests.
 - `hardware/`: gated end-to-end tests that execute compiled kernels through
-  TTNN. The [recorded Wormhole B0 run](hardware/README.md#recorded-hardware-results)
-  covered 13 cases with experimental SUMMA enabled. See the hardware README
+  TTNN. The [recorded Wormhole B0 runs](hardware/README.md#recorded-hardware-results)
+  include 26 original SUMMA cases and 110 DST cases. See the hardware README
   for newer cases awaiting device validation.
 - `workloads/`: the first-class kernel corpus shared by compiler-stage tests.
   Its registry records stable variants, capability tags, required stages, and

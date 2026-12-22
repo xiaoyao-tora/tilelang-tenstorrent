@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from testing.python.tenstorrent._support.collective_cases import collective_tensors, make_collective
+from testing.python.tenstorrent.hardware.report import check_close
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device, to_device
 
 
@@ -36,4 +37,4 @@ def test_concurrent_pipe_launches_preserve_each_output(ttnn_module, tt_device, t
     ttnn_module.synchronize_device(tt_device)
     for step, (_, output) in enumerate(jobs):
         # Both ranks contribute the per-invocation offset to the sum.
-        torch.testing.assert_close(from_device(ttnn_module, output), reference + 2 * step, rtol=0, atol=0)
+        check_close(from_device(ttnn_module, output), reference + 2 * step, rtol=0, atol=0, seed=19)

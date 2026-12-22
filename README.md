@@ -120,7 +120,7 @@ TileLang requires Python 3.10 or newer. The default `auto` target detects CUDA, 
 | LLVM CPU | `llvm` | Host CPUs | Experimental | Build from source with `USE_LLVM=ON`; LLVM 15 or newer is required. |
 | NVIDIA CuTe DSL | `cutedsl` | NVIDIA GPUs | Experimental | Requires `nvidia-cutlass-dsl`. |
 | WebGPU | `webgpu` | WebGPU runtimes | Experimental | Code generation and runtime integration are still evolving. |
-| Tenstorrent | `tenstorrent` | Wormhole B0 and Blackhole | Experimental | Verified Device IR, in-memory TTL codegen, pinned TT-Lang compilation, and TTNN JIT integration. The 13 [previously recorded hardware cases](testing/python/tenstorrent/hardware/README.md#recorded-hardware-results) passed on Wormhole B0 with experimental SUMMA enabled. Blackhole silicon validation is pending. |
+| Tenstorrent | `tenstorrent` | Wormhole B0 and Blackhole | Experimental | Verified Device IR, in-memory TTL codegen, pinned TT-Lang compilation, and TTNN JIT integration. The [recorded hardware cases](testing/python/tenstorrent/hardware/README.md#recorded-hardware-results) passed on Wormhole B0 with experimental SUMMA enabled. Blackhole silicon validation is pending. |
 | Huawei Ascend | Ascend C / NPU IR | Ascend A2 and A3 | Ecosystem | Developed in [tilelang-ascend](https://github.com/tile-ai/tilelang-ascend) and the MLIR-based [tilelang-mlir-ascend](https://github.com/tile-ai/tilelang-mlir-ascend). |
 | MetaX MACA | MACA adapter | MetaX C500 | Ecosystem | Developed in [tilelang-metax](https://github.com/tile-ai/tilelang-metax); requires the MACA software stack. |
 | Moore Threads MUSA | `musa` | S5000, S4000, and M1000 | Ecosystem | Developed in [tilelang-musa](https://github.com/tile-ai/tilelang-musa) and released independently. |
@@ -296,21 +296,24 @@ python -m pytest -v testing/python/tenstorrent/hardware \
 ```
 
 The suite requires a device or a configured simulator. The default run covers
-42 cases and skips the experimental 2x2 BF16 SUMMA case. To include SUMMA, enable
-it explicitly. The test runs in an isolated subprocess:
+47 cases. The three endurance checks and both SUMMA suites are opt-in.
+The original SUMMA suite runs 26 cases in isolated subprocesses. The DST
+suite adds 110 cases. To run both suites, use the following command.
 
 ```bash
 TILELANG_TT_RUN_EXPERIMENTAL_SUMMA=1 \
 python -m pytest -v \
   testing/python/tenstorrent/hardware/test_multicore_summa.py \
+  testing/python/tenstorrent/hardware/test_summa_dst.py \
   --timeout-method=thread
 ```
 
 See the [hardware test guide](testing/python/tenstorrent/hardware/README.md) for
 the recorded Wormhole B0 results, test matrix, and support boundaries.
 The suite exercises both pipeline wait policies, loop-carried state,
-AllGather and AllReduce. Required
-full-K FP32 matmul still blocks the tensor-parallel linear workloads.
+AllGather, AllReduce, independent transfers, orthogonal broadcasts and
+generated BF16 FlashAttention. Required full-K FP32 matmul still blocks
+the tensor-parallel linear workloads.
 
 ## Quick Start
 

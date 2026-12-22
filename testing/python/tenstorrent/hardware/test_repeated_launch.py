@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from testing.python.tenstorrent.hardware.kernels import make_add
+from testing.python.tenstorrent.hardware.report import check_close
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device, to_device
 
 
@@ -27,7 +28,7 @@ def test_repeated_launch_reuses_compiled_kernel_without_stale_results(ttnn_modul
         assert result is output, context
         assert result.buffer_address() == addresses[slot], context
         actual = from_device(ttnn_module, result).float()
-        torch.testing.assert_close(
+        check_close(
             actual,
             torch.full((32, 32), left + right, dtype=torch.float32),
             rtol=0,

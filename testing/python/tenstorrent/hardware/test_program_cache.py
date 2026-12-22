@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from testing.python.tenstorrent.hardware.kernels import make_add
+from testing.python.tenstorrent.hardware.report import check_close
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device, to_device
 
 
@@ -26,7 +27,7 @@ def test_program_cache_on_new_tensor_addresses(ttnn_module, tt_device, tt_arch, 
         ttnn_module.synchronize_device(tt_device)
         sizes.append(tt_device.num_program_cache_entries())
     for i, (_, _, c) in enumerate(batches):
-        torch.testing.assert_close(
+        check_close(
             from_device(ttnn_module, c), torch.full((32, 32), 4 * i + 1, dtype=torch.float32 if i < 2 else torch.bfloat16), rtol=0, atol=0
         )
     request.node.user_properties.append(("program_cache_entries", sizes))

@@ -18,4 +18,4 @@ def test_tilelang_elementwise_chain(ttnn_module, tt_device, tt_arch):
     result = kernel(lhs, rhs)
 
     expected = torch.sqrt(lhs_host * lhs_host + rhs_host) / 2
-    assert_close(from_device(ttnn_module, result), expected, "float32")
+    assert_close(from_device(ttnn_module, result), expected, "float32", seed=23)

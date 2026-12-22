@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from testing.python.tenstorrent._support.collective_cases import COLLECTIVE_CASES, collective_tensors, make_collective
+from testing.python.tenstorrent.hardware.report import check_close
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device, to_device
 
 
@@ -18,4 +19,4 @@ def test_collective_results_on_every_core(ttnn_module, tt_device, tt_arch, case)
     result = kernel(source, output)
     assert result is output
     ttnn_module.synchronize_device(tt_device)
-    torch.testing.assert_close(from_device(ttnn_module, output), expected, rtol=0, atol=0)
+    check_close(from_device(ttnn_module, output), expected, rtol=0, atol=0, seed=19)

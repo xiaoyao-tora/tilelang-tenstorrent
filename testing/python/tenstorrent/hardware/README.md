@@ -12,10 +12,10 @@ environment is unavailable.
 
 ## Recorded hardware results
 
-Previous Wormhole B0 runs covered the default tests, the original SUMMA
-schedules and DST-resident SUMMA. The shared GEMM tests, revised repeated launches,
-six reduction workload cases, 14 collective cases five loop cases and two runtime
-cases await device validation.
+Previous Wormhole B0 runs covered the cases in the table below. The shared
+GEMM tests, revised repeated launches, six reduction workloads, 14 collective
+cases, five loop cases, two runtime cases and five communication and attention
+cases still await device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -84,9 +84,18 @@ reuse a TT-Metal program and a dtype change creates a new entry. The
 AllReduce inputs from four threads after an invalid invocation. These
 checks require device execution even when offline compilation succeeds.
 
-Run the 42 default cases covering TTNN tensor transfers, single-core
+[Communication and attention tests](test_communication.py) exercise two
+independent transfers with identical endpoints, a single transfer and
+orthogonal broadcasts over one and three iterations. These four tests
+expect exact results. The fifth compiles the registered all-BF16
+FlashAttention and checks it against a dense FP32 softmax of the same
+BF16 inputs. Its temporary tolerances of 0.02 absolute and 0.03 relative
+come from the rounded CPU reference at seed 17. Keep the measured error
+and any row reduction fallback warnings separate for each architecture.
+
+Run the 47 default cases covering TTNN tensor transfers, single-core
 correctness, shared GEMM with zero and nonzero products, repeated launches,
-reduction workloads, collectives and loops.
+reduction workloads, collectives, loops, runtime checks and attention.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \
@@ -108,7 +117,6 @@ python -m pytest -v \
   testing/python/tenstorrent/hardware/test_multicore_summa.py \
   --timeout-method=thread
 ```
-
 
 ### SUMMA data movement schedules
 
@@ -181,3 +189,33 @@ PipeNet allocations. Lines beginning with `DST_METRICS` contain the full
 matrix PCC, one relative L2 error per core, and maximum absolute error.
 See [SUMMA measurements](../../../../benchmark/tenstorrent/summa_dst.md)
 for the results and profiler workflow.
+
+## Acceptance report and long runs
+
+Run one board at a time with pytest-timeout installed. Choose a fresh
+directory per run. The architecture override must match both TTNN and the
+opened physical device. A simulator is recorded separately.
+
+```bash
+unset TTLANG_COMPILE_ONLY
+export TILELANG_TT_HARDWARE_REPORT=build/tt-validation/run.json
+export TILELANG_TT_ENDURANCE_DIR=build/tt-validation/endurance
+export TILELANG_TT_ENDURANCE_ROUNDS=104
+python -m pytest -v -rs testing/python/tenstorrent/hardware --timeout-method=thread
+```
+
+The [endurance cases](test_endurance.py) run AllGather, sum AllReduce and
+a two-block state update. Each case reuses its output and checks every
+launch. Set between 1 and 10000 rounds. A run of 104 exercises both input
+offset wraparounds. Each case has a 300-second timeout. Without a round
+count these three cases are skipped.
+
+The optional [JSON report](report.py) records the checkout revision, compiler
+builds, target, case status and elapsed time. For measured cases it records
+program and Tensor metadata and numerical comparisons. Null seeds identify
+deterministic inputs and omitted tolerances use PyTorch defaults. The
+per-case endurance files retain the last checked round. Preserve the pytest
+log and process exit code alongside the report. An abrupt termination leaves
+a running case and no final exit code. Use the log to distinguish a timeout
+from a crash. Missing devices produce skips with no observed target. Check
+the results even if pytest exits successfully.
