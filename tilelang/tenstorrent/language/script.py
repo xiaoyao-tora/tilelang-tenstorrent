@@ -6,6 +6,8 @@ from tvm import ir, tirx
 import tvm.tirx.script.parser as _tirx_parser
 
 
+from .numeric import UNARY_INTRINSICS
+
 _FIXED_DTYPES = {
     "is_src": "bool",
     "is_dst": "bool",
@@ -25,6 +27,7 @@ _FIXED_DTYPES = {
 }
 
 _DYNAMIC_DTYPE = {
+    *UNARY_INTRINSICS,
     "dfb_operand",
     "dfb_load",
     "compute_broadcast",

@@ -88,14 +88,9 @@ class TTNNKernelAdapter(BaseKernelAdapter):
             if storage_format not in formats:
                 raise NotImplementedError(f"TTNN runtime storage_format {storage_format!r} is not supported")
             return getattr(self._ttnn, formats[storage_format])
-        mapping = {
-            "bfloat16": self._ttnn.bfloat16,
-            "float32": self._ttnn.float32,
-        }
-        try:
-            return mapping[dtype]
-        except KeyError as error:
-            raise NotImplementedError(f"TTNN runtime dtype {dtype!r} is not supported") from error
+        if dtype not in ("bfloat16", "float32", "int32", "uint32", "uint16"):
+            raise NotImplementedError(f"TTNN runtime dtype {dtype!r} is not supported")
+        return getattr(self._ttnn, dtype)
 
     def _memory_config(self, memory_space: str):
         mapping = {

@@ -5,6 +5,8 @@ checks bounded DFB storage, asynchronous copies and randomized stream scheduling
 BF16 uses FP32 storage with round-to-nearest, ties-to-even conversion.
 """
 
+import math
+
 import numpy as np
 from tilelang import tvm
 from tilelang.tenstorrent import device_ir as D
@@ -252,7 +254,7 @@ def interpret_values(mod, tensors):
     mod = D.expand_current_device_tables(mod)
     arrays = [np.array(value, copy=True) for value in tensors]
     dfbs, acquired, values, loop_states = {}, {}, {}, {}
-    descriptors = {int(value.value_id): value for value in mod.attrs["tt.compute_value_table"]}
+    descriptors = {int(value.value_id): value for value in mod.attrs.get("tt.compute_value_table", ())}
     dfb_descriptors = {int(dfb.dfb_id): dfb for dfb in mod.attrs["tt.dfb_table"]}
     streams = [list(_calls(func.body)) for func in mod.functions.values()]
     cursors = [0] * len(streams)
@@ -297,6 +299,24 @@ def interpret_values(mod, tensors):
                 "tirx.sqrt": np.sqrt,
                 "tirx.rsqrt": lambda value: 1 / np.sqrt(value),
                 "tirx.abs": np.abs,
+                "tirx.sigmoid": lambda x: 1 / (1 + np.exp(-x)),
+                "tirx.tan": np.tan,
+                "tirx.asin": np.arcsin,
+                "tirx.acos": np.arccos,
+                "tirx.atan": np.arctan,
+                "tirx.trunc": np.trunc,
+                "tl.tt.neg": np.negative,
+                "tl.tt.relu": lambda x: np.maximum(x, 0),
+                "tl.tt.recip": np.reciprocal,
+                "tl.tt.sign": np.sign,
+                "tl.tt.gelu": lambda x: x * 0.5 * (1 + np.vectorize(math.erf)(x / math.sqrt(2))),
+                "tl.tt.silu": lambda x: x / (1 + np.exp(-x)),
+                "tl.tt.hardsigmoid": lambda x: np.clip(x / 6 + 0.5, 0, 1),
+                "tl.tt.expm1": np.expm1,
+                "tl.tt.square": np.square,
+                "tl.tt.softsign": lambda x: x / (1 + np.abs(x)),
+                "tl.tt.signbit": np.signbit,
+                "tl.tt.frac": lambda x: x - np.trunc(x),
             }
             assert name in unary, name
             return _round(unary[name](expression(expr.args[0], maps)), expr.dtype)

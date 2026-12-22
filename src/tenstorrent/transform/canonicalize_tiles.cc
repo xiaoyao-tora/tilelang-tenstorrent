@@ -7,6 +7,7 @@
 #include "../ir/device_ir.h"
 #include "../op/builtin.h"
 #include "attr.h"
+#include "compute_support.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -422,12 +423,7 @@ private:
       Require(op != nullptr && call->args.size() == 1,
               "only known pure unary Call operations are supported");
       const std::string name = op->name;
-      Require(name == "tirx.exp" || name == "tirx.exp2" || name == "tirx.log" ||
-                  name == "tirx.log2" || name == "tirx.sqrt" ||
-                  name == "tirx.rsqrt" || name == "tirx.tanh" ||
-                  name == "tirx.sin" || name == "tirx.cos" ||
-                  name == "tirx.fabs" || name == "tirx.floor" ||
-                  name == "tirx.ceil",
+      Require(IsSupportedComputeUnary(name),
               "Call operation '" + name +
                   "' is not a supported pure unary expression");
       static auto effects = Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");

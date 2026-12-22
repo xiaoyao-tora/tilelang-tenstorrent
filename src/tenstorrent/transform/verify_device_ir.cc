@@ -177,7 +177,7 @@ bool IsCurrentDeviceOp(const std::string &op_name) {
       "tl.tt.gemm_update",
       "tl.tt.accumulator_materialize",
   };
-  return allowed.count(op_name) != 0;
+  return allowed.count(op_name) != 0 || IsSupportedComputeUnary(op_name);
 }
 
 bool IsRecordPipeOperation(const tirx::CallNode *call) {

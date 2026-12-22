@@ -4,6 +4,8 @@ import math
 
 from tvm import tirx
 
+from ..language.numeric import UNARY_INTRINSICS
+
 
 _BINARY = {tirx.Add: "add", tirx.Sub: "sub", tirx.Mul: "mul", tirx.Div: "div", tirx.Min: "min", tirx.Max: "max"}
 # Integer tiles survive TT-Lang lowering only through SFPU integer binary ops and
@@ -15,7 +17,10 @@ _FLOAT_DTYPES = ("bfloat16", "float32")
 # ttl.fill takes a constant F32Attr. Bound the number of static fill/store
 # alternatives per loop scalar even for loops with much larger trip counts.
 _MAX_LOOP_FILLS = 32
+_COMPARISONS = {tirx.EQ: "eq", tirx.NE: "ne", tirx.LT: "lt", tirx.GT: "gt"}
 _UNARY = {
+    **{f"tl.tt.{name}": name for name in UNARY_INTRINSICS},
+    **{f"tirx.{name}": name for name in ("sigmoid", "tan", "asin", "acos", "atan", "trunc")},
     "tirx.exp": "exp",
     "tirx.exp2": "exp2",
     "tirx.log": "log",
@@ -35,6 +40,23 @@ _LOADS = (
     "tl.tt.dfb_load",
     "tl.tt.compute_value_load",
 )
+
+
+def _comparison_mask(expr):
+    # TT-Lang compares return a floating mask, not a general Select.
+    predicate = expr.condition
+    if (
+        type(predicate) not in _COMPARISONS
+        or str(expr.dtype) not in _FLOAT_DTYPES
+        or predicate.a.dtype != expr.dtype
+        or predicate.b.dtype != expr.dtype
+        or not isinstance(expr.true_value, tirx.FloatImm)
+        or expr.true_value.value != 1
+        or not isinstance(expr.false_value, tirx.FloatImm)
+        or expr.false_value.value != 0
+    ):
+        raise NotImplementedError("TTL comparisons require matching BF16/FP32 tiles and a 1/0 Select mask")
+    return predicate
 
 
 def check_expression(expr, scalar_dtype=None):
@@ -59,6 +81,10 @@ def check_expression(expr, scalar_dtype=None):
         if dtype in _INTEGER_DTYPES or (str(expr.value.dtype) in _INTEGER_DTYPES and not isinstance(expr.value, tirx.IntImm)):
             raise NotImplementedError("TTL casts involving integer tiles are unsupported")
         check_expression(expr.value, expr.dtype)
+    elif isinstance(expr, tirx.Select):
+        predicate = _comparison_mask(expr)
+        check_expression(predicate.a, expr.dtype)
+        check_expression(predicate.b, expr.dtype)
     elif type(expr) in _BINARY:
         check_expression(expr.a, expr.dtype)
         check_expression(expr.b, expr.dtype)
@@ -185,6 +211,9 @@ class ExpressionEmitter:
                     return self.emit_broadcast(expr.value, widen=True)
                 return self.e.widen_block(self.emit(expr.value))
             return ttl.typecast(self.tensor_type(expr.dtype), self.emit(expr.value))
+        if isinstance(expr, tirx.Select):
+            predicate = _comparison_mask(expr)
+            return getattr(ttl, _COMPARISONS[type(predicate)])(self.emit(predicate.a, expr.dtype), self.emit(predicate.b, expr.dtype))
         if type(expr) in _BINARY:
             return getattr(ttl, _BINARY[type(expr)])(self.emit(expr.a, expr.dtype), self.emit(expr.b, expr.dtype))
         if isinstance(expr, tirx.Call) and expr.op.name in _LOADS:

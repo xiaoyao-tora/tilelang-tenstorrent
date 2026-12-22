@@ -321,3 +321,22 @@ def test_jit_dispatch_selects_ttnn_adapter(monkeypatch):
     )
     assert isinstance(adapter, FakeAdapter)
     assert calls[0]["device_artifact"] is artifact.device_artifact
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "uint16"])
+@pytest.mark.parametrize("preallocated", [False, True])
+def test_ttnn_integer_arguments(monkeypatch, dtype, preallocated):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    adapter.tensor_abi = tuple(replace(abi, dtype=dtype) for abi in adapter.tensor_abi)
+    device = _Device()
+    device_dtype = object()
+    setattr(ttnn, dtype, device_dtype)
+    tensors = [_Tensor((32, 32), device_dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for _ in range(3)]
+    output = adapter(*(tensors if preallocated else tensors[:2]))
+    assert output.dtype is device_dtype
+    if preallocated:
+        assert output is tensors[-1]
+    tensors[2].dtype = ttnn.float32
+    with pytest.raises(ValueError, match="argument 2 dtype mismatch"):
+        adapter(*tensors)
+    assert compiled.calls == [(*tensors[:2], output)]

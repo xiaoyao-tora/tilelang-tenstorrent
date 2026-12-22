@@ -183,3 +183,22 @@ separate validation levels.
 The [hardware suite](../../../testing/python/tenstorrent/hardware/README.md#recorded-hardware-results)
 records 13 passing cases on Wormhole B0 through the TTNN adapter, including the
 opt-in 2x2 BF16 SUMMA case.
+
+## Numerical primitives
+
+The TTNN adapter checks and allocates BF16, FP32, INT32, UINT32 and UINT16
+tensors. Integer tile operations are same-type add, subtract, multiply and
+broadcast. A scalar constant or a cast involving an integer tensor is outside
+that subset.
+
+In a `T.Tiles` expression, `T.gt(x, y)`, `T.lt`, `T.eq` and `T.ne` return 1
+or 0 in the common BF16 or FP32 input dtype. Lower retains the predicate and
+a typed Select. TTL emission recognizes exactly those masks. General Select,
+Boolean tensor storage and integer comparisons are unsupported.
+
+Use `T.neg`, `T.relu`, `T.sigmoid`, `T.recip`, `T.tan`, `T.asin`, `T.acos`,
+`T.atan`, `T.sign`, `T.gelu`, `T.silu`, `T.hardsigmoid`, `T.expm1`, `T.square`,
+`T.softsign`, `T.signbit`, `T.frac` and `T.trunc` for the corresponding
+TT-Lang primitives. They preserve the floating tile dtype. The CPU reference
+checks the logical operations. Numerical tolerances on silicon depend on the
+underlying TT-Metal implementation.
