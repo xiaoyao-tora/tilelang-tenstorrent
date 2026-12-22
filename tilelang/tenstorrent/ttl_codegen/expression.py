@@ -54,7 +54,9 @@ def check_expression(expr, scalar_dtype=None):
             "elementwise add, sub, mul and broadcast (ConvertTTLTileOpsToTTKernel.cpp:427,487)"
         )
     if isinstance(expr, tirx.Cast):
-        if dtype in _INTEGER_DTYPES or (str(expr.value.dtype) in _INTEGER_DTYPES and not isinstance(expr.value, (tirx.IntImm, tirx.Var))):
+        # Without an enclosing statement there is no proof that a Var is
+        # a bounded loop counter. Only _loop_tile can make that distinction.
+        if dtype in _INTEGER_DTYPES or (str(expr.value.dtype) in _INTEGER_DTYPES and not isinstance(expr.value, tirx.IntImm)):
             raise NotImplementedError("TTL casts involving integer tiles are unsupported")
         check_expression(expr.value, expr.dtype)
     elif type(expr) in _BINARY:
