@@ -12,9 +12,9 @@ environment is unavailable.
 
 ## Recorded hardware results
 
-The Wormhole B0 runs covered the default tests, the original SUMMA
-schedules and DST-resident SUMMA. The two shared GEMM accumulation tests were
-added later and await device validation.
+Previous Wormhole B0 runs covered the default tests, the original SUMMA
+schedules and DST-resident SUMMA. The shared GEMM tests and the revised repeated
+launch tests await device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -54,13 +54,18 @@ device deadlocks.
 
 ## Run
 
-Run the 14 default cases covering TTNN tensor transfers, single-core
+Run the 15 default cases covering TTNN tensor transfers, single-core
 correctness, shared GEMM with zero and nonzero products, and repeated launches.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \
   --timeout-method=thread
 ```
+
+The repeated launch tests compile once and run four additions with expected
+values 11, 14, 17, and 20. One test reuses a single output address and the
+other alternates two preallocated outputs. Both check object identity,
+address stability, and the result of every launch.
 
 Set `TILELANG_TT_RUN_EXPERIMENTAL_SUMMA=1` to run the original multi-core
 SUMMA suite. The test uses a subprocess so that a native compiler or device
