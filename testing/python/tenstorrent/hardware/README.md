@@ -13,8 +13,8 @@ environment is unavailable.
 ## Recorded hardware results
 
 Previous Wormhole B0 runs covered the default tests, the original SUMMA
-schedules and DST-resident SUMMA. The shared GEMM tests, revised repeated launches and
-six reduction workload cases await device validation.
+schedules and DST-resident SUMMA. The shared GEMM tests, revised repeated launches,
+six reduction workload cases and 14 collective cases await device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -31,6 +31,7 @@ The suite checks launch, numerical correctness, and completion for these
 cases. Blackhole silicon validation is pending.
 Full-K FP32 fragment accumulation requires the explicit DST strategy.
 Guarded DFB selection is supported for balanced loads, receives and AllGather copies.
+Required full-K FP32 matmul still blocks tensor-parallel linear workloads.
 
 ## Environment
 
@@ -61,9 +62,16 @@ the same inputs and independent PyTorch references as the CPU Device IR
 tests. Report each target separately, including any row reduction precision
 warnings or numerical failures.
 
-Run the 21 default cases covering TTNN tensor transfers, single-core
-correctness, shared GEMM with zero and nonzero products, repeated launches
-and reduction workloads.
+[Collective tests](test_collectives.py) check every output rank and round
+against a PyTorch reference. They cover row, column and full-grid groups,
+both gather axes, multi-tile contributions and sum, max and min AllReduce.
+The inputs are small finite integers with exactly representable partial sums.
+Each case starts with a NaN-filled output and has a 120-second timeout.
+Run with pytest-timeout enabled and record timeouts separately from mismatches.
+
+Run the 35 default cases covering TTNN tensor transfers, single-core
+correctness, shared GEMM with zero and nonzero products, repeated launches,
+reduction workloads and collectives.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \
