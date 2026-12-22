@@ -184,8 +184,10 @@ The suite covers the 13 shapes above, a 32-stage reduction, the eight-tile
 BF16 boundary, two input-precision probes, and adversarial rounding checks.
 The B-first cases cover single-core and multicore GEMMs on square and
 rectangular matrices. The square inputs distinguish `A @ B` from `B @ A`.
-Each case launches twice, compares repeated outputs and releases its cached
-PipeNet allocations. Lines beginning with `DST_METRICS` contain the full
+Each case launches twice into separate outputs initialized with NaNs.
+Both outputs must be finite and match exactly, so skipped writes remain
+detectable even when the expected value is zero. The TTNN adapter manages
+its owned PipeNet allocations. Lines beginning with `DST_METRICS` contain the full
 matrix PCC, one relative L2 error per core, and maximum absolute error.
 See [SUMMA measurements](../../../../benchmark/tenstorrent/summa_dst.md)
 for the results and profiler workflow.

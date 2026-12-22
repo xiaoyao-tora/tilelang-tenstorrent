@@ -231,8 +231,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
     def _tensor_slice(self, tensor_id: int, dfb_id: int, starts, extents):
         descriptor = self.tensors[tensor_id]
         block = self.groups[dfb_id].block_shape_in_tiles
-        offsets = plan_tensor_slice(descriptor.shape, descriptor.tile_shape, starts, extents, block)
-        indices = [self.scalar.index_constant(i) if isinstance(i, int) else self.scalar.emit(i) for i in offsets]
+        indices = plan_tensor_slice(descriptor.shape, descriptor.tile_shape, starts, extents, block, tile_index=self.scalar.tile_index)
         tensor_type = self.bindings.ir.RankedTensorType(self.tensor_arguments[tensor_id].type)
         view_type = self.bindings.ir.RankedTensorType.get(
             self.type_converter.static_shape(block, "DFB block shape"),
@@ -309,7 +308,12 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             except KeyError as error:
                 raise RuntimeError(f"DFB stream {identifier} has no pending Tensor copy") from error
             ttl.wait(handle)
-            if identifier in self.reserved and "tt.forward_reserved" not in call.annotations:
+            marker = call.annotations.get("tt.forward_reserved")
+            if marker is not None:
+                if not isinstance(marker, tirx.IntImm) or int(marker) != 1 or identifier not in self.reserved:
+                    raise ValueError("tt.forward_reserved must be 1 on a Tensor load completion")
+                self.forward_reserved.add(identifier)
+            elif identifier in self.reserved:
                 ttl.cb_push(self.cbs[identifier])
                 self.reserved.pop(identifier)
             return
@@ -643,6 +647,12 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             return
 
         send = name == "tl.tt.dfb_pipe_send_record"
+        if send:
+            # The selected pipe reads the front block after a local wait.
+            # Otherwise it reads the write pointer, which must not have advanced.
+            if dfb not in self.values and dfb not in self.forward_reserved:
+                raise ValueError("Pipe send requires a local dfb_wait or a completed Tensor load with tt.forward_reserved")
+            self.forward_reserved.discard(dfb)
         if self.selected_pipe is not None:
             self.pending_pipe_copies[key] = self._pipe_copy(dfb, send)
             return

@@ -59,11 +59,11 @@ def plan_tensor_layout(tensor, launch_grid) -> TensorLayoutPlan:
     return TensorLayoutPlan(shape, tile, grid, (cores[1], cores[0]), dtype)
 
 
-def plan_tensor_slice(shape, tile_shape, offsets, extents, block_shape):
+def plan_tensor_slice(shape, tile_shape, offsets, extents, block_shape, *, tile_index=None):
     """Keep full-rank indices even when the DFB omits leading singleton axes.
 
-    Lower has proved alignment for symbolic starts. Keep their tile indices
-    symbolic until the emitter resolves the enclosing Core and loop bindings.
+    When emitting TTL, tile_index proves alignment under the current loop
+    bindings before converting dynamic element offsets to page indices.
     """
     extents = _static(extents, "Tensor slice extents")
     block = _static(block_shape, "DFB block shape")
@@ -81,12 +81,14 @@ def plan_tensor_slice(shape, tile_shape, offsets, extents, block_shape):
         if extent % scale:
             raise NotImplementedError("Tensor slice requires tile-aligned extents")
         if isinstance(offset, (int, tirx.IntImm)):
-            offset = int(offset)
-            if offset < 0 or offset + extent > int(size):
+            if int(offset) < 0 or int(offset) + extent > int(size):
                 raise ValueError("Tensor slice is outside the logical domain")
-            if offset % scale:
+            if int(offset) % scale:
                 raise NotImplementedError("Tensor slice requires tile-aligned offsets")
-            indices.append(offset // scale)
+        if tile_index is not None:
+            indices.append(tile_index(offset, scale))
+        elif isinstance(offset, (int, tirx.IntImm)):
+            indices.append(int(offset) // scale)
         else:
             indices.append(offset // scale if scale != 1 else offset)
     transfer_shape = tuple(extent // scale for extent, scale in zip(extents, scales))[leading:]

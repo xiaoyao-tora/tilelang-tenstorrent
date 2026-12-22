@@ -6,11 +6,10 @@ TT-Lang or TTNN. Selecting Tenstorrent device code generation lazily loads the
 pinned compiler bindings and checks `build_info()["ttlang"]`.
 
 The production input is current `tt.ir_stage="device"` IR returned by the
-fixed Tenstorrent Lower pipeline. Codegen trusts that Pass 13 already verified
-the Device contract. It does not repeat `VerifyTenstorrentDeviceIR` and does
-not perform a whole-module mapping preflight. Type, resource, statement and
-expression emitters report unsupported mappings while constructing a temporary
-TTL module.
+fixed Tenstorrent Lower pipeline. The default path trusts the Device verifier
+in Pass 13. The explicit DST GEMM path repeats `VerifyTenstorrentDeviceIR`
+before reconstructing the TRISC reduction. Emitters check individual mappings
+while constructing a temporary TTL module.
 
 The emitter consumes the three shared TRISC/NCRISC/BRISC functions in
 `tt.kernel_order`. It creates typed Tensor layouts, logical DFB bindings,
@@ -18,6 +17,12 @@ explicit DFB lifecycle operations, SCF control flow, compute SSA values and
 PipeNet record regions. Resource aliases and inline kinded references are
 resolved from the current Device body. The emitter uses descriptor families
 for typed lookup.
+
+For serial and pipelined loops with a negative lower bound, the emitter
+counts from zero and restores the original index inside the loop. This keeps
+the generated unsigned loop counter in range. The scalar analyzer uses the
+original loop bounds to prove tile alignment before converting each Tensor
+slice offset to a page index. An unproven offset stops TTL generation.
 
 Device pipeline loops retain `tt.pipeline_stages` and
 `tt.pipeline_wait_policy`. For N iterations and S stages, the delayed
@@ -51,6 +56,11 @@ at its source and a receive selects it at its destination. Only copy and wait
 run inside each matching PipeNet callback. The enclosing Device guards and
 loops own the reservation, publication and occurrence count. Multicast keeps
 its complete destination range.
+
+For a direct send from a Tensor load, `tt.forward_reserved=1` on
+`dfb_copy_wait` keeps the current CB write slot reserved until the outgoing
+transfer completes. Sending an already published block requires a local
+`dfb_wait` so TT-Lang selects the read pointer.
 
 Before creating Pipe attributes, the emitter counts static schedule events
 per launch coordinate across all PipeNets. A send contributes one event

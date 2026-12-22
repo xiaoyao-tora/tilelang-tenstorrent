@@ -284,6 +284,7 @@ struct ResourceVersion {
   bool loop_result{false};
   bool pipeline_repeated{false};
   int64_t recurrence_release_depth{-1};
+  bool line_delivery{false};
 };
 
 struct LoopCarriedValuePlan {
@@ -654,6 +655,7 @@ public:
 
   void FinalizeMulticore() {
     for (size_t id = 0; id < resources_.size(); ++id) {
+      DrainUnusedLineDelivery(id, ComputeStatements());
       if (live_.count(id) && resources_[id].consumer.empty()) {
         resources_[id].consumer = "ncrisc";
         Wait(TransferStatements(), id, frontend_->span);
@@ -1331,6 +1333,7 @@ private:
 
     for (size_t id = resource_begin; id < loop_resource_end; ++id) {
       ResourceVersion &resource = resources_[id];
+      DrainUnusedLineDelivery(id, &scope.compute);
       if (resource.transaction_count >
           std::numeric_limits<int64_t>::max() / extent)
         ThrowUnsupported("structured loop DFB transaction count overflows");
@@ -2827,8 +2830,9 @@ private:
     const bool includes_source = bx <= sx && sx < ex && by <= sy && sy < ey;
     bool row = ey - by == 1 && ex - bx > 1;
     bool column = ex - bx == 1 && ey - by > 1;
-    if (row_col_schedule_ && contract->value == "collective" &&
-        includes_source && (row || column)) {
+    const bool line_broadcast =
+        contract->value == "collective" && includes_source && (row || column);
+    if (row_col_schedule_ && line_broadcast) {
       // A boundary source can multicast to a single remote-only rectangle.
       // When the same panel is both operands, its local definition already
       // has the logical broadcast result on the source core.
@@ -2865,7 +2869,8 @@ private:
     if (destination) {
       Call endpoint(DataType::Void(), tenstorrent::pipe_recv(),
                     {Integer(0), call->args[1]}, annotations, call->span);
-      PlanPipe(endpoint);
+      int64_t received = PlanPipe(endpoint);
+      resources_[received].line_delivery = line_broadcast;
     }
   }
 
@@ -3179,7 +3184,7 @@ private:
     return id;
   }
 
-  void PlanPipe(const Call &call, bool reuse_source_generation = false) {
+  int64_t PlanPipe(const Call &call, bool reuse_source_generation = false) {
     auto descriptor = call->annotations.Get("tt.pipe_record");
     if (!descriptor.has_value())
       ThrowMalformed("Pipe operation lacks normalized record metadata");
@@ -3223,6 +3228,18 @@ private:
     Stmt completion =
         IssuePipeEndpoint(record, occurrence, send, id, body, call->span);
     body->push_back(completion);
+    return id;
+  }
+
+  // Keep all receivers on the same compute-input stream, including a Core
+  // that only drains its panel. A same-DM drain could alias the loopback
+  // sender's staging stream. Drain once per transaction in its defining scope.
+  void DrainUnusedLineDelivery(int64_t id, ffi::Array<Stmt> *body) {
+    ResourceVersion &resource = resources_[id];
+    if (!resource.line_delivery || !resource.consumer.empty())
+      return;
+    resource.consumer = "trisc";
+    Wait(body, id, resource.metadata->source_span);
   }
 
   void PlanLineBroadcast(const Call &call, const ffi::Array<Integer> &record,
@@ -3247,6 +3264,7 @@ private:
         MoveTensorLoadToPipe(current->second);
       if (reuse_local) {
         payload = current->second;
+        resources_[payload].line_delivery = true;
         // Defer publication of this reservation until its multicast completes.
         auto eval = Downcast<Evaluate>(body->back());
         Call wait = Downcast<Call>(eval->value);
@@ -3266,6 +3284,7 @@ private:
         NormalizeToAccessRegion(call->args[1], kAccessWrite).region;
     FullRegion(dst);
     int64_t received = Write(dst->buffer, slot);
+    resources_[received].line_delivery = true;
     Reserve(body, received, call->span);
     Stmt recv_wait = IssuePipeEndpoint(record, NextOccurrence(record, false),
                                        false, received, body, call->span);
@@ -3492,8 +3511,15 @@ PrimFunc MakeSlotFunction(const PrimFunc &frontend, const Target &target,
     if (!buffer.has_value()) {
       ThrowMalformed("slot Tensor ABI parameter has no Buffer");
     }
-    params.push_back(parameter);
-    buffer_map.Set(parameter, buffer.value());
+    // The global Tensor index is shared, but each slot is a separate
+    // PrimFunc and owns its parameter and buffer data variables.
+    Var local = parameter.copy_with_suffix("");
+    Buffer binding = buffer.value();
+    binding.CopyOnWrite()->data = binding->data.same_as(parameter)
+                                      ? local
+                                      : binding->data.copy_with_suffix("");
+    params.push_back(local);
+    buffer_map.Set(local, binding);
   }
 
   const ffi::String symbol = operation + "_" + slot;

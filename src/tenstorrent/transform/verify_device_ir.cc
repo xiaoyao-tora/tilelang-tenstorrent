@@ -4890,6 +4890,11 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           Check(*constant >= 0,
                 std::string(label) + " resolves to a negative ID");
       };
+      if (auto marker = call->annotations.Get("tt.forward_reserved")) {
+        const auto *value = marker.value().as<IntImmNode>();
+        Check(call->op.same_as(dfb_copy_wait()) && value && value->value == 1,
+              "tt.forward_reserved must be 1 on a Tensor load completion");
+      }
       if (call->op.same_as(dfb_reserve()) || call->op.same_as(dfb_wait()) ||
           call->op.same_as(dfb_release()) ||
           call->op.same_as(dfb_copy_wait())) {
@@ -5903,10 +5908,16 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                     owner == descriptor->producer_slot &&
                     active_producer_transaction.count(resource);
                 if (forwarding) {
-                  auto &entry = state(producer_key(resource));
-                  Check(entry.produced ||
-                            reserved_for_send.count(producer_key(resource)),
-                        "record forwarding must follow Tensor copy completion");
+                  // TT-Lang sends from the write pointer unless this slot
+                  // acquired the published block with a wait. A wait on a
+                  // different slot cannot justify sending after push_back.
+                  LocalKey key = producer_key(resource);
+                  const auto &entry = state(key);
+                  Check(reserved_for_send.count(key) ||
+                            (entry.produced && entry.waited &&
+                             entry.consumer_slot == owner),
+                        "Pipe send requires a local dfb_wait or a completed "
+                        "Tensor load with tt.forward_reserved");
                 } else {
                   use(resource);
                 }

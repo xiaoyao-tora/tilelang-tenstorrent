@@ -44,6 +44,7 @@ def _transaction(sequence, index, selector):
 
 _TRANSIENT_STATE_FACTORIES = {
     "reserved": dict,
+    "forward_reserved": set,
     "values": dict,
     "pending_copies": dict,
     "pending_pipe_copies": dict,
@@ -124,12 +125,13 @@ class TTLStatementEmitterMixin:
             self.emit_sblock(statement)
             return
         if isinstance(statement, tirx.For):
-            if "tt.pipeline_stages" in statement.annotations:
-                with self.scalar.pipeline_indices(statement):
-                    if self.function.attrs["tt.kernel_slot"] == "ncrisc" and emit_transfer_window(self, statement):
-                        return
-                    self.emit_for(statement, rebase=int(statement.min) < 0)
-            else:
+            with self.scalar.loop_indices(statement):
+                if (
+                    "tt.pipeline_stages" in statement.annotations
+                    and self.function.attrs["tt.kernel_slot"] == "ncrisc"
+                    and emit_transfer_window(self, statement)
+                ):
+                    return
                 self.emit_for(statement)
             return
         if isinstance(statement, tirx.IfThenElse):
@@ -295,9 +297,10 @@ class TTLStatementEmitterMixin:
         self.next_private_cb += 1
         return cb
 
-    def emit_for(self, statement, *, rebase=False) -> None:
+    def emit_for(self, statement) -> None:
         # The pinned compiler lowers SCF indices to size_t. Never use a
         # negative starting index as the unsigned loop counter.
+        rebase = int(statement.min) < 0
         lower = self.scalar.index_constant(0) if rebase else self.scalar.emit(statement.min)
         upper = self.bindings.arith.addi(lower, self.scalar.emit(statement.extent))
         step = self.scalar.index_constant(1)

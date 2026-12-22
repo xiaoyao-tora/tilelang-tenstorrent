@@ -73,12 +73,17 @@ kernel = make_summa(
 ```
 
 In a custom `@T.prim_func`, set `T.func_attr({"tt.gemm_accumulation": "dst"})`.
-Use a full rank-2 fragment. Call `T.clear` before a static, positive
-`T.serial` loop. Supply two DFB panels and issue one
+Use a full rank-2 fragment. Call `T.clear` before a static `T.serial`
+loop with a positive trip count. Supply two DFB panels and issue one
 `T.gemm(a, b, acc, clear_accum=False)` per iteration. After the loop,
 copy the complete result to a disjoint output block on each core.
 Intermediate consumers, fused epilogues, transposes, Split-K, dynamic
 shapes and `T.Pipelined` are unsupported.
+
+The loop may start below zero. For example, `T.serial(-1, 1)` with
+`(k + 1) * 32` selects panels starting at 0 and 32. TTL code generation
+requires provably tile-aligned Tensor copy offsets on every iteration.
+An offset such as `k * 32 + 16` requires a cross-tile read and is rejected.
 
 On Wormhole B0 and Blackhole the output block needs
 `(block_m // 32) * (block_n // 32)` slots in double-buffered DST.

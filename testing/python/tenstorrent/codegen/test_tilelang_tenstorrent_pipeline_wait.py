@@ -1,4 +1,4 @@
-"""A delayed window reads ahead and drains old outputs without reusing a live CB."""
+"""Check serial and pipelined Tensor transfers, including signed loop indices."""
 
 import importlib.util
 import operator
@@ -26,6 +26,53 @@ def _index(value, iv=None, iteration=0):
         return lhs // rhs if op.name == "arith.floordivsi" else lhs % rhs
     arithmetic = {"arith.addi": operator.add, "arith.subi": operator.sub, "arith.muli": operator.mul}
     return arithmetic[op.name](*(_index(arg, iv, iteration) for arg in op.operands))
+
+
+@pytest.mark.parametrize("start,col_offset,row_offset", [(-2, 0, 0), (-1, 32, 0), (0, 16, 0), (0, 0, 16), (1, 0, 32)])
+@pytest.mark.parametrize("accumulation,dtype", [("default", "bfloat16"), ("dst", "bfloat16"), ("dst", "float32")])
+def test_serial_gemm_page_indices(start, col_offset, row_offset, accumulation, dtype):
+    pytest.importorskip("ttl")
+
+    @T.prim_func
+    def program(a: T.Tensor((32, 96), "bfloat16"), b: T.Tensor((96, 32), "bfloat16"), out: T.Tensor((32, 32), "bfloat16")):
+        T.func_attr({"tt.gemm_accumulation": accumulation})
+        with T.Kernel(1, 1, threads=1):
+            lhs = T.alloc_shared((32, 32), "bfloat16")
+            rhs = T.alloc_shared((32, 32), "bfloat16")
+            acc = T.alloc_fragment((32, 32), dtype)
+            T.clear(acc)
+            for k in T.serial(start, start + 2):
+                col = (k - start) * 32 + col_offset
+                row = (k - start) * 32 + row_offset
+                T.copy(a[:, col : col + 32], lhs)
+                T.copy(b[row : row + 32, :], rhs)
+                T.gemm(lhs, rhs, acc, clear_accum=False)
+            T.copy(acc, out)
+
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
+    if col_offset % 32 or row_offset % 32:
+        # Region normalization now proves alignment before TTL emission.
+        with pytest.raises(NotImplementedError, match="Tensor slice.*tile-aligned"):
+            lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+        return
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    artifact = codegen.build_ttl_without_compile(device, target)
+    with artifact.context:
+        funcs = {f.sym_name.value: f for f in artifact.body.operations}
+        for slot in ("main_ncrisc", "main_trisc"):
+            block = funcs[slot].body.blocks[0]
+            if slot == "main_trisc" and accumulation == "dst":
+                section = next(op for op in block.operations if op.operation.name == "ttl.dst_section")
+                block = section.body.blocks[0]
+            (loop,) = [op for op in block.operations if op.operation.name == "scf.for"]
+            begin, end, step = map(_index, loop.operands)
+            # Both slots must execute two iterations after lowering to size_t.
+            assert begin >= 0 and step == 1 and end - begin == 2
+            if slot == "main_ncrisc":
+                a_view, b_view = [op for op in loop.body.operations if op.operation.name == "ttl.tensor_slice"]
+                for i, iv in enumerate(range(begin, end)):
+                    assert _index(a_view.operands[2], loop.induction_variable, iv) == i + col_offset // 32
+                    assert _index(b_view.operands[1], loop.induction_variable, iv) == i + row_offset // 32
 
 
 def _check_phase(loop, reads, writes):
@@ -102,17 +149,22 @@ def test_pipeline_wait_schedule(arch, policy, stages, extent, start, monkeypatch
     _check_barriers(compile_kernel(program, arch), bool(lag))
 
 
-@pytest.mark.parametrize("policy", ["delayed", "conservative"])
+@pytest.mark.parametrize("policy", ["delayed", "conservative", "serial"])
 def test_negative_index_division_and_ordered_writes(policy):
     if importlib.util.find_spec("ttl") is None:
         pytest.skip(f"requires pinned TT-Lang compiler {TTLANG_REVISION}")
+
+    def iterations():
+        if policy == "serial":
+            return T.serial(-2, 3)
+        return T.Pipelined(-2, 3, num_stages=3, annotations={"tt.pipeline_wait_policy": policy})
 
     @T.prim_func
     def program(A: T.Tensor((96, 32), "float32"), C: T.Tensor((160, 32), "float32")):
         with T.Kernel(1, 1, threads=1):
             a = T.alloc_shared((32, 32), "float32")
             b = T.alloc_shared((32, 32), "float32")
-            for k in T.Pipelined(-2, 3, num_stages=3, annotations={"tt.pipeline_wait_policy": policy}):
+            for k in iterations():
                 T.copy(A[(k % 3) * 32 : (k % 3 + 1) * 32, :], a)
                 T.copy(A[(k // 3 + 1) * 32 : (k // 3 + 2) * 32, :], b)
                 T.copy(a, C[(k + 2) * 32 : (k + 3) * 32, :])
