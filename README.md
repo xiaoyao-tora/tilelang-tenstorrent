@@ -315,6 +315,10 @@ AllGather, AllReduce, independent transfers, orthogonal broadcasts and
 generated BF16 FlashAttention. Required full-K FP32 matmul still blocks
 the tensor-parallel linear workloads.
 
+The [hardware benchmark](testing/python/tenstorrent/performance/README.md)
+compares Add with TTNN and measures both pipeline policies using the same
+inputs and resources. Run it separately after device correctness checks.
+
 ## Quick Start
 
 The following example defines, compiles, runs, and verifies an FP16 GEMM kernel with FP32 accumulation and a fused ReLU epilogue. It uses PyTorch CUDA tensors; PyTorch uses the same `cuda` device name on ROCm systems. TileLang selects the target automatically from the current environment.

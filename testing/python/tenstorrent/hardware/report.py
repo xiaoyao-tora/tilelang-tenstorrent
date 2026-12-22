@@ -69,19 +69,22 @@ def target_arch(device_name, override=None, simulator=False):
     return actual
 
 
+def checkout_revision():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 class DeviceReport:
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            revision = subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True, stderr=subprocess.DEVNULL
-            ).strip()
-        except (OSError, subprocess.CalledProcessError):
-            revision = None
         self.cases = {}
         self.data = dict(
-            revision=revision,
+            revision=checkout_revision(),
             arch=None,
             simulator=bool(os.getenv("TT_METAL_SIMULATOR")),
             requested_arch=os.getenv("TILELANG_TT_ARCH"),

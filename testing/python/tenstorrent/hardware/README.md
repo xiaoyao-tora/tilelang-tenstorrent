@@ -219,3 +219,6 @@ log and process exit code alongside the report. An abrupt termination leaves
 a running case and no final exit code. Use the log to distinguish a timeout
 from a crash. Missing devices produce skips with no observed target. Check
 the results even if pytest exits successfully.
+
+For timing and regression thresholds use the separate
+[hardware benchmark](../performance/README.md) on an idle board.
