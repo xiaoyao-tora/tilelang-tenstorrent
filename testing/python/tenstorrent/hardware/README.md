@@ -13,8 +13,8 @@ environment is unavailable.
 ## Recorded hardware results
 
 Previous Wormhole B0 runs covered the default tests, the original SUMMA
-schedules and DST-resident SUMMA. The shared GEMM tests and the revised repeated
-launch tests await device validation.
+schedules and DST-resident SUMMA. The shared GEMM tests, revised repeated launches and
+six reduction workload cases await device validation.
 
 | Coverage | Passed cases |
 | --- | ---: |
@@ -54,8 +54,16 @@ device deadlocks.
 
 ## Run
 
-Run the 15 default cases covering TTNN tensor transfers, single-core
-correctness, shared GEMM with zero and nonzero products, and repeated launches.
+[Reduction workload tests](test_reduction_workloads.py) check both broadcast
+outputs at two grid sizes, mixed and all-FP32 LayerNorm, RMSNorm over
+several input scales and stable Softmax with large logits. They share
+the same inputs and independent PyTorch references as the CPU Device IR
+tests. Report each target separately, including any row reduction precision
+warnings or numerical failures.
+
+Run the 21 default cases covering TTNN tensor transfers, single-core
+correctness, shared GEMM with zero and nonzero products, repeated launches
+and reduction workloads.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \

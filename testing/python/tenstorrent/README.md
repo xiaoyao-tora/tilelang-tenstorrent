@@ -8,8 +8,8 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
   formation, compute, accumulator, and composition tests.
 - `device_ir/`: Device IR schema, verification, compaction, resource, and
   lifetime tests.
-- `semantics/`: CPU/NumPy logical reference models. These are not hardware
-  execution tests.
+- `semantics/`: CPU logical reference models and comparisons against NumPy
+  and PyTorch. Hardware execution is covered separately.
 - `backend/`: target registration, capabilities, and lazy backend imports.
 - `codegen/`: TTL emission and optional TT-Lang boundary tests.
 - [`e2e/`](e2e/README.md) runs complete kernels through TTNN and checks every
@@ -22,8 +22,8 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
   Its registry records stable variants, capability tags, required stages, and
   architectures; workload modules contain no pytest assertions or generated IR.
 - `_support/`: reusable non-test modules. It currently contains the shared
-  Device IR mutation/traversal helpers, round-trip validation, and NumPy
-  reference models. Modules in this directory must not use the `test_` prefix.
+  Device IR mutation/traversal helpers, round-trip validation, NumPy interpreters and
+  shared PyTorch reference cases. Modules in this directory must not use the `test_` prefix.
 
 Superseded Device IR, PipeNet, and versioned TTL-emitter tests are removed from
 active collection; Git history remains their archive. Environment-gated tests

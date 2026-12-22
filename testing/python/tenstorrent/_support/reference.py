@@ -235,6 +235,11 @@ def _round(value, dtype):
     raise AssertionError(f"Unsupported interpreter dtype: {dtype}")
 
 
+def _reduce(source, attrs, domain):
+    reducer = {"sum": np.sum, "max": np.max, "min": np.min}[str(attrs["tt.reduce_kind"].value)]
+    return reducer(source, axis=int(attrs["tt.reduce_axis"]), keepdims=len(domain) == source.ndim)
+
+
 def interpret_values(mod, tensors):
     """Run streams with waits, preserving snapshots after input DFB release."""
     mod = D.expand_current_device_tables(mod)
@@ -349,7 +354,6 @@ def interpret_values(mod, tensors):
                     }
                 )
                 kind = str(attrs["tt.compute_kind"].value)
-                result = current_dfb(args[1]) if kind == "copy" else expression(attrs["tt.expression"], maps)
                 shape = (
                     tuple(
                         map(
@@ -362,6 +366,12 @@ def interpret_values(mod, tensors):
                     if name == "tl.tt.compute_value"
                     else tuple(map(int, attrs["tt.logical_domain"]))
                 )
+                if kind == "copy":
+                    result = current_dfb(args[1])
+                elif kind == "reduce":
+                    result = _reduce(current_dfb(args[1]), attrs, shape)
+                else:
+                    result = expression(attrs["tt.expression"], maps)
                 result = np.broadcast_to(result, shape).copy()
                 if name == "tl.tt.compute_value":
                     values[args[0]] = _round(result, descriptors[args[0]].buffer.dtype)
@@ -545,8 +555,7 @@ def interpret(mod, inputs, seed=0):
                 if kind == "transpose":
                     result = dfbs[args[1]].swapaxes(-1, -2)
                 elif kind == "reduce":
-                    reducer = {"sum": np.sum, "max": np.max, "min": np.min}[str(attrs["tt.reduce_kind"].value)]
-                    result = reducer(dfbs[args[1]], axis=int(attrs["tt.reduce_axis"]), keepdims=len(domain) == dfbs[args[1]].ndim)
+                    result = _reduce(dfbs[args[1]], attrs, domain)
                 elif kind == "copy":
                     result = dfbs[args[1]]
                 else:
