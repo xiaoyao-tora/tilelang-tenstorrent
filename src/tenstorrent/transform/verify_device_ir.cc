@@ -4223,6 +4223,36 @@ private:
   std::set<std::vector<int64_t>> tiles_;
 };
 
+void VerifyGatherSlice(const Call &call, const DFBDescriptor &input,
+                       const DFBDescriptor &output, int64_t rank,
+                       int64_t group_size, const PipeDescriptor &transport) {
+  int64_t axis = RequireStaticInteger(call->args[2], "all_gather axis");
+  const auto &source = input->block_shape_in_tiles;
+  const auto &destination = output->block_shape_in_tiles;
+  Check(axis >= 0 && axis < static_cast<int64_t>(source.size()) &&
+            (!transport.defined() ||
+             axis == RequireStaticInteger(transport->parameter,
+                                          "all_gather transport axis")),
+        "all_gather axis disagrees with the collective contract");
+  Check(RequireStaticInteger(call->args[3], "all_gather source rank") == rank,
+        "all_gather source rank is missing, repeated or out of order");
+  Check(RequireStaticInteger(call->args[4], "all_gather group size") ==
+            group_size,
+        "all_gather group size disagrees with the collective contract");
+  Check(source.size() == destination.size() &&
+            input->element_dtype == output->element_dtype &&
+            ffi::StructuralEqual()(input->tile_shape, output->tile_shape),
+        "all_gather input and destination tiles are incompatible");
+  for (size_t dim = 0; dim < source.size(); ++dim) {
+    int64_t extent = RequireStaticInteger(source[dim], "all_gather input size");
+    if (dim == static_cast<size_t>(axis))
+      extent = CheckedProduct(extent, group_size, "all_gather slice extent");
+    Check(RequireStaticInteger(destination[dim], "all_gather output size") ==
+              extent,
+          "all_gather slices do not cover the destination shape");
+  }
+}
+
 IRModule VerifyCurrentDeviceModule(IRModule mod) {
   auto diagnostic_expansion =
       mod->GetAttr<Integer>("tt.current_device_table_expansion");
@@ -4581,9 +4611,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       pipe_completions;
   std::map<RecordKey, int64_t> record_send_counts;
   std::map<RecordEndpointKey, int64_t> record_receive_counts;
-  using CollectiveLocalKey = std::tuple<int64_t, int64_t, int64_t, bool>;
-  std::map<CollectiveLocalKey, int64_t> collective_local_counts;
-  std::map<CollectiveLocalKey, std::map<int64_t, int64_t>> collective_local_epochs;
+  struct Contribution {
+    Call call;
+    LocalKey input;
+    LocalKey output;
+    int64_t epoch;
+    int64_t multiplicity;
+  };
+  using CollectiveLocalKey = std::tuple<int64_t, int64_t, int64_t>;
+  std::map<CollectiveLocalKey, std::vector<Contribution>> contributions;
+  std::map<LocalKey, PipeDescriptor> collective_receives;
+  std::map<int64_t, int64_t> site_to_pipe, pipe_to_site;
   bool raw_resource_operand = false;
   const DeviceResourceAliases *current_resource_aliases = nullptr;
   std::function<void(const Stmt &, std::vector<Call> *, size_t, int64_t,
@@ -4876,9 +4914,13 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
         check_dfb(1);
       } else if (call->op.same_as(dfb_local_copy()) ||
                  call->op.same_as(dfb_gather_copy())) {
+        Check(call->args.size() == (call->op.same_as(dfb_local_copy()) ? 2 : 5),
+              "collective local copy has invalid operands");
         check_dfb(0);
         check_dfb(1);
       } else if (call->op.same_as(dfb_collective_reduce())) {
+        Check(call->args.size() == 4,
+              "all_reduce reduction requires three DFBs and an operator");
         check_dfb(0);
         check_dfb(1);
         check_dfb(2);
@@ -5476,6 +5518,14 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                               dynamic_multiplier,
                       "Pipe record receive multiplicity overflows");
                 record_receive_counts[endpoint] += dynamic_multiplier;
+                if (transport->second->kind == "all_gather" ||
+                    transport->second->kind == "all_reduce") {
+                  Check(
+                      collective_receives
+                          .emplace(producer_key(id(call, 2)), transport->second)
+                          .second,
+                      "multiple collective receives for one DFB transaction");
+                }
               }
               return;
             }
@@ -5500,23 +5550,37 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                       (!local_reduce && kind_name == "local_copy"),
                   "local communication operation has the wrong semantic kind");
             auto network = call->annotations.Get("tt.communication_pipe_net");
-            if (network.has_value()) {
-              const auto *net = network.value().as<IntImmNode>();
-              Check(net && net->value >= 0,
-                    "local communication has an invalid PipeNet identity");
-              auto &count =
-                  collective_local_counts[{net->value, x, y, local_reduce}];
-              Check(count <= std::numeric_limits<int64_t>::max() -
-                                 dynamic_multiplier,
-                    "local communication multiplicity overflows");
-              count += dynamic_multiplier;
-              int64_t epoch = Downcast<Integer>(occurrence.value())->value;
-              Check(epoch <= std::numeric_limits<int64_t>::max() - dynamic_multiplier,
-                    "local communication occurrence range overflows");
-              auto &epochs = collective_local_epochs[{net->value, x, y, local_reduce}];
-              ++epochs[epoch];
-              --epochs[epoch + dynamic_multiplier];
+            int64_t epoch = Downcast<Integer>(occurrence.value())->value;
+            if (!network.has_value()) {
+              // Singletons have no transport record. Their only contribution
+              // is a local copy, or rank zero of a one-member gather.
+              Check(!local_reduce &&
+                        (!gather_copy ||
+                         RequireStaticInteger(call->args[4],
+                                              "all_gather group size") == 1),
+                    "collective local copy/reduce multiplicity mismatch: "
+                    "missing PipeNet for a non-singleton");
+              if (gather_copy)
+                VerifyGatherSlice(call, dfb_table.at(id(call, 0)),
+                                  dfb_table.at(id(call, 1)), 0, 1, {});
+              return;
             }
+            const auto *net = network.value().as<IntImmNode>();
+            Check(net && net->value >= 0,
+                  "local communication has an invalid PipeNet identity");
+            // PipeNet IDs are dense, whereas sites also number singletons.
+            Check(site_to_pipe.emplace(communication_site, net->value)
+                              .first->second == net->value &&
+                      pipe_to_site.emplace(net->value, communication_site)
+                              .first->second == communication_site,
+                  "collective communication site disagrees with its PipeNet");
+            LocalKey output = producer_key(id(call, local_reduce ? 2 : 1));
+            if (local_reduce)
+              Check(consumer_key(id(call, 0)) == output,
+                    "all_reduce left fold must update its accumulator");
+            contributions[{net->value, x, y}].push_back(
+                {call, consumer_key(id(call, local_reduce ? 1 : 0)), output,
+                 epoch, dynamic_multiplier});
           };
           for (size_t call_index = 0; call_index < calls.size(); ++call_index) {
             const Call &call = calls[call_index];
@@ -5952,32 +6016,70 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           "collective local multiplicity overflows");
     for (int64_t x = bx; x < ex; ++x)
       for (int64_t y = by; y < ey; ++y) {
-        bool root = x == bx && y == by;
-        int64_t copies = prototype->kind == "all_gather"
-                             ? group_size * occurrences
-                             : (root ? occurrences : 0);
-        int64_t reductions = prototype->kind == "all_reduce" && root
-                                 ? (group_size - 1) * occurrences
-                                 : 0;
-        Check(collective_local_counts[{pipe, x, y, false}] == copies &&
-                  collective_local_counts[{pipe, x, y, true}] == reductions,
+        bool gather = prototype->kind == "all_gather";
+        int64_t local_rank = (y - by) * (ex - bx) + x - bx;
+        if (!gather && local_rank != 0)
+          continue;
+        CollectiveLocalKey key{pipe, x, y};
+        const auto &steps = contributions[key];
+        Check(steps.size() % group_size == 0,
               "collective local copy/reduce multiplicity mismatch");
-        for (bool reduce : {false, true}) {
-          int64_t per_epoch = (reduce ? reductions : copies) / occurrences;
-          int64_t active = 0, previous = 0;
-          for (const auto &[epoch, delta] :
-               collective_local_epochs[{pipe, x, y, reduce}]) {
-            Check(epoch <= occurrences &&
-                      (epoch == previous || active == per_epoch),
-                  "collective local occurrence coverage mismatch");
-            active += delta;
-            previous = epoch;
-          }
-          Check(active == 0 && (previous == occurrences || per_epoch == 0),
+        // A preserved loop represents a whole interval of occurrences. All
+        // ranks in that interval must contribute to the same DFB transaction
+        // in x-fastest order. TTL publishes a gather on its last rank.
+        int64_t epoch = 0;
+        for (size_t start = 0; start < steps.size(); start += group_size) {
+          const auto &first = steps[start];
+          Check(first.multiplicity <= occurrences - epoch,
                 "collective local occurrence coverage mismatch");
+          for (int64_t rank = 0; rank < group_size; ++rank) {
+            const auto &step = steps[start + rank];
+            Check(step.epoch == epoch &&
+                      step.multiplicity == first.multiplicity,
+                  "collective local occurrence coverage mismatch");
+            Check(step.output == first.output,
+                  "collective contributions target different DFB transactions");
+            const Call &call = step.call;
+            if (gather) {
+              Check(call->op.same_as(dfb_gather_copy()),
+                    "all_gather requires a gather copy for every rank");
+              VerifyGatherSlice(call, dfb_table.at(std::get<2>(step.input)),
+                                dfb_table.at(std::get<2>(step.output)), rank,
+                                group_size, prototype);
+            } else if (rank == 0) {
+              Check(call->op.same_as(dfb_local_copy()),
+                    "all_reduce must start with the root's local copy");
+            } else {
+              Check(call->op.same_as(dfb_collective_reduce()) &&
+                        ffi::StructuralEqual()(call->args[3],
+                                               prototype->parameter),
+                    "all_reduce reduction disagrees with the collective "
+                    "contract");
+            }
+            // Slot traversal order is arbitrary. Match the contribution to
+            // its receive only after visiting all producers and consumers.
+            auto recv = collective_receives.find(step.input);
+            if (rank == local_rank) {
+              Check(recv == collective_receives.end() ||
+                        recv->second->pipe_net_id != pipe,
+                    "collective local contribution uses a remote input");
+            } else {
+              Check(recv != collective_receives.end() &&
+                        recv->second->pipe_net_id == pipe &&
+                        recv->second->src_coord->x == bx + rank % (ex - bx) &&
+                        recv->second->src_coord->y == by + rank / (ex - bx),
+                    "collective remote contribution has the wrong source rank");
+            }
+          }
+          epoch += first.multiplicity;
         }
+        Check(epoch == occurrences,
+              "collective local copy/reduce multiplicity mismatch");
+        contributions.erase(key);
       }
   }
+  Check(contributions.empty(),
+        "collective local contribution does not match a PipeNet and Core");
   Check(
       !raw_resource_operand,
       "current Device body contains a raw resource ID instead of a kinded ref");
