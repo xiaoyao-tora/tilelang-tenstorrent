@@ -4161,10 +4161,8 @@ std::vector<size_t> StorageDFBOperandPositions(const Call &call) {
       call->op.same_as(tenstorrent::accumulator_materialize()) ||
       call->op.same_as(tenstorrent::compute_value_store()))
     return {1};
-  if (call->op.same_as(tenstorrent::dfb_pipe_send_record()) ||
-      call->op.same_as(tenstorrent::dfb_pipe_recv_record()) ||
-      call->op.same_as(tenstorrent::dfb_pipe_wait_record()))
-    return {3};
+  if (IsRecordPipeOperation(call.get()))
+    return {PipeStreamOperand(call.get())};
   if (call->op.same_as(tenstorrent::compute_value_gemm()))
     return {1, 2};
   if (call->op.same_as(tenstorrent::gemm_update()) ||
@@ -4234,7 +4232,8 @@ struct StorageSchedule {
 
 StorageSchedule
 BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
-                     const ffi::Array<DFBDescriptor> &dfbs) {
+                     const ffi::Array<DFBDescriptor> &dfbs,
+                     const ffi::Array<PipeTransferDescriptor> &transfers) {
   StorageSchedule result;
   std::map<int64_t, DFBDescriptor> descriptors;
   for (const DFBDescriptor &dfb : dfbs)
@@ -4248,9 +4247,14 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
   std::set<TransferKey> receives;
   using RecordTransferKey =
       std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
-  std::map<RecordTransferKey, bool> record_sends;
-  std::set<RecordTransferKey> record_receives;
   std::set<StorageLocalKey> reserved_for_send;
+  struct RecordEvents {
+    int64_t issue;
+    bool send;
+    bool forwarding;
+    int64_t completion{-1};
+  };
+  std::map<RecordTransferKey, RecordEvents> record_events;
 
   auto add_edge = [&](int64_t source, int64_t destination) {
     if (source != destination)
@@ -4349,35 +4353,60 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
           int64_t resource = static_arg(call, 2);
           RecordTransferKey transfer_key{core_body.x, core_body.y, pipe_net,
                                          record, resource};
-          if (call->op.same_as(tenstorrent::dfb_pipe_send_record())) {
-            const DFBDescriptor &descriptor = descriptors.at(resource);
-            bool forwarding = slot == descriptor->producer_slot &&
-                              descriptor->tensor_backing.has_value();
-            // Different cores can feed this same logical stream from
-            // either a Tensor or a Pipe. Use the local reservation protocol.
-            record_sends[transfer_key] =
-                forwarding || reserved_for_send.count(key(resource));
-          } else {
-            record_receives.insert(transfer_key);
-          }
+          bool send = call->op.same_as(tenstorrent::dfb_pipe_send_record());
+          const DFBDescriptor &descriptor = descriptors.at(resource);
+          // A logical stream may be fed by a Tensor or a Pipe on different
+          // cores. A reserved local panel stays live until the send completes.
+          bool forwarding = send && ((slot == descriptor->producer_slot &&
+                                      descriptor->tensor_backing.has_value()) ||
+                                     reserved_for_send.count(key(resource)));
+          if (!record_events
+                   .emplace(transfer_key, RecordEvents{event, send, forwarding})
+                   .second)
+            ThrowMalformed(
+                "duplicate Pipe record issue for one DFB generation");
         } else if (call->op.same_as(tenstorrent::dfb_pipe_wait_record())) {
           int64_t pipe_net = static_arg(call, 0);
           int64_t record = static_arg(call, 1);
           int64_t resource = static_arg(call, 2);
           RecordTransferKey transfer_key{core_body.x, core_body.y, pipe_net,
                                          record, resource};
-          auto sent = record_sends.find(transfer_key);
-          if (sent != record_sends.end() && sent->second) {
+          auto issued = record_events.find(transfer_key);
+          if (issued == record_events.end() || issued->second.completion >= 0)
+            ThrowMalformed("Pipe record wait requires a unique issue");
+          issued->second.completion = event;
+          if (issued->second.forwarding) {
             if (reserved_for_send.erase(key(resource)))
               result.producers[key(resource)] = event;
             forwarding_completions[key(resource)].push_back(event);
-          } else if (record_receives.count(transfer_key))
+          } else if (!issued->second.send)
             result.producers[key(resource)] = event;
         }
       }
     }
   }
 
+  // Each transfer names one pair of pre-reuse DFB generations. Completion
+  // requires the peer to have posted its matching endpoint. Without these
+  // edges a release-to-reserve reuse edge can block the peer's first post.
+  // Multicast contributes one edge pair per destination to the same send.
+  for (const PipeTransferDescriptor &transfer : transfers) {
+    auto endpoint = [&](const CoreCoord &core, int64_t resource,
+                        bool send) -> const RecordEvents & {
+      auto found = record_events.find({core->x, core->y, transfer->pipe_net_id,
+                                       transfer->record_index, resource});
+      if (found == record_events.end() || found->second.send != send ||
+          found->second.completion < 0)
+        ThrowMalformed("storage planning found an incomplete Pipe endpoint");
+      return found->second;
+    };
+    const auto &source =
+        endpoint(transfer->src_coord, transfer->source_dfb_id, true);
+    const auto &destination =
+        endpoint(transfer->dst_coord, transfer->destination_dfb_id, false);
+    add_edge(destination.issue, source.completion);
+    add_edge(source.issue, destination.completion);
+  }
   for (const auto &[key, events] : waits) {
     auto producer = result.producers.find(key);
     if (producer == result.producers.end())
@@ -4421,8 +4450,9 @@ IndexStorageEvents(const std::map<StorageLocalKey, int64_t> &events) {
 ffi::Map<ffi::String, Integer> PlanNonPipelineStorageGroups(
     const ffi::Array<DFBDescriptor> &dfbs,
     const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
-    const std::map<int64_t, std::string> &storage_keys) {
-  StorageSchedule schedule = BuildStorageSchedule(bodies, dfbs);
+    const std::map<int64_t, std::string> &storage_keys,
+    const ffi::Array<PipeTransferDescriptor> &transfers) {
+  StorageSchedule schedule = BuildStorageSchedule(bodies, dfbs, transfers);
   auto reserves = IndexStorageEvents(schedule.reserves);
   auto producers = IndexStorageEvents(schedule.producers);
   auto waits = IndexStorageEvents(schedule.first_waits);
@@ -4818,9 +4848,6 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
       ++slot_index;
     }
   }
-  if (!pipeline_extent)
-    storage_groups = PlanNonPipelineStorageGroups(dfbs, shared_bodies,
-                                                  resource_storage_keys);
   std::map<int64_t, PipeEndpoint> senders, receivers;
   std::map<PlannedPipeRecordKey, int64_t> record_payloads;
   std::map<PlannedPipeRecordKey, PipeEndpoint> ordered_record_sources;
@@ -4946,6 +4973,9 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
         CoreCoord(sender.x, sender.y), sender.dfb_id, receiver->second.dfb_id,
         sender.transaction_count, sender.span));
   }
+  if (!pipeline_extent)
+    storage_groups = PlanNonPipelineStorageGroups(
+        dfbs, shared_bodies, resource_storage_keys, transfers);
   ffi::Map<ffi::String, Integer> materialized_streams = storage_groups;
   if (pipeline_extent) {
     materialized_streams = {};
