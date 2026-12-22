@@ -282,3 +282,44 @@ __all__ = [
     "resolve_resource_operand",
     "resolve_current_function_groups",
 ]
+
+
+def column_values(column) -> tuple[int, ...]:
+    count = int(column.count)
+    values = tuple(map(int, column.values))
+    period = int(column.period)
+    if period:
+        return tuple(values[index % period] + int(column.step) * (index // period) for index in range(count))
+    if values:
+        return values
+    return tuple(int(column.start) + int(column.step) * index for index in range(count))
+
+
+def family_descriptor_map(mod, attribute: str, field: str):
+    result = {}
+    for family in mod.attrs.get(attribute, []):
+        if field not in family.fields:
+            raise ValueError(f"{attribute} family is missing {field}")
+        for identifier in column_values(family.fields[field]):
+            previous = result.get(identifier)
+            if previous is not None and _descriptor_type_signature(previous) != _descriptor_type_signature(family.prototype):
+                raise RuntimeError(f"{attribute} has incompatible type descriptors for local ID {identifier}")
+            result[identifier] = family.prototype
+    return result
+
+
+def _descriptor_type_signature(descriptor):
+    if hasattr(descriptor, "logical_shape"):
+        return (
+            tuple(map(int, descriptor.logical_shape)),
+            tuple(map(int, descriptor.compute_tile_shape)),
+            str(descriptor.dtype),
+            str(descriptor.value_kind),
+            str(descriptor.owner_slot),
+        )
+    return (
+        tuple(int(region.extent) for region in descriptor.accumulator_region.region),
+        str(descriptor.input_dtype),
+        str(descriptor.accumulation_dtype),
+        str(descriptor.output_dtype),
+    )

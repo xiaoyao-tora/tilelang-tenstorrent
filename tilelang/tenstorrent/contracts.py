@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
+    from .ttl_codegen.block_gemm import BlockGemms
     from .ttl_codegen.dst import DstGemm
 
 
@@ -16,7 +17,7 @@ class PrecisionPolicy(NamedTuple):
 
 def validate_matmul_precision(
     policies: tuple[PrecisionPolicy, ...],
-    dst_gemm: DstGemm | None = None,
+    dst_gemm: DstGemm | BlockGemms | None = None,
     *,
     target_arch: str | None = None,
     full_fp32_k_tiles: int | None = None,

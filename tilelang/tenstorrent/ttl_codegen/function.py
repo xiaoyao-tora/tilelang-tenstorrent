@@ -8,7 +8,8 @@ from tvm import tirx
 
 from .attributes import attach_function_attributes
 from .bindings import ensure_tensor_dialect
-from .dst import emit_dst_gemm
+from .block_gemm import BlockGemms, emit_block_gemm
+from .dst import DstGemm, emit_dst_gemm
 from .expression import ExpressionEmitter
 from .layout import plan_tensor_slice
 from .precision import separate_fp32_consumers
@@ -17,6 +18,7 @@ from .resources import (
     CoreSelector,
     CurrentDFBResolver,
     ResourceResolutionError,
+    family_descriptor_map,
     resource_alias_prologue,
     resolve_resource_operand,
     stream_selector,
@@ -24,47 +26,6 @@ from .resources import (
 from .scalar import ScalarEmitter
 from .stmt import TTLStatementEmitterMixin
 from .types import TTLTypeConverter
-
-
-def _column_values(column) -> tuple[int, ...]:
-    count = int(column.count)
-    values = tuple(map(int, column.values))
-    period = int(column.period)
-    if period:
-        return tuple(values[index % period] + int(column.step) * (index // period) for index in range(count))
-    if values:
-        return values
-    return tuple(int(column.start) + int(column.step) * index for index in range(count))
-
-
-def _family_descriptor_map(mod, attribute: str, field: str):
-    result = {}
-    for family in mod.attrs.get(attribute, []):
-        if field not in family.fields:
-            raise ValueError(f"{attribute} family is missing {field}")
-        for identifier in _column_values(family.fields[field]):
-            previous = result.get(identifier)
-            if previous is not None and _descriptor_type_signature(previous) != _descriptor_type_signature(family.prototype):
-                raise RuntimeError(f"{attribute} has incompatible type descriptors for local ID {identifier}")
-            result[identifier] = family.prototype
-    return result
-
-
-def _descriptor_type_signature(descriptor):
-    if hasattr(descriptor, "logical_shape"):
-        return (
-            tuple(map(int, descriptor.logical_shape)),
-            tuple(map(int, descriptor.compute_tile_shape)),
-            str(descriptor.dtype),
-            str(descriptor.value_kind),
-            str(descriptor.owner_slot),
-        )
-    return (
-        tuple(int(region.extent) for region in descriptor.accumulator_region.region),
-        str(descriptor.input_dtype),
-        str(descriptor.accumulation_dtype),
-        str(descriptor.output_dtype),
-    )
 
 
 class TTLFunctionEmitter(TTLStatementEmitterMixin):
@@ -77,8 +38,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.type_converter = TTLTypeConverter(bindings, context)
         self.groups = {int(group.storage_group_id): group for group in device_mod.attrs["tt.dfb_storage_groups"]}
         self.tensors = {int(tensor.global_arg_index): tensor for tensor in device_mod.attrs["tt.tensor_table"]}
-        self.accumulator_descriptors = _family_descriptor_map(device_mod, "tt.accumulator_families", "accumulator_id")
-        self.compute_value_descriptors = _family_descriptor_map(device_mod, "tt.compute_value_families", "value_id")
+        self.accumulator_descriptors = family_descriptor_map(device_mod, "tt.accumulator_families", "accumulator_id")
+        self.compute_value_descriptors = family_descriptor_map(device_mod, "tt.compute_value_families", "value_id")
         try:
             self.pipenet_bindings = build_pipenet_bindings(bindings, context, device_mod)
         except RecordResolutionError as error:
@@ -119,11 +80,15 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         with self.bindings.ir.InsertionPoint(block):
             for group_id in self.dfb_resolver.groups_for_slot(slot):
                 self._bind_group(group_id)
-            if slot == "trisc" and dst_gemm is not None:
+            self.block_gemms = dst_gemm if slot == "trisc" and isinstance(dst_gemm, BlockGemms) else None
+            self.block_index = 0
+            if slot == "trisc" and isinstance(dst_gemm, DstGemm):
                 with self.location(function.span):
                     emit_dst_gemm(self, dst_gemm)
             else:
                 self.emit_statement(function.body)
+            if self.block_gemms and self.block_index != len(self.block_gemms.blocks):
+                raise ValueError("incomplete full-K GEMM emission")
             for group_id in tuple(self.assembled):
                 self.publish_assembled(group_id)
             self.bindings.func.ReturnOp([])
@@ -496,6 +461,9 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         if bool(int(call.annotations["tt.transpose_a"])):
             raise NotImplementedError("TTL matmul does not support transpose_a")
         output = self.compute_value_id(call.args[0])
+        if self.block_gemms:
+            self.compute_values[output] = emit_block_gemm(self, call.args[1], call.args[2])
+            return
         descriptor = self.compute_value_descriptors[output]
         result = self._matmul_value(
             self.type_converter.value_type(descriptor),
@@ -509,6 +477,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.compute_values[output] = result
 
     def emit_accumulator_init(self, call) -> None:
+        if self.block_gemms:
+            return  # The sole full-K update acquires fresh DST slots.
         identifier = self.resource_id(call.args[0], "tl.tt.accumulator_ref")
         descriptor = self.accumulator_descriptors[identifier]
         accumulation = str(descriptor.accumulation_dtype)
@@ -526,6 +496,9 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         if bool(int(call.args[3])):
             raise NotImplementedError("TTL matmul does not support transpose_a")
         accumulator = self.resource_id(call.args[2], "tl.tt.accumulator_ref")
+        if self.block_gemms:
+            self.accumulators[accumulator] = emit_block_gemm(self, call.args[0], call.args[1])
+            return
         current = self.accumulators[accumulator]
         product = self.bindings.ttl.matmul(
             current.type,

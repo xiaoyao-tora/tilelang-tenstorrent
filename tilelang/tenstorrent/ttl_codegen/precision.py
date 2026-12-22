@@ -6,7 +6,7 @@ from collections import defaultdict
 def _uses_default_unpack(use):
     # TT-Lang TTLOpsUtils.cpp routes these operands through the dataflow
     # buffer. Copies and SFPU arithmetic read FP32 directly into DST.
-    if use.owner.name == "ttl.matmul":
+    if use.owner.name in ("ttl.matmul", "ttl.tile_matmul_block"):
         return use.operand_number < 2
     return use.owner.name in ("ttl.reduce", "ttl.block.broadcast", "ttl.transpose")
 

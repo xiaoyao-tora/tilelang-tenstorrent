@@ -6,7 +6,7 @@ import pytest
 
 import tilelang
 from testing.python.tenstorrent._support.multicore_cases import FLASH, multicore_case
-from testing.python.tenstorrent.codegen.test_tilelang_tenstorrent_workload_compilation import _FULL_K, _REQUIRES_FULL_K
+from testing.python.tenstorrent.codegen.test_tilelang_tenstorrent_workload_compilation import _REQUIRES_FULL_K
 from testing.python.tenstorrent.workloads import get_workload
 
 
@@ -32,10 +32,17 @@ def _compile(program, arch, flags):
 @pytest.mark.parametrize("case_id", sorted(_REQUIRES_FULL_K))
 def test_full_k_stays_required_without_dst_subblocking(arch, case_id):
     # The pinned pipeline omits the pass implementing strict-f32-acc when
-    # maximize-dst is disabled. The Device contract must still reject it.
+    # maximize-dst is disabled. Explicit DST regions must stand on their own.
     flags = ["--ttl-matmul-full-fp32", "--ttl-strict-f32-acc", "--no-ttl-maximize-dst"]
-    with pytest.raises(NotImplementedError, match=_FULL_K):
-        _compile(get_workload(case_id).build(), arch, flags)
+    adapter = _compile(get_workload(case_id).build(), arch, flags)
+    artifact = adapter.device_artifact
+    (policy,) = artifact.metadata.precision_policy
+    assert policy.matmul_full_fp32 == "required"
+    assert policy.destination_width == "bits32_required"
+    assert artifact.metadata.dst_gemm.fp32
+    package = adapter.compiled_kernel
+    (compute,) = (cfg for (_, kind), cfg in zip(package.kernel_paths, package.kernel_configs, strict=True) if kind == "compute")
+    assert compute.fp32_dest_acc_en
 
 
 def test_specialized_transport_needs_no_hard_precision(arch):

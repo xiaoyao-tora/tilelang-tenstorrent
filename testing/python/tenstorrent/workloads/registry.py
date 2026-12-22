@@ -121,11 +121,13 @@ ALL_WORKLOADS = (
         "matmul_bias.default",
         make_matmul_bias,
         tags={"elementwise", "gemm"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "matmul_k_accumulation.default",
         make_matmul_k_accumulation,
         tags={"accumulator", "gemm", "pipeline"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "max_min_fusion.default",
@@ -137,16 +139,19 @@ ALL_WORKLOADS = (
         "norm_mlp_residual.default",
         make_norm_mlp_residual,
         tags={"gemm", "normalization", "reduction", "transformer"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "norm_qkv_projection.default",
         make_norm_qkv_projection,
         tags={"gemm", "normalization", "reduction", "transformer"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "projection_residual.default",
         make_projection_residual,
         tags={"elementwise", "gemm", "transformer"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "rms_norm.default",
@@ -164,6 +169,7 @@ ALL_WORKLOADS = (
         "silu_linear.default",
         make_silu_linear,
         tags={"elementwise", "gemm", "sfpu"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "softmax.default",
@@ -190,12 +196,14 @@ ALL_WORKLOADS = (
         "tensor_parallel_linear.all_gather",
         make_tensor_parallel_linear,
         tags={"collective", "gemm", "multicore"},
-        parameters=(("mode", "all_gather"),),
+        required_stages=_JIT_STAGES,
+        parameters=(("mode", "all_gather"), ("full_k_gather", True)),
     ),
     _case(
         "tensor_parallel_linear.all_reduce",
         make_tensor_parallel_linear,
         tags={"collective", "gemm", "multicore", "reduction"},
+        required_stages=_JIT_STAGES,
         parameters=(("mode", "all_reduce"),),
     ),
     _case(

@@ -14,6 +14,7 @@ from typing import Any
 from tilelang import tvm
 
 from ..contracts import PrecisionPolicy, TTLANG_REFERENCE_COMMIT, validate_matmul_precision
+from .block_gemm import BlockGemms, analyze_block_gemms
 from .dst import DstGemm, analyze_dst_gemm
 
 
@@ -40,7 +41,7 @@ class TTLModuleMetadata:
     dependency_revisions: tuple[tuple[str, str], ...]
     source_map_summary: tuple[tuple[str, str, int, int], ...]
     build_digest: str
-    dst_gemm: DstGemm | None = None
+    dst_gemm: DstGemm | BlockGemms | None = None
     full_fp32_k_tiles: int | None = None
 
     def validate_precision_policy(self) -> None:
@@ -78,7 +79,7 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
     )
     precision = []
     source_map = []
-    dst_gemm = analyze_dst_gemm(device_mod)
+    dst_gemm = analyze_dst_gemm(device_mod) or analyze_block_gemms(device_mod)
     full_fp32_k_tiles = None
     for function in device_mod.functions.values():
         span = function.span

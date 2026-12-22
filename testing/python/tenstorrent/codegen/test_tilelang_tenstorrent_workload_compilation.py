@@ -54,7 +54,7 @@ def test_every_workload_has_a_compilation_expectation():
     cases = {case.id for case in ALL_WORKLOADS}
     ttl = {case.id for case in workloads_for_stage("ttl")}
     jit = {case.id for case in workloads_for_stage("jit")}
-    assert jit == ttl == cases - _REQUIRES_FULL_K
+    assert jit == ttl == cases
     assert cases >= _REQUIRES_FULL_K
 
 
@@ -137,14 +137,12 @@ def _check_compute_buffers(package):
 def test_workload_initial_ttl(case, arch, compiler):
     target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
     device = lower_tenstorrent_ir(tvm.IRModule({case.symbol: case.build()}), target)
-    if "ttl" not in case.required_stages:
-        with pytest.raises(NotImplementedError, match=_FULL_K):
-            codegen.build_ttl_without_compile(device, target)
-        return
-
     artifact = codegen.build_ttl_without_compile(device, target)
     assert artifact.metadata.target_arch == arch
     assert artifact.operation.verify()
+    if case.id in _REQUIRES_FULL_K:
+        assert artifact.metadata.dst_gemm.fp32
+        assert "ttl.tile_matmul_block" in artifact.inspect_source()
     if case.id in _FP32_REDUCTIONS:
         _check_reduction_types(artifact, case)
     if case.id in ("deep_unary_chain.default", "fused_elementwise_pipeline.default"):
@@ -199,17 +197,13 @@ def offline_jit(compiler, ttnn_package, monkeypatch):
 @pytest.mark.parametrize("case,arch", _CASES)
 def test_workload_public_jit(case, arch, offline_jit):
     program = case.build()
-    if "ttl" not in case.required_stages:
-        with pytest.raises(NotImplementedError, match=_FULL_K):
-            offline_jit(program, arch)
-    else:
-        kernel = offline_jit(program, arch)
-        target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
-        device = lower_tenstorrent_ir(tvm.IRModule({case.symbol: program}), target)
-        assert kernel.adapter.device_artifact.metadata.target_arch == arch
-        _check_package(kernel.adapter, device)
-        if case.id in _FP32_REDUCTIONS:
-            _check_compute_buffers(kernel.adapter.compiled_kernel)
+    kernel = offline_jit(program, arch)
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
+    device = lower_tenstorrent_ir(tvm.IRModule({case.symbol: program}), target)
+    assert kernel.adapter.device_artifact.metadata.target_arch == arch
+    _check_package(kernel.adapter, device)
+    if case.id in _FP32_REDUCTIONS:
+        _check_compute_buffers(kernel.adapter.compiled_kernel)
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
