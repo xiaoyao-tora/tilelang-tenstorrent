@@ -21,6 +21,10 @@ data and do not create a second operation stream. Dynamic family-row DFB
 selection requires the pinned TT-Lang resource-selection API and fails at the
 operand emitter when that API cannot preserve direct `ttl.bind_cb` provenance.
 
+Assembly into a shared DFB via `tl.tt.dfb_gather_copy` is unsupported.
+Codegen rejects it because a generic `tensor.insert_slice` result would
+lose the DFB association required by `ttl.store`.
+
 The result is `TenstorrentTTLModuleNode`, which owns both the MLIR context and
 the initial TTL module. It also carries the target, launch grid, static Tensor
 ABI, hard precision policy, dependency revision and deterministic contract

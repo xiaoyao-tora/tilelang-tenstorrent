@@ -525,6 +525,19 @@ def test_real_flash_attention_nested_loop_state_codegen(seq_kv):
     artifact.operation.verify()
 
 
+def test_fp32_all_gather_reports_unsupported_dfb_assembly():
+    from testing.python.tenstorrent.workloads.tensor_parallel_linear import make_tensor_parallel_linear
+
+    _real_bindings()
+    program = make_tensor_parallel_linear(mode="all_gather")
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    (policy,) = build_module_metadata(device).precision_policy
+    assert policy.destination_width == "bits32_required"
+    assert policy.matmul_full_fp32 == "allowed"
+    with pytest.raises(NotImplementedError, match="all-gather.*dfb_gather_copy"):
+        codegen.build_ttl_without_compile(device, TARGET)
+
+
 def test_real_dynamic_dfb_family_selection_is_explicitly_unsupported():
     _real_bindings()
     from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_shared_grid_v04 import (

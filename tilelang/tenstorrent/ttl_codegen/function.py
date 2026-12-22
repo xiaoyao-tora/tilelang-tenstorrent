@@ -348,8 +348,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             self.assembled[destination] = self.values[source]
             return
         if name == "tl.tt.dfb_gather_copy":
-            self.emit_gather_copy(call)
-            return
+            # A generic tensor.insert_slice result has no DFB provenance for ttl.store.
+            raise NotImplementedError("TTL codegen cannot assemble all-gather shards into a shared DFB (tl.tt.dfb_gather_copy)")
         if name == "tl.tt.dfb_collective_reduce":
             self.emit_collective_reduce(call)
             return
@@ -495,35 +495,6 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             transpose_rhs=bool(int(call.args[4])),
         )
         self.accumulators[accumulator] = self.bindings.ttl.add(current, product)
-
-    def emit_gather_copy(self, call) -> None:
-        source = self.dfb_id(call.args[0])
-        destination = self.dfb_id(call.args[1])
-        axis = int(call.args[2])
-        source_rank = int(call.args[3])
-        group_size = int(call.args[4])
-        destination_type = self.type_converter.block_type(self.groups[destination])
-        current = self.assembled.get(destination)
-        if current is None:
-            zero = self.bindings.ir.FloatAttr.get(self.bindings.ir.F32Type.get(self.context), 0.0)
-            current = self.bindings.ttl.fill(destination_type, zero)
-        source_value = self.values[source]
-        source_shape = list(map(int, source_value.type.shape))
-        offsets = [0] * len(source_shape)
-        offsets[axis] = source_rank * source_shape[axis]
-        self.assembled[destination] = self.bindings.tensor.insert_slice(
-            source_value,
-            current,
-            [],
-            [],
-            [],
-            offsets,
-            source_shape,
-            [1] * len(source_shape),
-            results=[destination_type],
-        )
-        if source_rank == group_size - 1:
-            self.publish_assembled(destination)
 
     def emit_collective_reduce(self, call) -> None:
         left = self.dfb_id(call.args[0])
