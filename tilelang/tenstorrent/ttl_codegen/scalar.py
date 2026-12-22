@@ -13,18 +13,16 @@ class ScalarEmitter:
         self.bindings = function_emitter.bindings
         self.context = function_emitter.context
         self._bounds = tvm_arith.Analyzer()
-        self._signed_indices = False
 
     @contextmanager
     def loop_indices(self, loop):
-        previous = self._bounds, self._signed_indices
+        previous = self._bounds
         try:
             self._bounds = self._bounds.clone()
             self._bounds.bind(loop.loop_var, ir.Range.from_min_extent(loop.min, loop.extent))
-            self._signed_indices = self._signed_indices or int(loop.min) < 0 or "tt.pipeline_stages" in loop.annotations
             yield
         finally:
-            self._bounds, self._signed_indices = previous
+            self._bounds = previous
 
     def tile_index(self, start, tile: int):
         # A TTL tensor_slice selects whole pages. Rounding a dynamic offset
@@ -35,22 +33,54 @@ class ScalarEmitter:
             return self.index_constant(int(start) // tile)
         return self.bindings.arith.floordivsi(self.emit(start), self.index_constant(tile))
 
-    def _loop_division(self, expression, operation):
-        # TT-Lang lowers index division and remainder to size_t. Add a
-        # multiple of d so even the smallest dividend is nonnegative.
-        bounds = self._bounds.const_int_bound(expression.a)
-        if not isinstance(expression.b, tirx.IntImm) or int(expression.b) <= 0:
-            raise NotImplementedError("loop indexing requires a positive static divisor")
-        divisor = int(expression.b)
-        bias = max(0, -(bounds.min_value // divisor))
-        if bounds.max_value + bias * divisor >= 1 << 32:
-            raise NotImplementedError("loop division exceeds the device index range")
+    def _index_bounds(self, expr):
+        # Core coordinates are calls in Device IR. Give the analyzer their
+        # grid bounds instead of the entire range of the integer dtype.
+        analyzer = self._bounds.clone()
+
+        def bind_core(call):
+            if isinstance(call.op, ir.Op) and call.op.name in ("tl.tt.core_x", "tl.tt.core_y"):
+                grid = self.function.device_mod.attrs["tt.launch_grid"]
+                extent = grid.x if call.op.name == "tl.tt.core_x" else grid.y
+                axis = tirx.Var(call.op.name, call.dtype)
+                analyzer.bind(axis, ir.Range.from_min_extent(0, int(extent)))
+                return axis
+            return None
+
+        projected = tirx.stmt_functor.ir_transform(tirx.Evaluate(expr), None, bind_core, ["tirx.Call"])
+        return analyzer.const_int_bound(projected.value)
+
+    def _index_division(self, expression, operation):
+        # Even a loop starting at zero can have a negative dividend, e.g.
+        # (2 - k) % 3. Shift by a multiple of the divisor before the size_t
+        # operation and undo the quotient shift for floor division.
+        bounds = self._index_bounds(expression.a)
+        if not isinstance(expression.b, tirx.IntImm):
+            divisor_bounds = self._index_bounds(expression.b)
+            if bounds.min_value >= 0 and divisor_bounds.min_value > 0 and max(bounds.max_value, divisor_bounds.max_value) < 1 << 32:
+                return operation(self.emit(expression.a), self.emit(expression.b))
+            raise NotImplementedError("dynamic index division requires a nonnegative dividend and a positive divisor within 32 bits")
+        # TIR can rewrite (6 - k) % 3 to -(k % -3). Negate both operands
+        # for a negative divisor, then negate only the remainder.
+        negate = int(expression.b) < 0
+        divisor = abs(int(expression.b))
+        if not 0 < divisor < 1 << 32:
+            raise NotImplementedError("index division requires a nonzero divisor with a 32-bit magnitude")
+        lower, upper = (-bounds.max_value, -bounds.min_value) if negate else (bounds.min_value, bounds.max_value)
+        bias = max(0, -(lower // divisor))
+        if max(bias * divisor, upper + bias * divisor) >= 1 << 32:
+            raise NotImplementedError("division exceeds the device index range")
+        arith = self.bindings.arith
         numerator = self.emit(expression.a)
-        if bias:
-            numerator = self.bindings.arith.addi(numerator, self.index_constant(bias * divisor))
+        if negate:
+            numerator = arith.subi(self.index_constant(bias * divisor), numerator)
+        elif bias:
+            numerator = arith.addi(numerator, self.index_constant(bias * divisor))
         result = operation(numerator, self.index_constant(divisor))
         if bias and isinstance(expression, tirx.FloorDiv):
-            result = self.bindings.arith.subi(result, self.index_constant(bias))
+            result = arith.subi(result, self.index_constant(bias))
+        if negate and isinstance(expression, tirx.FloorMod):
+            result = arith.subi(self.index_constant(0), result)
         return result
 
     def index_constant(self, value: int):
@@ -90,8 +120,8 @@ class ScalarEmitter:
         }
         operation = binary.get(type(expression))
         if operation is not None:
-            if self._signed_indices and isinstance(expression, (tirx.FloorDiv, tirx.FloorMod)):
-                return self._loop_division(expression, operation)
+            if isinstance(expression, (tirx.FloorDiv, tirx.FloorMod)):
+                return self._index_division(expression, operation)
             return operation(self.emit(expression.a), self.emit(expression.b))
         predicates = {
             tirx.EQ: arith.CmpIPredicate.eq,

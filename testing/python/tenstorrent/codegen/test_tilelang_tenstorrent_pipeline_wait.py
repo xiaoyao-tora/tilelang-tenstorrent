@@ -14,18 +14,78 @@ from testing.python.tenstorrent._support.loop_cases import make_pipeline
 from testing.python.tenstorrent.hardware.utils import compile_kernel
 
 
-def _index(value, iv=None, iteration=0):
+def _index(value, iv=None, iteration=0, *, mask=-1):
+    """Evaluate index arithmetic exactly, or mask each operation to replay size_t."""
     if iv is not None and value == iv:
         return iteration
     op = value.owner
     if op.name == "arith.constant":
-        return int(op.attributes["value"])
+        return int(op.attributes["value"]) & mask
+    lhs, rhs = (_index(arg, iv, iteration, mask=mask) for arg in op.operands)
     if op.name in ("arith.floordivsi", "arith.remsi"):
-        lhs, rhs = (_index(arg, iv, iteration) for arg in op.operands)
         assert lhs >= 0 and rhs > 0, "the generated size_t operation must preserve signed TIR semantics"
         return lhs // rhs if op.name == "arith.floordivsi" else lhs % rhs
     arithmetic = {"arith.addi": operator.add, "arith.subi": operator.sub, "arith.muli": operator.mul}
-    return arithmetic[op.name](*(_index(arg, iv, iteration) for arg in op.operands))
+    return arithmetic[op.name](lhs, rhs) & mask
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("start", [0, 4])
+def test_serial_negative_dividends(arch, start):
+    pytest.importorskip("ttl")
+
+    @T.prim_func
+    def program(a: T.Tensor((32, 96), "bfloat16"), b: T.Tensor((96, 32), "bfloat16"), out: T.Tensor((32, 32), "bfloat16")):
+        T.func_attr({"tt.gemm_accumulation": "dst"})
+        with T.Kernel(1, 1, threads=1):
+            lhs = T.alloc_shared((32, 32), "bfloat16")
+            rhs = T.alloc_shared((32, 32), "bfloat16")
+            acc = T.alloc_fragment((32, 32), "float32")
+            T.clear(acc)
+            for k in T.serial(start, start + 5):
+                col = (2 - (k - start)) % 3 * 32
+                row = ((k - start - 2) // 3 + 1) * 32
+                T.copy(a[:, col : col + 32], lhs)
+                T.copy(b[row : row + 32, :], rhs)
+                T.gemm(lhs, rhs, acc, clear_accum=False)
+            T.copy(acc, out)
+
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    artifact = codegen.build_ttl_without_compile(device, target)
+    with artifact.context:
+        ncrisc = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
+        (loop,) = [op for op in ncrisc.body.blocks[0].operations if op.operation.name == "scf.for"]
+        a_view, b_view = [op for op in loop.body.operations if op.operation.name == "ttl.tensor_slice"]
+        iterations = range(*map(_index, loop.operands))
+        for bits in (32, 64):
+            for offset, expected in ((a_view.operands[2], [2, 1, 0, 2, 1]), (b_view.operands[1], [0, 0, 1, 1, 1])):
+                pages = [_index(offset, loop.induction_variable, k, mask=(1 << bits) - 1) for k in iterations]
+                assert pages == expected
+
+
+@pytest.mark.parametrize("nx,ny", [(5, 1), (1, 5)])
+def test_core_coordinate_dividend(nx, ny):
+    pytest.importorskip("ttl")
+
+    @T.prim_func
+    def program(a: T.Tensor((96, 32), "float32"), out: T.Tensor((160, 32), "float32")):
+        with T.Kernel(nx, ny, threads=1) as (x, y):
+            panel = T.alloc_shared((32, 32), "float32")
+            core = x if nx > 1 else y
+            row = ((2 - core) % 3) * 32
+            T.copy(a[row : row + 32, :], panel)
+            T.copy(panel, out[core * 32 : (core + 1) * 32, :])
+
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
+    artifact = codegen.build_ttl_without_compile(device, target)
+    with artifact.context:
+        ncrisc = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
+        ops = list(ncrisc.body.blocks[0].operations)
+        axis = next(op.result for op in ops if op.operation.name == ("ttl.core_x" if nx > 1 else "ttl.core_y"))
+        row = next(op.operands[1] for op in ops if op.operation.name == "ttl.tensor_slice")
+        assert [_index(row, axis, k, mask=0xFFFFFFFF) for k in range(5)] == [2, 1, 0, 2, 1]
 
 
 @pytest.mark.parametrize("start,col_offset,row_offset", [(-2, 0, 0), (-1, 32, 0), (0, 16, 0), (0, 0, 16), (1, 0, 32)])
