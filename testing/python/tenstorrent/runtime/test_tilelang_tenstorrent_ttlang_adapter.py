@@ -136,8 +136,25 @@ def test_prebuilt_module_compile_runs_verified_pipeline_and_packages(monkeypatch
     assert kwargs["num_dfb_resets"] == 2
 
 
-def test_prebuilt_module_compile_rejects_unprovable_required_full_fp32():
-    ttl_api, *_ = _fake_ttl_api()
+def test_unknown_matmul_policy_cannot_fall_back_to_compiler_preferences():
+    ttl_api, _, pipelines, calls = _fake_ttl_api()
+    with pytest.raises(ValueError, match="invalid matmul_full_fp32 policy .*unknown.*compute"):
+        ttlang_adapter._compile_prebuilt_module(
+            ttl_api,
+            _Module(),
+            tensor_abi=(),
+            grid=(1, 1),
+            target_arch="blackhole",
+            compiler_options=_compiler_options(),
+            bindings=object(),
+            precision_policy=(("compute", "unconstrained", "unknown"),),
+        )
+    assert not pipelines and not calls
+
+
+@pytest.mark.parametrize("strict_f32_acc", [False, True])
+def test_prebuilt_module_compile_rejects_unprovable_required_full_fp32(strict_f32_acc):
+    ttl_api, _, pipelines, calls = _fake_ttl_api()
     with pytest.raises(NotImplementedError, match="hard-require API"):
         ttlang_adapter._compile_prebuilt_module(
             ttl_api,
@@ -145,15 +162,24 @@ def test_prebuilt_module_compile_rejects_unprovable_required_full_fp32():
             tensor_abi=(SimpleNamespace(effect="output"),),
             grid=(1, 1),
             target_arch="blackhole",
-            compiler_options=_compiler_options(),
+            compiler_options=_compiler_options(strict_f32_acc=strict_f32_acc),
             bindings=object(),
             precision_policy=(("compute", "bits32_required", "required"),),
         )
+    assert not pipelines and not calls
 
 
-def test_prebuilt_module_compile_checks_resolved_destination_width():
-    ttl_api, *_ = _fake_ttl_api()
-    with pytest.raises(RuntimeError, match="violating bits32_required"):
+@pytest.mark.parametrize(
+    "width,policy,resolved,error",
+    [
+        ("bits32_required", "allowed", False, "violating bits32_required"),
+        ("unconstrained", "forbidden", True, "despite matmul_full_fp32=forbidden"),
+    ],
+)
+def test_prebuilt_module_compile_checks_resolved_destination_width(width, policy, resolved, error):
+    ttl_api, _, _, calls = _fake_ttl_api()
+    ttl_api._get_kernel_bool_attr = lambda *_args: resolved
+    with pytest.raises(RuntimeError, match=error):
         ttlang_adapter._compile_prebuilt_module(
             ttl_api,
             _Module(),
@@ -162,13 +188,14 @@ def test_prebuilt_module_compile_checks_resolved_destination_width():
             target_arch="blackhole",
             compiler_options=_compiler_options(),
             bindings=object(),
-            precision_policy=(("compute", "bits32_required", "allowed"),),
+            precision_policy=(("compute", width, policy),),
         )
+    assert not calls
 
 
 @pytest.mark.parametrize("width, resolved", [("bits16_required", False), ("bits32_required", True), ("unconstrained", True)])
 def test_named_precision_policy_matches_attribute_mapping(width, resolved):
-    ttl_api, _, _, calls = _fake_ttl_api()
+    ttl_api, _, pipelines, calls = _fake_ttl_api()
     ttl_api._get_kernel_bool_attr = lambda *_args: resolved
     policy = PrecisionPolicy("compute", width, "allowed")
     expected = fp32_destination(policy)
@@ -186,6 +213,7 @@ def test_named_precision_policy_matches_attribute_mapping(width, resolved):
         )
         == "compiled"
     )
+    assert "matmul-full-fp32=true" in pipelines[0][0]
     assert len(calls) == 1
 
 

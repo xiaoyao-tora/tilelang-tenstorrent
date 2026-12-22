@@ -7,7 +7,7 @@ import hashlib
 import json
 from importlib import metadata as package_metadata
 
-from .contracts import PrecisionPolicy, destination_width_enabled
+from .contracts import PrecisionPolicy, destination_width_enabled, validate_matmul_precision
 from .ttkernel_passes import run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
@@ -70,25 +70,12 @@ def _compile_prebuilt_module(
     module.operation.verify()
 
     precision_policy = tuple(PrecisionPolicy(*entry) for entry in precision_policy)
-    full_fp32_policies = {str(entry.matmul_full_fp32) for entry in precision_policy}
-    unknown_policies = full_fp32_policies - {"required", "forbidden", "allowed"}
-    if unknown_policies:
-        raise ValueError("invalid matmul_full_fp32 policy: " + ", ".join(sorted(unknown_policies)))
-    if {"required", "forbidden"}.issubset(full_fp32_policies):
-        raise ValueError("conflicting matmul_full_fp32 policies: required and forbidden")
+    validate_matmul_precision(precision_policy, dst_gemm, target_arch=target_arch, full_fp32_k_tiles=full_fp32_k_tiles)
+    full_fp32_policies = {entry.matmul_full_fp32 for entry in precision_policy}
     required = "required" in full_fp32_policies
     if dst_gemm is not None:
-        expected = PrecisionPolicy(
-            dst_gemm.symbol,
-            "bits32_required" if dst_gemm.fp32 else "bits16_required",
-            "required" if dst_gemm.fp32 else "forbidden",
-        )
-        if precision_policy != (expected,):
-            raise ValueError("DST GEMM requires a matching hard destination and full-K precision policy")
         matmul_full_fp32 = dst_gemm.fp32
     else:
-        if required and (full_fp32_k_tiles is None or target_arch != "wormhole_b0"):
-            raise NotImplementedError("matmul_full_fp32=required needs a TT-Lang hard-require API for this kernel")
         matmul_full_fp32 = "forbidden" not in full_fp32_policies and (required or compiler_options.matmul_full_fp32)
 
     options = {

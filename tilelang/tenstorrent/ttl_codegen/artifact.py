@@ -13,7 +13,7 @@ from typing import Any
 
 from tilelang import tvm
 
-from ..contracts import PrecisionPolicy, TTLANG_REFERENCE_COMMIT
+from ..contracts import PrecisionPolicy, TTLANG_REFERENCE_COMMIT, validate_matmul_precision
 from .dst import DstGemm, analyze_dst_gemm
 
 
@@ -45,17 +45,9 @@ class TTLModuleMetadata:
 
     def validate_precision_policy(self) -> None:
         """Reject unprovable hard requirements before loading TT-Lang."""
-        if self.dst_gemm is not None:
-            if self.full_fp32_k_tiles is not None:
-                raise ValueError("Explicit DST GEMM and ordinary full-K matmul plans are mutually exclusive")
-            return
-        if self.target_arch == "wormhole_b0" and self.full_fp32_k_tiles is not None:
-            return
-        if any(policy.matmul_full_fp32 == "required" for policy in self.precision_policy):
-            raise NotImplementedError(
-                "matmul_full_fp32=required needs a TT-Lang hard-require API and "
-                "resolved-schedule query; the current boolean is only a preference"
-            )
+        validate_matmul_precision(
+            self.precision_policy, self.dst_gemm, target_arch=self.target_arch, full_fp32_k_tiles=self.full_fp32_k_tiles
+        )
 
 
 def _static_int(value: Any, name: str) -> int:

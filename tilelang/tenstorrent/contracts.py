@@ -2,13 +2,54 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from .ttl_codegen.dst import DstGemm
 
 
 class PrecisionPolicy(NamedTuple):
     kernel_symbol: str
     destination_width: str
     matmul_full_fp32: str
+
+
+def validate_matmul_precision(
+    policies: tuple[PrecisionPolicy, ...],
+    dst_gemm: DstGemm | None = None,
+    *,
+    target_arch: str | None = None,
+    full_fp32_k_tiles: int | None = None,
+) -> None:
+    """Require a verifiable DST plan or an all-FP32 Wormhole matmul before lowering."""
+    if full_fp32_k_tiles is not None:
+        if dst_gemm is not None:
+            raise ValueError("Explicit DST GEMM and ordinary full-K matmul plans are mutually exclusive")
+        if (
+            target_arch == "wormhole_b0"
+            and full_fp32_k_tiles > 0
+            and len(policies) == 1
+            and policies[0][1:] == ("bits32_required", "required")
+        ):
+            return
+    if dst_gemm is not None:
+        expected = PrecisionPolicy(
+            dst_gemm.symbol,
+            "bits32_required" if dst_gemm.fp32 else "bits16_required",
+            "required" if dst_gemm.fp32 else "forbidden",
+        )
+        if policies != (expected,):
+            raise ValueError("DST GEMM requires a matching hard destination and full-K precision policy")
+        return
+    for symbol, _, mode in policies:
+        if mode == "required":
+            raise NotImplementedError(
+                f"Kernel {symbol!r} with matmul_full_fp32=required needs a TT-Lang hard-require API and "
+                "resolved-schedule query. Neither 32-bit DST nor strict-f32-acc guarantees FP32 "
+                "partial sums across all K updates."
+            )
+        if mode not in ("allowed", "forbidden"):
+            raise ValueError(f"invalid matmul_full_fp32 policy {mode!r} for kernel {symbol!r}")
 
 
 def destination_width_enabled(width: str) -> bool | None:

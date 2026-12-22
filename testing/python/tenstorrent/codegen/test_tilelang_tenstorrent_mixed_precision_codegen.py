@@ -43,11 +43,13 @@ def test_required_full_fp32_is_rejected_before_optional_bindings(monkeypatch):
 
     monkeypatch.setattr(module, "load_bindings", unexpected_load)
     monkeypatch.setattr(ttlang_adapter, "load_bindings", unexpected_load)
-    with pytest.raises(NotImplementedError, match="hard-require API"):
+    with pytest.raises(NotImplementedError, match="hard-require API") as emitted:
         codegen.build_ttl_without_compile(device, TARGET)
     artifact = TenstorrentTTLModuleNode(None, None, build_module_metadata(device), None)
-    with pytest.raises(NotImplementedError, match="hard-require API"):
+    with pytest.raises(NotImplementedError, match="hard-require API") as compiled:
         ttlang_adapter.compile_ttl_module(artifact)
+    assert str(compiled.value) == str(emitted.value)
+    assert "main_trisc" in str(emitted.value)
 
 
 def test_mixed_gemm_rejects_unprovable_full_fp32():

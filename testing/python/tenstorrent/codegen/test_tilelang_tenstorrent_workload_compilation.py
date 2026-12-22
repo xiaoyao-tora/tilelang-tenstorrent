@@ -305,3 +305,18 @@ def test_cast_inside_fp32_state_loop(arch, offline_jit):
             T.copy(output, B)
 
     assert offline_jit(main, arch).adapter.compiled_kernel.num_tensors == 2
+
+
+@pytest.mark.parametrize("arch", get_workload("flash_attention.multicore").architectures)
+@pytest.mark.usefixtures("offline_jit")
+def test_mixed_flash_attention_rejects_unproven_full_k_even_with_strict_accumulation(arch):
+    case = get_workload("flash_attention.multicore")
+    program = case.factory(**dict(case.parameters, accum_dtype="float32"))
+    with pytest.raises(NotImplementedError, match=_FULL_K):
+        tilelang.compile(
+            program,
+            target={"kind": "tenstorrent", "arch": arch},
+            target_host="c",
+            execution_backend="ttnn",
+            compile_flags=["--ttl-matmul-full-fp32", "--ttl-strict-f32-acc"],
+        )
