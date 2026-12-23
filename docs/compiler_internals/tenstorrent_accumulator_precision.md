@@ -149,6 +149,18 @@ with BF16 output uses a one-block private FP32 CB and a final conversion.
 `tt.l1_capacity_bytes` check. The serialized Device storage groups stay
 unchanged. Explicit `"dst"` still requires the entire accumulator to fit.
 
+The [L1 boundary tests](../../testing/python/tenstorrent/codegen/test_streaming_l1_budget.py)
+check the maximum per-core payload against the physical CB list in the
+compiled package. They use the pinned TT-Lang offline default of 1432 KiB
+when the module has no system descriptor. These programs allocate no
+synchronized-reset scratch or PipeNet scratch. For example, a 12×16 tile
+output and 5-tile K panel with single-buffered BF16 inputs use 140 input
+tiles, 192 BF16 output tiles and 192 FP32 partials. The total is
+`(140 + 192) × 2048 + 192 × 4096 = 1466368` bytes. A one-byte reduction
+of either budget must fail. The tests also cover two 2×2 SUMMA schedules
+and increased input FIFO depth on a 2×2 grid. Physical placement and
+available L1 on a running device still require device measurements.
+
 The pinned compiler lowers `ttl.store` with `accumulate` to Packer L1.
 Mixed BF16 inputs and FP32 accumulation use explicit subblocks inside
 `ttl.l1_acc_loop`. Widening the panels would create other packs in the
