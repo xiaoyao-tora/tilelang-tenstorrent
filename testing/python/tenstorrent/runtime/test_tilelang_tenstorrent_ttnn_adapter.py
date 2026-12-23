@@ -28,11 +28,16 @@ class _Device:
         return self._identifier
 
 
+def _tile(shape):
+    return SimpleNamespace(tile_shape=shape, transpose_of_faces=False, transpose_within_face=False)
+
+
 class _Tensor:
     def __init__(self, shape, dtype, layout, device, memory_config):
         self.shape = tuple(shape)
         self.dtype = dtype
         self.layout = layout
+        self.tile = _tile((32, 32))
         self._device = device
         self._memory_config = memory_config
 
@@ -85,6 +90,7 @@ def _artifact(storage_formats=None):
 def _fake_ttnn():
     module = SimpleNamespace()
     module.Tensor = _Tensor
+    module.Tile = _tile
     module.float32 = object()
     module.bfloat16 = object()
     module.bfloat8_b = object()
@@ -158,9 +164,7 @@ def test_tensor_abi_metadata_preserves_storage_format(monkeypatch, storage_forma
 def test_ttnn_adapter_uses_storage_dtype(monkeypatch, formats, dtype_names, preallocated):
     adapter, compiled, ttnn = _adapter(monkeypatch, formats)
     device = _Device()
-    tensors = tuple(
-        _Tensor((32, 32), getattr(ttnn, name), ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for name in dtype_names
-    )
+    tensors = tuple(_Tensor((32, 32), getattr(ttnn, name), ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for name in dtype_names)
     output = adapter(*(tensors if preallocated else tensors[:2]))
     assert output.dtype is getattr(ttnn, dtype_names[-1])
     assert output.device() is device
@@ -321,3 +325,137 @@ def test_jit_dispatch_selects_ttnn_adapter(monkeypatch):
     )
     assert isinstance(adapter, FakeAdapter)
     assert calls[0]["device_artifact"] is artifact.device_artifact
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "uint16", "uint8"])
+@pytest.mark.parametrize("preallocated", [False, True])
+def test_ttnn_integer_arguments(monkeypatch, dtype, preallocated):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    adapter.tensor_abi = tuple(replace(abi, dtype=dtype) for abi in adapter.tensor_abi)
+    device = _Device()
+    device_dtype = object()
+    setattr(ttnn, dtype, device_dtype)
+    tensors = [_Tensor((32, 32), device_dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for _ in range(3)]
+    output = adapter(*(tensors if preallocated else tensors[:2]))
+    assert output.dtype is device_dtype
+    if preallocated:
+        assert output is tensors[-1]
+    tensors[2].dtype = ttnn.float32
+    with pytest.raises(ValueError, match="argument 2 dtype mismatch"):
+        adapter(*tensors)
+    assert compiled.calls == [(*tensors[:2], output)]
+
+
+def test_ttnn_physical_tile_allocation_and_validation(monkeypatch):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    shape = (16, 32)
+    adapter.tensor_abi = tuple(replace(abi, tile_shape=shape) for abi in adapter.tensor_abi)
+    device = _Device()
+
+    allocations = []
+
+    def allocate(spec, target):
+        allocations.append(spec)
+        result = _Tensor(spec.shape, spec.dtype, spec.layout, target, _MemoryConfig(spec.buffer_type))
+        result.get_tile = lambda: spec.tile
+        return result
+
+    ttnn.Shape = tuple
+    ttnn.TensorSpec = lambda shape, dtype, layout, **kwargs: SimpleNamespace(shape=shape, dtype=dtype, layout=layout, **kwargs)
+    ttnn.allocate_tensor_on_device = allocate
+    ttnn.from_torch = lambda *args, **kwargs: pytest.fail("output allocation uploaded a host tensor")
+    tensors = [adapter._allocate_output(abi, device) for abi in adapter.tensor_abi]
+    allocations.clear()
+    output = adapter(*tensors[:2])
+    assert output.get_tile().tile_shape == shape
+    assert len(allocations) == 1
+    assert adapter(*tensors) is tensors[-1]
+    assert len(allocations) == 1
+    tensors[-1].get_tile = lambda: ttnn.Tile((32, 32))
+    with pytest.raises(ValueError, match="argument 2 tile mismatch"):
+        adapter(*tensors)
+    del tensors[0].get_tile
+    del tensors[0].tile
+    with pytest.raises(ValueError, match="Cannot verify physical tile"):
+        adapter(*tensors)
+    assert len(compiled.calls) == 2
+
+
+@pytest.mark.parametrize("shape", [(32, 32), (16, 16)])
+@pytest.mark.parametrize("index", [0, 2])
+@pytest.mark.parametrize("flag", ["transpose_of_faces", "transpose_within_face"])
+def test_ttnn_rejects_transposed_tile_before_dispatch(monkeypatch, shape, index, flag):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    adapter.tensor_abi = tuple(replace(abi, tile_shape=shape) for abi in adapter.tensor_abi)
+    device = _Device()
+    tensors = [_Tensor((32, 32), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for _ in range(3)]
+    for tensor in tensors:
+        tensor.tile = ttnn.Tile(shape)
+    setattr(tensors[index].tile, flag, True)
+    with pytest.raises(ValueError, match=f"argument {index}.*{flag}"):
+        adapter(*tensors)
+    assert compiled.calls == []
+
+
+@pytest.mark.parametrize("shape", [(32, 32), (16, 16)])
+def test_ttnn_real_tile_orientation(monkeypatch, shape):
+    real_ttnn = pytest.importorskip("ttnn")
+    normal = real_ttnn.Tile(shape)
+    transposed = real_ttnn.Tile(shape, True)
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    adapter.tensor_abi = tuple(replace(abi, tile_shape=shape) for abi in adapter.tensor_abi)
+    device = _Device()
+    tensors = [_Tensor((32, 32), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for _ in range(3)]
+    for tensor in tensors:
+        tensor.get_tile = lambda: normal
+    assert adapter(*tensors) is tensors[-1]
+    tensors[0].get_tile = lambda: transposed
+    with pytest.raises(ValueError, match="argument 0.*transpose"):
+        adapter(*tensors)
+    assert len(compiled.calls) == 1
+
+
+def test_ttnn_requires_verifiable_default_tile(monkeypatch):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    device = _Device()
+    tensor = _Tensor((32, 32), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    for tile in (None, SimpleNamespace(tile_shape=(32, 32))):
+        tensor.tile = tile
+        with pytest.raises(ValueError, match="Cannot verify physical tile"):
+            adapter(tensor, tensor)
+    assert compiled.calls == []
+
+
+@pytest.mark.parametrize("shape,padded", [((33, 45), (64, 64)), ((45,), (32, 64))])
+def test_boundary_page_requires_compact_padded_grid(monkeypatch, shape, padded):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    adapter.tensor_abi = tuple(replace(abi, shape=shape) for abi in adapter.tensor_abi)
+    device = _Device()
+    tensors = [adapter._allocate_output(abi, device) for abi in adapter.tensor_abi]
+    for tensor in tensors:
+        tensor.padded_shape = padded
+    assert adapter(*tensors) is tensors[-1]
+    tensors[-1].padded_shape = (*padded[:-1], 96)
+    with pytest.raises(ValueError, match="padded shape mismatch"):
+        adapter(*tensors)
+    assert len(compiled.calls) == 1
+
+
+@pytest.mark.parametrize("space", ["dram", "l1"])
+@pytest.mark.parametrize("tile", [(16, 16), (16, 32), (32, 16), (8, 32), (1, 16)])
+@pytest.mark.parametrize("dtype,fmt", [("float32", ""), ("bfloat16", "bfp_bf4"), ("uint8", "")])
+def test_real_ttnn_output_spec(monkeypatch, space, tile, dtype, fmt):
+    ttnn = pytest.importorskip("ttnn")
+    adapter, _, _ = _adapter(monkeypatch)
+    adapter._ttnn = ttnn
+    device = _Device()
+    shape = (2 * tile[0], 2 * tile[1])
+    abi = replace(adapter.tensor_abi[-1], memory_space=space, tile_shape=tile, shape=shape, dtype=dtype, storage_format=fmt)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda spec, target: (spec, target))
+    spec, target = adapter._allocate_output(abi, device)
+    assert target is device
+    assert tuple(spec.shape) == shape
+    assert tuple(spec.tile.tile_shape) == tile
+    assert spec.layout == ttnn.TILE_LAYOUT
+    assert spec.dtype == (ttnn.bfloat4_b if fmt else getattr(ttnn, dtype))
+    assert spec.memory_config == (ttnn.L1_MEMORY_CONFIG if space == "l1" else ttnn.DRAM_MEMORY_CONFIG)

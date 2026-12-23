@@ -44,6 +44,56 @@ _RESOURCE_REF_NAMES = frozenset(
 
 
 @dataclass(frozen=True)
+class CoreSelector:
+    """Affine identifier in the logical Core coordinates of a shared body."""
+
+    dx: int
+    dy: int
+    base: int
+
+    @classmethod
+    def parse(cls, expr):
+        if isinstance(expr, tirx.IntImm):
+            return cls(0, 0, int(expr))
+        x, y = tirx.Var("x", "int32"), tirx.Var("y", "int32")
+
+        def replace(node):
+            if isinstance(node, tirx.Call):
+                return {"tl.tt.core_x": x, "tl.tt.core_y": y}.get(str(node.op.name))
+
+        value = tirx.stmt_functor.ir_transform(tirx.Evaluate(expr), None, replace).value
+        coefficients = arith.detect_linear_equation(value, [x, y])
+        if len(coefficients) != 3 or not all(isinstance(c, tirx.IntImm) for c in coefficients):
+            raise ResourceResolutionError(f"expected an affine Core selector, got {expr}")
+        return cls(*map(int, coefficients))
+
+    def at(self, x, y):
+        return self.base + self.dx * x + self.dy * y
+
+    def identifiers(self, domain):
+        if domain is None:
+            raise ResourceResolutionError("dynamic DFB selection requires a verified Core domain")
+        # Only distinct IDs require guarded operations. Ignore invariant axes.
+        ids = {self.base}
+        for axis, stride in (("x", self.dx), ("y", self.dy)):
+            if stride:
+                bounds = range(int(getattr(domain.begin, axis)), int(getattr(domain.end, axis)))
+                ids = {i + stride * coordinate for i in ids for coordinate in bounds}
+        return tuple(sorted(ids))
+
+
+def stream_selector(operand):
+    if (
+        isinstance(operand, tirx.Call)
+        and str(operand.op.name) == "tl.tt.dfb_stream_ref"
+        and len(operand.args) == 1
+        and not isinstance(operand.args[0], tirx.IntImm)
+    ):
+        return CoreSelector.parse(operand.args[0])
+    return None
+
+
+@dataclass(frozen=True)
 class ResolvedDFB:
     storage_group_id: int
 
@@ -170,6 +220,12 @@ def resolve_current_function_groups(mod: IRModule) -> dict[str, tuple[int, ...]]
         failure: list[ResourceResolutionError] = []
         aliases = resource_alias_prologue(function)
 
+        domains = [None]
+
+        def enter(node, domains=domains):
+            if isinstance(node, tirx.SBlockRealize):
+                domains.append(node.block.annotations.get("tt.core_domain", domains[-1]))
+
         def visit(
             node,
             aliases=aliases,
@@ -177,7 +233,10 @@ def resolve_current_function_groups(mod: IRModule) -> dict[str, tuple[int, ...]]
             groups=groups,
             global_var=global_var,
             slot=slot,
+            domains=domains,
         ):
+            if isinstance(node, tirx.SBlockRealize):
+                domains.pop()
             if failure:
                 return
             if not isinstance(node, tirx.Call) or not hasattr(node.op, "name"):
@@ -190,8 +249,12 @@ def resolve_current_function_groups(mod: IRModule) -> dict[str, tuple[int, ...]]
                 positions = range(1, len(node.args))
             for position in positions:
                 try:
-                    resolved = resolver.resolve_operand(node.args[position], aliases).storage_group_id
-                    if resolved not in groups:
+                    operand = node.args[position]
+                    selector = stream_selector(operand)
+                    ids = selector.identifiers(domains[-1]) if selector else (resolver.resolve_operand(operand, aliases).storage_group_id,)
+                    for resolved in ids:
+                        if resolved in groups:
+                            continue
                         failure.append(
                             ResourceResolutionError(
                                 f"function {global_var.name_hint} operation {name} uses "
@@ -203,7 +266,7 @@ def resolve_current_function_groups(mod: IRModule) -> dict[str, tuple[int, ...]]
                     failure.append(error)
                     return
 
-        tirx.stmt_functor.post_order_visit(function.body, visit)
+        tirx.stmt_functor.ir_transform(function.body, enter, visit)
         if failure:
             raise failure[0]
         result[str(global_var.name_hint)] = tuple(sorted(groups))
@@ -219,3 +282,44 @@ __all__ = [
     "resolve_resource_operand",
     "resolve_current_function_groups",
 ]
+
+
+def column_values(column) -> tuple[int, ...]:
+    count = int(column.count)
+    values = tuple(map(int, column.values))
+    period = int(column.period)
+    if period:
+        return tuple(values[index % period] + int(column.step) * (index // period) for index in range(count))
+    if values:
+        return values
+    return tuple(int(column.start) + int(column.step) * index for index in range(count))
+
+
+def family_descriptor_map(mod, attribute: str, field: str):
+    result = {}
+    for family in mod.attrs.get(attribute, []):
+        if field not in family.fields:
+            raise ValueError(f"{attribute} family is missing {field}")
+        for identifier in column_values(family.fields[field]):
+            previous = result.get(identifier)
+            if previous is not None and _descriptor_type_signature(previous) != _descriptor_type_signature(family.prototype):
+                raise RuntimeError(f"{attribute} has incompatible type descriptors for local ID {identifier}")
+            result[identifier] = family.prototype
+    return result
+
+
+def _descriptor_type_signature(descriptor):
+    if hasattr(descriptor, "logical_shape"):
+        return (
+            tuple(map(int, descriptor.logical_shape)),
+            tuple(map(int, descriptor.compute_tile_shape)),
+            str(descriptor.dtype),
+            str(descriptor.value_kind),
+            str(descriptor.owner_slot),
+        )
+    return (
+        tuple(int(region.extent) for region in descriptor.accumulator_region.region),
+        str(descriptor.input_dtype),
+        str(descriptor.accumulation_dtype),
+        str(descriptor.output_dtype),
+    )

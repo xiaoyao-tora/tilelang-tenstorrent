@@ -91,7 +91,7 @@ def test_alloc_shared_rejects_invalid_dfb_block_count(block_count):
         _make_kernel({"tt.dfb_block_count": block_count})
 
 
-@pytest.mark.parametrize("tile_shape", [(16, 32), (32,), (32, 0)])
+@pytest.mark.parametrize("tile_shape", [(3, 32), (16, 8), (32,), (32, 0)])
 def test_alloc_shared_rejects_unsupported_tile_shape(tile_shape):
     with pytest.raises((TypeError, ValueError), match="tt.tile_shape"):
         _make_kernel({"tt.tile_shape": tile_shape})

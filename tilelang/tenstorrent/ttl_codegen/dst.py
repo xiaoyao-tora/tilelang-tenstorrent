@@ -1,4 +1,4 @@
-"""Prove and emit a complete, explicitly requested DST-resident GEMM."""
+"""Prove and emit a full streaming K reduction using DST or Packer L1."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from tvm import tirx
 
 from .. import transform
+from .block_gemm import emit_fp32_subblocks
 from .resources import resource_alias_prologue, resolve_resource_operand
 
 
@@ -21,36 +22,80 @@ class DstGemm:
     n: int
     k: int
     storage: str
+    output_storage: str
     fp32: bool
     waits: tuple[int, int]
     releases: tuple[int, int]
+    target_arch: str
     # Filled only after TT-Lang has assigned physical indices to ttl.bind_cb.
     physical_cbs: tuple[tuple[int, int], ...] = ()
+    partial_cb: int | None = None
+
+    @property
+    def use_l1(self):
+        return self.slots > (4 if self.fp32 else 8)
+
+    @property
+    def private_partial(self):
+        return self.use_l1 and self.fp32 and self.output_storage == "bfloat16"
 
     @property
     def slots(self):
         return self.m * self.n
 
 
+def _large_bf16_reduction(mod, loop):
+    # Preserve the generic BF16 path for compressed panels, transposes and
+    # small outputs. It can unpack BFP before the ordinary matmul.
+    families = mod.attrs["tt.accumulator_families"]
+    if len(families) != 1 or not isinstance(loop.body, tirx.SeqStmt) or len(loop.body.seq) != 5:
+        return False
+    desc = families[0].prototype
+    region = desc.accumulator_region.region
+    if str(desc.accumulation_dtype) != "bfloat16" or len(region) != 2 or int(region[0].extent) * int(region[1].extent) <= 8 * 32 * 32:
+        return False
+    update = loop.body.seq[2]
+    if not isinstance(update, tirx.Evaluate) or not isinstance(update.value, tirx.Call) or str(update.value.op.name) != "tl.tt.gemm_update":
+        return False
+    if int(update.value.args[3]) or int(update.value.args[4]):
+        return False
+    return all(not str(g.storage_format) and tuple(map(int, g.tile_shape)) == (32, 32) for g in mod.attrs["tt.dfb_storage_groups"])
+
+
 def analyze_dst_gemm(mod) -> DstGemm | None:
     strategy = str(mod.attrs.get("tt.gemm_accumulation", "default"))
-    if strategy == "default":
-        return None
-    if strategy != "dst":
+    if strategy not in ("default", "dst"):
         raise ValueError("tt.gemm_accumulation must be default or dst")
+    if strategy == "dst":
+        # Codegen can be invoked directly on a modified Device module.
+        transform.VerifyTenstorrentDeviceIR()(mod)
+    elif not mod.attrs.get("tt.accumulator_families"):
+        return None
 
-    # Codegen can be invoked directly on a modified Device module. Recheck the
-    # exact transaction shape and all per-Core resource and lifetime proofs.
-    transform.VerifyTenstorrentDeviceIR()(mod)
     func = next(f for f in mod.functions.values() if str(f.attrs["tt.kernel_slot"]) == "trisc")
-    aliases = resource_alias_prologue(func)
     body = func.body
     if isinstance(body, tirx.SBlockRealize) and str(body.block.name_hint) == "root":
         body = body.block.body
     items = body.seq if isinstance(body, tirx.SeqStmt) else [body]
     work = [stmt for stmt in items if not isinstance(stmt, tirx.Bind)]
-    if len(work) != 1 or not isinstance(work[0], tirx.SBlockRealize):
+    uniform = len(work) == 1 and isinstance(work[0], tirx.SBlockRealize)
+    if strategy == "default":
+        requirements = func.attrs.get("tt.compute_requirements")
+        if not uniform or requirements is None:
+            return None
+        reduction = work[0].block.body
+        if not isinstance(reduction, tirx.SeqStmt) or len(reduction.seq) != 4:
+            return None
+        loop = reduction.seq[1]
+        if not isinstance(loop, tirx.For) or loop.kind != tirx.ForKind.SERIAL:
+            return None
+        if str(requirements.matmul_full_fp32) != "required" and not _large_bf16_reduction(mod, loop):
+            return None
+        transform._verify_streaming_gemm(mod)
+
+    if not uniform:
         raise ValueError("DST GEMM requires a single uniform TRISC reduction")
+    aliases = resource_alias_prologue(func)
     init, loop, reserve, store = work[0].block.body.seq
     wait0, wait1, update, release0, release1 = loop.body.seq
 
@@ -82,24 +127,42 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
     storage = str(a.element_dtype)
     if tuple(map(int, b.block_shape_in_tiles)) != (k, n) or tuple(map(int, c.block_shape_in_tiles)) != (m, n):
         raise ValueError("DST GEMM requires compatible M/N/K panel and output shapes")
-    if any(str(g.element_dtype) != storage for g in (b, c)):
-        raise ValueError("DST GEMM requires identical input and output storage precision")
+    output_storage = str(c.element_dtype)
+    if str(b.element_dtype) != storage:
+        raise ValueError("DST GEMM requires matching input storage precision")
     fp32 = str(func.attrs["tt.compute_requirements"].destination_width) == "bits32_required"
     for family in mod.attrs["tt.accumulator_families"]:
         desc = family.prototype
         if tuple(int(r.extent) for r in desc.accumulator_region.region) != (32 * m, 32 * n) or int(desc.full_k_tiles) != stages * k:
             raise ValueError("DST GEMM panels must cover the full accumulator and K reduction")
-        if str(desc.input_dtype) != storage or str(desc.output_dtype) != storage:
+        if str(desc.input_dtype) != storage or str(desc.output_dtype) != output_storage:
             raise ValueError("DST GEMM storage precision disagrees with the accumulator")
         if str(desc.accumulation_dtype) != ("float32" if fp32 else "bfloat16"):
             raise ValueError("DST GEMM destination width disagrees with accumulator precision")
-    return DstGemm(str(func.attrs["global_symbol"]), lhs, rhs, output, stages, m, n, k, storage, fp32, waits, releases)
+    return DstGemm(
+        str(func.attrs["global_symbol"]),
+        lhs,
+        rhs,
+        output,
+        stages,
+        m,
+        n,
+        k,
+        storage,
+        output_storage,
+        fp32,
+        waits,
+        releases,
+        str(mod.attrs["tt.target_arch"]),
+    )
 
 
 def emit_dst_gemm(emitter, plan: DstGemm):
-    """Emit the entire TRISC region without creating a loop-carried state CB."""
+    """Keep small reductions resident and subblock larger ones per K stage."""
     from ttl.dialects.builtin import unrealized_conversion_cast
 
+    if plan.use_l1:
+        return _emit_l1_gemm(emitter, plan)
     b = emitter.bindings
     ttl, ir = b.ttl, b.ir
     output = emitter.cbs[plan.output]
@@ -111,7 +174,7 @@ def emit_dst_gemm(emitter, plan: DstGemm):
         loop = b.scf.ForOp(index(0), index(plan.stages), index(1), [])
         with ir.InsertionPoint(loop.body):
             panels = {i: ttl.cb_wait(emitter.type_converter.block_type(emitter.groups[i]), emitter.cbs[i]) for i in plan.waits}
-            ttl.tile_matmul_block(out_type.element_type, panels[plan.lhs], panels[plan.rhs], index(0))
+            ttl.tile_matmul_block(panels[plan.lhs].type.element_type, panels[plan.lhs], panels[plan.rhs], index(0))
             for i in plan.releases:
                 ttl.cb_pop(emitter.cbs[i])
             b.scf.YieldOp([])
@@ -122,3 +185,44 @@ def emit_dst_gemm(emitter, plan: DstGemm):
             ttl.tile_store(tile, reserved, [index(slot // plan.n), index(slot % plan.n)], index(slot))
         ttl.yield_([])
     ttl.cb_push(output)
+
+
+def _emit_l1_gemm(emitter, plan):
+    """Reserve once. The first panel overwrites and the rest accumulate in L1."""
+    b = emitter.bindings
+    ttl, ir = b.ttl, b.ir
+    index = emitter.scalar.index_constant
+    output = emitter.cbs[plan.output]
+    out_type = emitter.type_converter.block_type(emitter.groups[plan.output])
+    cb, acc_type = output, out_type
+    if plan.private_partial:
+        acc_type = ir.RankedTensorType.get([plan.m, plan.n], emitter.type_converter.tile_type("float32", (32, 32)))
+        cb = emitter.bind_private_cb(acc_type, block_count=1)
+        cb.owner.attributes["tilelang.l1_partial"] = ir.UnitAttr.get()
+
+    reserved = ttl.cb_reserve(acc_type, cb)
+    loop = b.scf.ForOp(index(0), index(plan.stages), index(1), [])
+    with ir.InsertionPoint(loop.body):
+        panels = {}
+        for i in plan.waits:
+            typ = emitter.type_converter.block_type(emitter.groups[i])
+            panels[i] = ttl.attach_cb(typ, ttl.cb_wait(typ, emitter.cbs[i]), emitter.cbs[i])
+        lhs, rhs = panels[plan.lhs], panels[plan.rhs]
+        if plan.fp32 and plan.storage == "bfloat16":
+            # ttl.matmul requires matching element types. Widening the panels
+            # would also accumulate their packs while Packer L1 is enabled.
+            # Use TT-Lang's loop marker and pack only FP32 products instead.
+            loop.attributes["ttl.l1_acc_loop"] = ir.UnitAttr.get()
+            emit_fp32_subblocks(emitter, plan, lhs, rhs, reserved, acc_type)
+        else:
+            ttl.store(ttl.matmul(acc_type, lhs, rhs), reserved, accumulate=True)
+        for i in plan.releases:
+            ttl.cb_pop(emitter.cbs[i])
+        b.scf.YieldOp([])
+    ttl.cb_push(cb)
+    if plan.private_partial:
+        final = ttl.attach_cb(acc_type, ttl.cb_wait(acc_type, cb), cb)
+        out = ttl.cb_reserve(out_type, output)
+        ttl.store(ttl.typecast(out_type, final), out)
+        ttl.cb_push(output)
+        ttl.cb_pop(cb)

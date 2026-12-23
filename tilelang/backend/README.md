@@ -291,7 +291,7 @@ and the selected execution backend decides whether and when it is invoked.
 | `tilelang/cpu` | `c`, `llvm` | CPU pipeline, codegen, and scalar CPU tile-op implementations. |
 | `tilelang/metal` | `metal` | Metal pipeline, codegen, host hook, and Metal language extensions. |
 | `tilelang/webgpu/backend.py` | `webgpu` | WebGPU compiler component registration. |
-| `tilelang/tenstorrent` | `tenstorrent` | Fixed Tenstorrent Lower produces three shared TRISC/NCRISC/BRISC Device functions. DeviceCodegen emits an in-memory initial TTL Module with typed Tensor/DFB, SCF, compute-value and PipeNet mappings. The `ttnn` JIT adapter invokes the pinned TT-Lang pipeline, retains the resulting `CompiledTTNNKernel`, validates device-resident tiled Tensor arguments and delegates execution to `ttnn.generic_op`. Full-K FP32 accumulation requires a verified `tt.gemm_accumulation="dst"` schedule or, on Wormhole B0, a single all-FP32 fragment with one full-K block matmul in 32-bit DST. Dynamic family-row CB selection remains unsupported. |
+| `tilelang/tenstorrent` | `tenstorrent` | Fixed Tenstorrent Lower produces three shared TRISC/NCRISC/BRISC Device functions. DeviceCodegen emits an in-memory initial TTL Module with typed Tensor/DFB, SCF, compute-value and PipeNet mappings. The `ttnn` JIT adapter invokes the pinned TT-Lang pipeline, retains the resulting `CompiledTTNNKernel`, validates device-resident tiled Tensor arguments and delegates execution to `ttnn.generic_op`. Collective loads, receives and gather copies can select static CBs using Core coordinates. Full-K FP32 accumulation uses verified DST schedules for explicit serial reductions, eligible pipelines and complete single-update GEMMs. |
 
 ## Common Backend Infrastructure
 

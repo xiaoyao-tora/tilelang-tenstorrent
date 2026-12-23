@@ -118,11 +118,17 @@ for k in 0..3                       for k in 0..3
 
 ### 编译器如何保证正确性
 
-1. [Device IR 校验](../../src/tenstorrent/transform/verify_device_ir.cc) 检查每核只有一个完整、零初始化的二维 fragment。静态正次数的 `T.serial` 循环中每轮更新一次。最终输出切片必须对齐、在界内且各核互不重叠。
+1. [Device IR 校验](../../src/tenstorrent/transform/verify_device_ir.cc) 检查每核只有一个完整、零初始化的二维 fragment。静态正次数的 `T.serial` 或 `T.Pipelined` 循环中每轮更新一次。最终输出切片必须对齐、在界内且各核互不重叠。
 2. [DST 分析与发射](../../tilelang/tenstorrent/ttl_codegen/dst.py) 将整段计算放入一个 `ttl.dst_section`。A、B 的角色由 GEMM 操作数决定。先加载 B 或先释放 B，仍要计算 `A @ B`。
 3. [TT-Lang 适配器](../../tilelang/tenstorrent/ttlang_adapter.py) 在物理 CB 分配后记录逻辑 DFB 映射。[TTKernel 校验](../../tilelang/tenstorrent/ttl_codegen/verify_dst.py) 在 EmitC 前检查实际位宽、两层 K 迭代、输入身份、DST 生命周期和最终 pack 的每个槽位。显式请求 `dst` 但校验失败时停止编译。
 
-这条路径目前不支持转置、Split-K、中途读取部分和、融合后处理或 `T.Pipelined`。当前采用双缓冲 DST，每次可用 8 个 BF16 或 4 个 FP32 输出 tile。**容量按每核的输出计算**，所需槽数为 `(BM // 32) × (BN // 32)`。减小 BK 只会缩小输入面板。若每核输出 256×256，就需要 64 个槽，当前 `dst` 会拒绝编译。可以调整网格缩小每核输出。固定每核 256×256 时，自动分成多个独立的全 K 归约仍属于后续工作。
+这条路径目前不支持转置、Split-K、中途读取部分和或融合后处理。双缓冲 DST 每次可用 8 个 BF16 或 4 个 FP32 输出 tile。**容量按每核的输出计算**，所需槽数为 `(BM // 32) × (BN // 32)`。减小 BK 只会缩小输入面板。显式指定 `dst` 时，超过容量仍会拒绝编译。
+
+### 流式 K 的大输出块
+
+使用 `default` 且每核输出超过 DST 容量时，编译器可以在每轮 K 内对输出分块。以 BF16 输入、FP32 累加、每核输出 96×96 为例，每轮分三次计算，每次使用三个 DST 槽。第一轮向 L1 覆盖写入九个 tile，后续轮次由 Packer L1 在相同地址累加。所有轮次结束后再发布结果。若最终输出为 BF16，每核还需要 36 KiB 的 FP32 部分和缓冲区，最后只转一次格式。
+
+这条路径要求输入面板、部分和及输出缓冲区能同时放入 L1。[离线回归](../../testing/python/tenstorrent/codegen/test_streaming_l1_gemm.py)覆盖两种架构。下文的设备性能数据仅覆盖原有小块配置。
 
 ## 4. 两项优化一起测
 
@@ -180,9 +186,9 @@ kernel = make_summa(
 
 复现基线时改为 `dm_schedule="endpoint"` 和 `gemm_accumulation="default"`，其余参数保持不变。自定义 kernel 可使用 `T.func_attr({"tt.dm_schedule": "row_col", "tt.gemm_accumulation": "dst"})`。两个选项不改变 `T.comm.broadcast` 或 `T.gemm` 的写法。
 
-示例工厂默认 `accum_dtype="float32"`，复现 BF16 基线时应显式指定累加类型。工厂对 `default` 还有 4 个输出 tile 的限制。
+示例工厂默认 `accum_dtype="float32"`，复现 BF16 基线时应显式指定累加类型。
 
-使用 `default` 做 FP32 累加时，初始 TTL 生成只接受 Wormhole B0 上的单个全 FP32 fragment，输入和输出也必须是 FP32。适配器要求一个静态 `matmul_block` 在 32 位 DST 中覆盖每核的完整 K。上例每阶段有 2 个 K tile，4 阶段共 8 个。即使改成全 FP32，`default` 路径生成的 `matmul_block` 每次只覆盖 2 个 K tile，适配器会拒绝编译。
+使用 `default` 做 FP32 累加时，编译器会先检查能否证明完整的 DST 调度。上例每阶段有 2 个 K tile，4 阶段共 8 个。符合条件的串行或流水循环可以在 Wormhole B0 和 Blackhole 上跨阶段保留部分和，完成 8 个 K tile 后写回。如果无法匹配上述调度，Wormhole B0 还可验证单个全 FP32 fragment。该路径要求一个静态 `matmul_block` 覆盖完整 K，每次只覆盖 2 个 K tile 的更新会被拒绝。
 
 | A、B 存储 | DST 累加 | C 存储 | 每核槽数上限 | 256³ 的 row_col + DST 周期 | 最差核相对 L2 误差 |
 | --- | --- | --- | ---: | ---: | ---: |

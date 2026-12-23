@@ -8,6 +8,7 @@ from tilelang.tenstorrent import language as T
 from tilelang.tenstorrent.pipeline import TenstorrentPassPipelineBody
 from tilelang.tenstorrent.transform import VerifyTenstorrentDeviceIR
 from tvm import ir, tirx
+from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
 from testing.python.tenstorrent._support.reference import _calls
 
 
@@ -17,7 +18,7 @@ def pipeline_shared(block_count=2):
 
 
 def make_pipeline(stages=2, extent=5, start=0, block_count=None, inout=False, wait_policy="delayed"):
-    annotations = {"tt.pipeline_wait_policy": wait_policy} if stages else {}
+    annotations = {"tt.pipeline_wait_policy": wait_policy} if stages and wait_policy is not None else {}
     capacity = block_count if block_count is not None else min(max(stages, 1), max(extent, 1))
 
     @T.prim_func
@@ -89,6 +90,7 @@ def test_pipeline_preserves_structured_transaction_epochs(stages, extent, start,
     for slot in ("trisc", "ncrisc"):
         loops = slot_loops(mod, slot)
         assert [(int(loop.min), int(loop.extent)) for loop in loops] == [(start, extent)]
+        assert dict(loops[0].annotations) == {"tt.pipeline_stages": stages, "tt.pipeline_wait_policy": "delayed"}
         assert all(not str(loop.loop_var.name).startswith("tt_compact_") for loop in loops)
     assert not slot_loops(mod, "brisc")
     transfers = lexical_slot_calls(mod, "ncrisc")
@@ -227,14 +229,53 @@ def test_pipeline_rejects_nested_pipeline():
         lower_pipeline(nested_pipeline)
 
 
-@pytest.mark.parametrize("policy", ["conservative", "delayed"])
-def test_pipeline_copy_completion_policy_is_preserved_for_codegen(policy):
-    mod = lower_pipeline(make_pipeline(stages=3, extent=5, wait_policy=policy))
-    calls = lexical_slot_calls(mod, "ncrisc")
-    first_wait = next(i for i, call in enumerate(calls) if call.op.name == "tl.tt.dfb_copy_wait")
-    issues = sum(call.op.name == "tl.tt.tensor_to_dfb_nd" for call in calls[:first_wait])
-    assert issues == 1
-    assert [(int(loop.min), int(loop.extent)) for loop in slot_loops(mod, "ncrisc")] == [(0, 5)]
+@pytest.mark.parametrize("policy", ["conservative", "delayed", None])
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_pipeline_copy_completion_policy_is_preserved_for_codegen(policy, arch):
+    program = make_pipeline(stages=3, extent=5, start=4, wait_policy=policy, block_count=4)
+    result = lower_and_roundtrip(program, symbol="main", arch=arch)
+    for mod in (result.device, result.restored_json, result.restored_tirx):
+        for slot in ("ncrisc", "trisc"):
+            (loop,) = slot_loops(mod, slot)
+            assert (int(loop.min), int(loop.extent)) == (4, 5)
+            assert dict(loop.annotations) == {"tt.pipeline_stages": 3, "tt.pipeline_wait_policy": policy or "delayed"}
+        # Lower owns one lexical transaction, the TTL emitter schedules windows.
+        calls = lexical_slot_calls(mod, "ncrisc")
+        first_wait = next(i for i, call in enumerate(calls) if call.op.name == "tl.tt.dfb_copy_wait")
+        assert sum(call.op.name == "tl.tt.tensor_to_dfb_nd" for call in calls[:first_wait]) == 1
+
+
+@pytest.mark.parametrize(
+    "stages,policy,slots,diagnostic",
+    [
+        (0, "delayed", ("trisc",), "stages in"),
+        (33, "delayed", ("trisc",), "stages in"),
+        (3, "other", ("ncrisc",), "invalid pipeline wait policy"),
+        (3, None, ("ncrisc",), "requires stages and a wait policy"),
+        (3, "conservative", ("ncrisc",), "contracts disagree"),
+        (None, None, ("trisc",), "pipeline membership"),
+        (4, "delayed", ("trisc", "ncrisc"), "capacity insufficient"),
+    ],
+)
+def test_pipeline_verifier_rejects_inconsistent_window(stages, policy, slots, diagnostic):
+    mod = lower_pipeline(make_pipeline(stages=3, extent=5))
+    attrs = {}
+    if stages is not None:
+        attrs["tt.pipeline_stages"] = stages
+    if policy is not None:
+        attrs["tt.pipeline_wait_policy"] = policy
+
+    def rewrite(loop):
+        return tirx.For(loop.loop_var, loop.min, loop.extent, loop.kind, loop.body, annotations=attrs)
+
+    for gv, func in mod.functions.items():
+        if str(func.attrs["tt.kernel_slot"]) in slots:
+            body = tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.For"])
+            mod.update_func(gv, func.with_body(body))
+    before = ir.save_json(mod)
+    with pytest.raises(ValueError, match=diagnostic):
+        VerifyTenstorrentDeviceIR()(mod)
+    assert ir.save_json(mod) == before
 
 
 def test_pipeline_invalid_copy_completion_policy():

@@ -12,6 +12,7 @@ WORKLOAD_STAGES = frozenset(
         "json",
         "tirx",
         "ttl",
+        "jit",
         "hardware",
     }
 )

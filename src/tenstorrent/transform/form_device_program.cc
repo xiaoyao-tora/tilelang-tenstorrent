@@ -18,6 +18,7 @@
 #include "device_table_compaction.h"
 #include "dtype_support.h"
 #include "tensor_layout_utils.h"
+#include "tile_shape.h"
 #include "verify_device_ir.h"
 
 #include <tvm/arith/analyzer.h>
@@ -187,6 +188,10 @@ ffi::Array<TensorDescriptor> BuildTensorTable(
   if (effects.size() != func->params.size()) {
     ThrowMalformed("Tensor effect plan does not cover every ABI parameter");
   }
+  auto spaces =
+      func->GetAttr<ffi::Map<Var, ffi::String>>("tt.tensor_memory_spaces")
+          .value_or(ffi::Map<Var, ffi::String>{});
+  size_t mapped = 0;
   ffi::Array<TensorDescriptor> tensors;
   size_t expected_tensor_index = 0;
   for (const TTBufferMetadata &metadata : buffer_table) {
@@ -221,14 +226,23 @@ ffi::Array<TensorDescriptor> BuildTensorTable(
     Span source_span = RequireSourceSpan(
         metadata->source_span, func->span,
         "Tensor metadata '" + std::string(metadata->buffer_id) + "'");
+    auto memory = spaces.Get(buffer->data);
+    if (memory.has_value()) {
+      ++mapped;
+      if (memory.value() != "dram" && memory.value() != "l1")
+        ThrowMalformed("Tensor memory space must be dram or l1");
+    }
     tensors.push_back(TensorDescriptor(
         global_arg_index, buffer->shape, buffer->dtype, buffer->strides,
-        metadata->tile_shape, metadata->tile_grid_shape, "dram",
-        metadata->memory_layout, metadata->shard_spec,
+        metadata->tile_shape, metadata->tile_grid_shape,
+        memory.value_or("dram"), metadata->memory_layout, metadata->shard_spec,
         effects[expected_tensor_index], global_arg_index,
         std::move(source_span), metadata->storage_format));
     ++expected_tensor_index;
   }
+  if (mapped != spaces.size())
+    ThrowMalformed(
+        "tt.tensor_memory_spaces references a non-parameter Buffer data Var");
   if (expected_tensor_index != func->params.size()) {
     ThrowMalformed("tt.buffer_metadata_table does not cover every Tensor ABI "
                    "parameter");
@@ -284,6 +298,7 @@ struct ResourceVersion {
   bool loop_result{false};
   bool pipeline_repeated{false};
   int64_t recurrence_release_depth{-1};
+  bool line_delivery{false};
 };
 
 struct LoopCarriedValuePlan {
@@ -294,6 +309,7 @@ struct LoopCarriedValuePlan {
 };
 
 struct StructuredSlotScope {
+  size_t resource_begin;
   ffi::Array<Stmt> compute;
   ffi::Array<Stmt> transfer;
   ffi::Array<Stmt> pipe;
@@ -486,8 +502,32 @@ struct PipeEndpoint {
   int64_t transaction_count{1};
   Span span;
 };
-using TransferKeys =
-    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>, int64_t>;
+struct TransferKeys {
+  static constexpr int64_t kMaxRecords = 1024;
+  using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
+  std::map<Key, int64_t> transfer_ids;
+
+  // A symbolic group can yield multiple disjoint rectangles at one site.
+  // Reserve one contiguous range per rectangle, shared across Core planners
+  // and all occurrences of the same collective.
+  int64_t CollectiveBase(int64_t site, int64_t bx, int64_t by, int64_t ex,
+                         int64_t ey, __int128 record_count) {
+    int64_t &next = next_record_[site];
+    auto [it, inserted] = bases_.emplace(Key{site, bx, by, ex, ey}, next);
+    if (inserted) {
+      if (record_count > kMaxRecords - next)
+        ThrowUnsupported("communication family index exceeds the supported "
+                         "record domain for site " +
+                         std::to_string(site));
+      next += static_cast<int64_t>(record_count);
+    }
+    return it->second;
+  }
+
+private:
+  std::map<Key, int64_t> bases_;
+  std::map<int64_t, int64_t> next_record_;
+};
 
 struct AccumulatorLifetime {
   BufferRegion region;
@@ -630,6 +670,7 @@ public:
 
   void FinalizeMulticore() {
     for (size_t id = 0; id < resources_.size(); ++id) {
+      DrainUnusedLineDelivery(id, ComputeStatements());
       if (live_.count(id) && resources_[id].consumer.empty()) {
         resources_[id].consumer = "ncrisc";
         Wait(TransferStatements(), id, frontend_->span);
@@ -759,6 +800,16 @@ public:
       AddReleases(&pipe_, "brisc");
   }
 
+  // Data movement may also define DFBs. Include those edges in the same
+  // backwards liveness walk as TRISC, before allocating storage or releases.
+  void VisitComputeProducers(const std::function<void(const Call &)> &visit) {
+    VisitDeviceCalls(Body(compute_), visit);
+    VisitDeviceCalls(Body(pipe_), [&](const Call &call) {
+      if (call->op.same_as(dfb_compute()))
+        visit(call);
+    });
+  }
+
   void EliminateDeadWrites() {
     if (compute_value_mode_) {
       EliminateDeadValueWrites();
@@ -766,7 +817,7 @@ public:
     }
     std::unordered_set<int64_t> live;
     std::unordered_map<int64_t, std::vector<int64_t>> inputs;
-    VisitDeviceCalls(Body(compute_), [&](const Call &typed) {
+    VisitComputeProducers([&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(tenstorrent::dfb_compute())) {
         int64_t output = *as_const_int(call->args[0]);
@@ -789,6 +840,8 @@ public:
         ThrowMalformed("accumulator has no final materialization");
       inputs[state.output_id] = state.inputs;
     }
+    for (const auto &[seed, feedback] : feedback_edges_)
+      inputs[seed].push_back(feedback);
     std::function<void(int64_t)> mark = [&](int64_t id) {
       if (!live.insert(id).second)
         return;
@@ -817,6 +870,7 @@ public:
     };
     compute_ = FilterDeviceCalls(compute_, keep);
     transfer_ = FilterDeviceCalls(transfer_, keep);
+    pipe_ = FilterDeviceCalls(pipe_, keep);
     live_ = std::move(live);
     std::fill(tensor_reads_.begin(), tensor_reads_.end(), false);
     for (const ffi::Array<Stmt> *body : {&transfer_, &pipe_})
@@ -987,7 +1041,8 @@ public:
           resource.producer, domain, resource.consumer, domain,
           Integer(resource.transaction_count),
           RequireSourceSpan(metadata->source_span, frontend_->span,
-                            "DFB generation"), metadata->storage_format));
+                            "DFB generation"),
+          metadata->storage_format));
     }
     return result;
   }
@@ -1020,6 +1075,13 @@ private:
   }
 
   void AppendStructuredLoop(const For &source, StructuredSlotScope scope) {
+    // A pipeline owns a lexical loop in each participating slot. Keep the
+    // requested stages separate from capacity (which may be overprovisioned).
+    ffi::Map<ffi::String, ffi::Any> annotations;
+    if (source->annotations.count("num_stages")) {
+      annotations.Set(kPipelineStagesAttr, pipeline_stages_);
+      annotations.Set("tt.pipeline_wait_policy", pipeline_wait_policy_);
+    }
     auto wrap = [&](ffi::Array<Stmt> body) -> Stmt {
       if (body.empty())
         return Evaluate(Integer(0), source->span);
@@ -1027,7 +1089,7 @@ private:
       Var variable = source->loop_var.copy_with_suffix("");
       sequence = Substitute(sequence, {{source->loop_var, variable}});
       return For(variable, source->min, source->extent, source->kind,
-                 std::move(sequence), std::nullopt, {}, source->step,
+                 std::move(sequence), std::nullopt, annotations, source->step,
                  source->span);
     };
     if (!scope.compute.empty())
@@ -1135,11 +1197,36 @@ private:
     hoist(&scope->pipe, PipeStatements());
   }
 
+  void AppendLoopCopy(ffi::Array<Stmt> *body, int64_t input, int64_t output,
+                      const Span &span) {
+    const TTBufferMetadata &metadata = resources_[output].metadata;
+    Wait(body, input, span);
+    Reserve(body, output, span);
+    ffi::Map<ffi::String, ffi::ObjectRef> annotations{
+        {"tt.compute_kind", StringImm("copy")},
+        {"tt.compute_dtype",
+         StringImm(metadata->buffer->dtype == DataType::BFloat(16)
+                       ? "bfloat16"
+                       : "float32")},
+        {"tt.compute_tile_shape", metadata->tile_shape},
+        {"tt.logical_domain", metadata->buffer->shape},
+        {"tt.input_shapes",
+         ffi::Array<ffi::Array<PrimExpr>>{metadata->buffer->shape}}};
+    body->push_back(
+        Evaluate(Call(DataType::Void(), tenstorrent::dfb_compute(),
+                      {Integer(output), Integer(input)}, annotations, span),
+                 span));
+  }
+
   void PlanStructuredLoop(const For &loop, int64_t extent) {
     const size_t resource_begin = resources_.size();
     const size_t endpoint_begin = endpoints_.size();
     const size_t value_begin = values_.size();
     auto entry_resources = current_;
+    std::set<int64_t> acquired_entries;
+    for (const auto &[_, entry] : entry_resources)
+      if (!resources_[entry].consumer.empty())
+        acquired_entries.insert(entry);
     std::vector<int64_t> accumulator_tiles;
     accumulator_tiles.reserve(accumulators_.size());
     for (const AccumulatorLifetime &state : accumulators_)
@@ -1159,7 +1246,7 @@ private:
     bool previous_materialization = stable_loop_materializations_;
     stable_loop_materializations_ = true;
     ++structured_loop_depth_;
-    statement_scopes_.push_back({});
+    statement_scopes_.push_back({resource_begin, {}, {}, {}});
     for (const LoopCarriedValuePlan &state : loop_states)
       DefineLoopStateInput(state);
     PlanImpl(loop->body);
@@ -1169,6 +1256,7 @@ private:
     statement_scopes_.pop_back();
     const size_t loop_resource_end = resources_.size();
     std::set<int64_t> recurrence_resources;
+    std::vector<int64_t> feedback_results;
 
     for (const auto &[buffer, entry] : entry_resources) {
       auto result = current_.find(buffer);
@@ -1191,11 +1279,27 @@ private:
                          "' changes shape or dtype");
 
       int64_t predecessor = entry;
-      if (resources_[entry].producer != resources_[output].producer ||
+      // A repacked result is published on BRISC. Both the seed and the
+      // backedge must still use the same TRISC-owned recurrence FIFO.
+      bool repacked = repack_outputs_.count(output);
+      bool needs_feedback =
+          repacked || (resources_[output].producer == "trisc" &&
+                       resources_[output].consumer == "trisc" &&
+                       is_one(Capacity(resources_[output])) &&
+                       (extent > 1 || ScopeReadsDFB(scope, output)));
+      // A prior read (including the result of a preceding loop) already
+      // owns an acquisition outside the loop. Give the loop its own seed.
+      // Nested one-block recurrences also need separate seeds so each
+      // feedback copy can release its input before reusing the output FIFO.
+      if (repacked || acquired_entries.count(entry) ||
+          (needs_feedback && structured_loop_depth_ > 1) ||
+          resources_[entry].producer != resources_[output].producer ||
           resources_[entry].consumer != resources_[output].consumer) {
         const ResourceVersion &next = resources_[output];
         ResourceVersion seed{next.metadata, next.producer, next.consumer,
                              std::nullopt};
+        if (repacked)
+          seed.producer = "trisc";
         seed.generation = generations_[next.metadata->buffer->data]++;
         seed.storage_identity = next.storage_identity;
         seed.loop_depth = structured_loop_depth_;
@@ -1203,27 +1307,7 @@ private:
         resources_.push_back(std::move(seed));
         dfb_roots_[predecessor] = dfb_roots_[entry];
 
-        Wait(ComputeStatements(), entry, loop->span);
-        Reserve(ComputeStatements(), predecessor, loop->span);
-        ffi::Map<ffi::String, ffi::ObjectRef> annotations{
-            {"tt.compute_kind", StringImm("copy")},
-            {"tt.compute_dtype",
-             StringImm(resources_[predecessor].metadata->buffer->dtype ==
-                               DataType::BFloat(16)
-                           ? "bfloat16"
-                           : "float32")},
-            {"tt.compute_tile_shape",
-             resources_[predecessor].metadata->tile_shape},
-            {"tt.logical_domain",
-             resources_[predecessor].metadata->buffer->shape},
-            {"tt.input_shapes",
-             ffi::Array<ffi::Array<PrimExpr>>{
-                 resources_[entry].metadata->buffer->shape}}};
-        ComputeStatements()->push_back(
-            Evaluate(Call(DataType::Void(), tenstorrent::dfb_compute(),
-                          {Integer(predecessor), Integer(entry)}, annotations,
-                          loop->span),
-                     loop->span));
+        AppendLoopCopy(ComputeStatements(), entry, predecessor, loop->span);
         scope = RewriteScopeDFB(std::move(scope), entry, predecessor);
         for (size_t value = value_begin; value < value_dfb_sources_.size();
              ++value) {
@@ -1237,6 +1321,26 @@ private:
       }
       resources_[predecessor].loop_depth =
           std::max(resources_[predecessor].loop_depth, structured_loop_depth_);
+      // A one-block stream cannot reserve a new value while the seed is
+      // still an operand. Produce into a temporary, then copy the result
+      // back after the last use of the seed. Storage planning can now give
+      // the seed and the feedback generation the same FIFO.
+      if (needs_feedback) {
+        int64_t feedback = Write(resources_[output].metadata->buffer, "trisc");
+        resources_[feedback].consumer = "trisc";
+        resources_[feedback].loop_depth = structured_loop_depth_;
+        resources_[feedback].transaction_count = extent;
+        // Intermediate writes to the same buffer must not displace the
+        // feedback generation onto a different FIFO.
+        ffi::String identity = ResourceIdentity(predecessor) + ".feedback";
+        resources_[predecessor].storage_identity = identity;
+        resources_[feedback].storage_identity = identity;
+        dfb_roots_[feedback] = dfb_roots_[output];
+        AppendLoopCopy(&scope.compute, output, feedback, loop->span);
+        feedback_edges_[predecessor] = feedback;
+        feedback_results.push_back(feedback);
+        output = feedback;
+      }
       resources_[output].loop_result = true;
       // The next iteration consumes this generation through the predecessor
       // stream. Its final release belongs outside the recurrence loop.
@@ -1262,6 +1366,7 @@ private:
 
     for (size_t id = resource_begin; id < loop_resource_end; ++id) {
       ResourceVersion &resource = resources_[id];
+      DrainUnusedLineDelivery(id, &scope.compute);
       if (resource.transaction_count >
           std::numeric_limits<int64_t>::max() / extent)
         ThrowUnsupported("structured loop DFB transaction count overflows");
@@ -1289,6 +1394,8 @@ private:
     --structured_loop_depth_;
     stable_loop_materializations_ = previous_materialization;
     AppendStructuredLoop(loop, std::move(scope));
+    for (int64_t result : feedback_results)
+      Wait(ComputeStatements(), result, loop->span);
     for (const LoopCarriedValuePlan &state : loop_states)
       DefineLoopStateResult(state);
   }
@@ -1657,8 +1764,8 @@ private:
                            std::to_string(depth));
         const StmtNode *target = stmt.get();
         if (resources_[id].recurrence_release_depth >= 0)
-          owner_depth = std::min(owner_depth,
-                                 resources_[id].recurrence_release_depth);
+          owner_depth =
+              std::min(owner_depth, resources_[id].recurrence_release_depth);
         if (owner_depth < depth) {
           if (owner_depth >= static_cast<int64_t>(loop_stack.size()))
             ThrowMalformed("structured DFB release has no enclosing loop");
@@ -1712,16 +1819,21 @@ private:
   }
 
   void VisitTensorExports(const std::function<void(int64_t)> &mark) const {
-    VisitDeviceCalls(Body(row_col_schedule_ ? pipe_ : transfer_),
-                     [&](const Call &call) {
-                       if (call->op.same_as(dfb_to_tensor_nd()))
-                         mark(*as_const_int(call->args[0]));
-                     });
+    auto visit = [&](const Call &call) {
+      if (call->op.same_as(dfb_to_tensor_nd()))
+        mark(*as_const_int(call->args[0]));
+    };
+    VisitDeviceCalls(Body(transfer_), visit);
+    VisitDeviceCalls(Body(pipe_), visit);
   }
 
   void ExportTensor(int64_t resource, int64_t tensor, const BufferRegion &dst,
                     const Span &span) {
-    ffi::String slot = row_col_schedule_ ? "brisc" : "ncrisc";
+    // A direct load and its export need independent producer/consumer slots.
+    ffi::String slot =
+        row_col_schedule_ || resources_[resource].producer == "ncrisc"
+            ? "brisc"
+            : "ncrisc";
     resources_[resource].consumer = slot;
     auto *body = DMStatements(slot);
     Wait(body, resource, span);
@@ -2275,7 +2387,8 @@ private:
         dfb_sources.insert(value_dfb_sources_[value].begin(),
                            value_dfb_sources_[value].end());
       } else {
-        int64_t id = ReadDFBOperand(input->buffer, call->span);
+        int64_t id = PrepareOperand(call, index,
+                                    ReadDFBOperand(input->buffer, call->span));
         dfb_inputs.emplace(input->buffer, id);
         dfb_args.push_back(Integer(id));
         dfb_shapes.push_back(input_shape);
@@ -2317,14 +2430,10 @@ private:
         int64_t storage = MakeValueStorage(output->buffer, call->span);
         dfb_roots_[storage] = roots;
         resources_[storage].consumer = "trisc";
-        Reserve(ComputeStatements(), storage, call->span);
         ffi::Array<PrimExpr> operation_args{Integer(storage)};
         for (const PrimExpr &arg : dfb_args)
           operation_args.push_back(arg);
-        ComputeStatements()->push_back(
-            Evaluate(Call(DataType::Void(), dfb_compute(), operation_args,
-                          attrs, call->span),
-                     call->span));
+        AppendCompute(operation_args, attrs, call->span);
         Wait(ComputeStatements(), storage, call->span);
         ffi::Map<ffi::String, ffi::ObjectRef> load_attrs{
             {"tt.compute_kind", StringImm("elementwise")},
@@ -2367,21 +2476,20 @@ private:
       output_id = Write(output->buffer, "trisc");
     }
     dfb_roots_[output_id] = roots;
-    Reserve(ComputeStatements(), output_id, call->span);
     ffi::Array<PrimExpr> args{Integer(output_id)};
     for (const PrimExpr &arg : dfb_args)
       args.push_back(arg);
-    ComputeStatements()->push_back(
-        Evaluate(Call(DataType::Void(), dfb_compute(), args, attrs, call->span),
-                 call->span));
+    AppendCompute(args, attrs, call->span);
   }
 
   void EliminateDeadValueWrites() {
     std::unordered_map<int64_t, std::vector<int64_t>> inputs;
     std::unordered_set<int64_t> live;
+    for (const auto &[seed, feedback] : feedback_edges_)
+      inputs[seed].push_back(feedback);
     // Compute values are immutable definitions. Retain their predecessor chains
     // and all input lifetimes even when a value only feeds another fragment.
-    VisitDeviceCalls(Body(compute_), [&](const Call &typed) {
+    VisitComputeProducers([&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(dfb_compute())) {
         int64_t out = *as_const_int(call->args[0]);
@@ -2429,15 +2537,238 @@ private:
     };
     compute_ = FilterDeviceCalls(compute_, keep);
     transfer_ = FilterDeviceCalls(transfer_, keep);
+    pipe_ = FilterDeviceCalls(pipe_, keep);
     live_ = std::move(live);
   }
 
+  // A BRISC transform is a regular producer in the Device transaction
+  // graph. Preserve its source order with respect to peer sends, loops and
+  // guarded work. Never let two different consumer slots pop the same FIFO.
+  bool SingleReader(const Buffer &buffer) const {
+    int readers = 0;
+    VisitDeviceCalls(frontend_->body, [&](const Call &op) {
+      if (op->op.same_as(Copy::Get())) {
+        Copy copy = Downcast<Copy>(ParseOperator(op));
+        readers += copy->src->data.same_as(buffer->data);
+      } else if (op->op.same_as(tile_compute())) {
+        for (size_t i = 1; i < op->args.size(); ++i) {
+          auto input = NormalizeToAccessRegion(op->args[i], kAccessRead);
+          readers += input.region->buffer->data.same_as(buffer->data);
+        }
+      } else {
+        PostOrderVisit(op, [&](const ffi::ObjectRef &node) {
+          if (const auto *load = node.as<BufferLoadNode>())
+            readers += load->buffer->data.same_as(buffer->data);
+        });
+      }
+    });
+    return readers == 1;
+  }
+
+  enum class RepackKind { Snapshot, Pad, Column, Widen };
+
+  int64_t RepackStorage(int64_t like, RepackKind kind, const Span &span) {
+    const auto &src = resources_[like].metadata;
+    auto shape = src->buffer->shape;
+    auto grid = src->tile_grid_shape;
+    bool to_brisc = kind == RepackKind::Snapshot || kind == RepackKind::Column;
+    if (kind == RepackKind::Column) {
+      shape.push_back(Integer(1));
+      grid = {
+          Integer(1 + (RequirePositiveStaticInteger(shape[0], "vector") - 1) /
+                          TileExtent(src->tile_shape, 2, 0)),
+          Integer(1)};
+    }
+    ffi::String name =
+        ResourceIdentity(like) + ".repack." + std::to_string(repack_count_++);
+    DataType dtype =
+        kind == RepackKind::Widen ? DataType::Float(32) : src->buffer->dtype;
+    Buffer storage =
+        decl_buffer(shape, dtype, "tt_repack", "shared", std::nullopt, span);
+    TTBufferMetadata metadata(
+        name, storage, "logical_dfb_candidate", std::nullopt, src->tile_shape,
+        grid, "interleaved", std::nullopt, Integer(1), std::nullopt,
+        std::nullopt, "inferred", "inferred", "unset", "inferred", span);
+    int64_t id = resources_.size();
+    resources_.push_back({metadata, to_brisc ? "trisc" : "brisc",
+                          to_brisc ? "brisc" : "trisc", std::nullopt});
+    dfb_roots_[id] = dfb_roots_[like];
+    return id;
+  }
+
+  int64_t RepackSource(int64_t input, const Span &span) {
+    const Buffer &buffer = resources_[input].metadata->buffer;
+    // An outer generation may be the seed of a recurrence. Keep that
+    // acquisition on TRISC until the loop's backedge is known.
+    bool local =
+        statement_scopes_.empty() ||
+        static_cast<size_t>(input) >= statement_scopes_.back().resource_begin;
+    if (local && SingleReader(buffer)) {
+      resources_[input].consumer = "brisc";
+      return input;
+    }
+    int64_t snapshot = RepackStorage(input, RepackKind::Snapshot, span);
+    AppendLoopCopy(ComputeStatements(), input, snapshot, span);
+    return snapshot;
+  }
+
+  int64_t PrepareOperand(const Call &call, size_t index, int64_t input) {
+    const auto &attrs = call->annotations;
+    auto kind = Downcast<StringImm>(attrs.at("tt.compute_kind"))->value;
+    auto flag = [&](const char *key) {
+      return RequireStaticInteger(Downcast<PrimExpr>(attrs.at(key)), key);
+    };
+    int64_t axis;
+    ffi::String neutral = "sum";
+    if (kind == "reduce" && index == 1) {
+      axis = flag("tt.reduce_axis");
+      neutral = Downcast<StringImm>(attrs.at("tt.reduce_kind"))->value;
+    } else if (kind == "gemm" && index <= 2) {
+      axis = index == 1 ? !flag("tt.transpose_a") : flag("tt.transpose_b");
+    } else {
+      return input;
+    }
+    const auto src = resources_[input].metadata;
+    const auto &shape = src->buffer->shape;
+    // Short BF16 tiles cannot use the compute typecast. Widen in L1
+    // before doing any arithmetic so the entire reduction runs in FP32.
+    if (kind == "reduce" && TileExtent(src->tile_shape, 2, 0) == 8 &&
+        src->buffer->dtype == DataType::BFloat(16) &&
+        Downcast<StringImm>(attrs.at("tt.compute_dtype"))->value == "float32") {
+      int64_t source = RepackSource(input, call->span);
+      int64_t widened = RepackStorage(input, RepackKind::Widen, call->span);
+      Wait(PipeStatements(), source, call->span);
+      Reserve(PipeStatements(), widened, call->span);
+      ffi::Map<ffi::String, ffi::ObjectRef> cast{
+          {"tt.compute_kind", StringImm("typecast")},
+          {"tt.expression", WidenExpression(source, call->span)},
+          {"tt.input_shapes", ffi::Array<ffi::Array<PrimExpr>>{shape}},
+          {"tt.logical_domain", shape}};
+      PipeStatements()->push_back(
+          Evaluate(Call(DataType::Void(), dfb_compute(),
+                        {Integer(widened), Integer(source)}, cast, call->span),
+                   call->span));
+      return widened;
+    }
+    if (shape.size() != 2 || axis < 0 || axis > 1 ||
+        !IsDefaultTile(src->tile_shape) || !src->storage_format.empty() ||
+        RequirePositiveStaticInteger(shape[axis], "contracted extent") % 32 ==
+            0)
+      return input;
+    // One neutral strip can be written directly after the Tensor read.
+    // Other consumers must see their own padding, never a modified source.
+    if (tensor_load_args_.count(input)) {
+      auto request = std::make_pair(axis, neutral);
+      if (reader_padding_.emplace(input, request).first->second == request)
+        return input;
+    }
+    int64_t source = RepackSource(input, call->span);
+    int64_t padded = RepackStorage(input, RepackKind::Pad, call->span);
+    AppendLoopCopy(PipeStatements(), source, padded, call->span);
+    return padded;
+  }
+
+  // A direct short BF16 cast uses the same lossless L1 conversion as
+  // a mixed-precision reduction. Leave composed expressions on TRISC.
+  bool PlanDirectRepack(const Call &call, const ffi::String &kind) {
+    if ((kind != "transpose" && kind != "typecast") || call->args.size() != 2)
+      return false;
+    BufferRegion output =
+        NormalizeToAccessRegion(call->args[0], kAccessWrite).region;
+    BufferRegion input =
+        NormalizeToAccessRegion(call->args[1], kAccessRead).region;
+    if (output->buffer.scope() == "local.fragment" ||
+        input->buffer.scope() == "local.fragment" ||
+        output->buffer->shape.size() != 2)
+      return false;
+    const auto &tile =
+        RequireMetadata(metadata_, output->buffer, "compute")->tile_shape;
+    if (kind == "transpose") {
+      if (TileExtent(tile, 2, 0) == TileExtent(tile, 2, 1))
+        return false;
+    } else {
+      auto expr = call->annotations.Get("tt.expression");
+      auto cast = expr.has_value() ? expr.value().as<CastNode>() : nullptr;
+      if (!cast || !cast->value.as<BufferLoadNode>() ||
+          TileExtent(tile, 2, 0) != 8 ||
+          input->buffer->dtype != DataType::BFloat(16) ||
+          output->buffer->dtype != DataType::Float(32) ||
+          !ffi::StructuralEqual()(input->buffer->shape, output->buffer->shape))
+        return false;
+    }
+    FullRegion(input);
+    FullRegion(output);
+    int64_t source = RepackSource(Read(input->buffer, "trisc"), call->span);
+    int64_t result = Write(output->buffer, "brisc");
+    repack_outputs_.insert(result);
+    dfb_roots_[result] = dfb_roots_[source];
+    auto attrs = call->annotations;
+    if (kind == "typecast")
+      attrs.Set("tt.expression", WidenExpression(source, call->span));
+    Wait(PipeStatements(), source, call->span);
+    Reserve(PipeStatements(), result, call->span);
+    PipeStatements()->push_back(
+        Evaluate(Call(DataType::Void(), dfb_compute(),
+                      {Integer(result), Integer(source)}, attrs, call->span),
+                 call->span));
+    return true;
+  }
+
+  static PrimExpr WidenExpression(int64_t source, const Span &span) {
+    return Cast(DataType::Float(32), Call(DataType::BFloat(16), dfb_load(),
+                                          {Integer(source)}, {}, span));
+  }
+
+  void AppendCompute(ffi::Array<PrimExpr> args,
+                     ffi::Map<ffi::String, ffi::ObjectRef> attrs,
+                     const Span &span) {
+    const int64_t output = *as_const_int(args[0]);
+    const auto kind = Downcast<StringImm>(attrs.at("tt.compute_kind"))->value;
+    const auto &metadata = resources_[output].metadata;
+    const auto &tile = metadata->tile_shape;
+    bool vector = kind == "reduce" && metadata->buffer->shape.size() == 1 &&
+                  TileExtent(tile, 2, 0) != TileExtent(tile, 2, 1) &&
+                  is_one(Downcast<PrimExpr>(attrs.at("tt.reduce_axis")));
+    if (!vector) {
+      Reserve(ComputeStatements(), output, span);
+      ComputeStatements()->push_back(Evaluate(
+          Call(DataType::Void(), dfb_compute(), args, attrs, span), span));
+      return;
+    }
+    // A row reduction leaves M values in column zero. Its page count is
+    // ceil(M/H), whereas a length-M Tensor consumes ceil(M/W) pages.
+    int64_t column = RepackStorage(output, RepackKind::Column, span);
+    auto shape = resources_[column].metadata->buffer->shape;
+    auto domain = attrs.at("tt.logical_domain");
+    attrs.Set("tt.logical_domain", shape);
+    args.Set(0, Integer(column));
+    Reserve(ComputeStatements(), column, span);
+    ComputeStatements()->push_back(Evaluate(
+        Call(DataType::Void(), dfb_compute(), args, attrs, span), span));
+    resources_[output].producer = "brisc";
+    repack_outputs_.insert(output);
+    Wait(PipeStatements(), column, span);
+    Reserve(PipeStatements(), output, span);
+    ffi::Map<ffi::String, ffi::ObjectRef> transpose{
+        {"tt.compute_kind", StringImm("transpose")},
+        {"tt.axes", ffi::Array<PrimExpr>{Integer(1), Integer(0)}},
+        {"tt.input_shapes", ffi::Array<ffi::Array<PrimExpr>>{shape}},
+        {"tt.logical_domain", domain}};
+    PipeStatements()->push_back(
+        Evaluate(Call(DataType::Void(), dfb_compute(),
+                      {Integer(output), Integer(column)}, transpose, span),
+                 span));
+  }
+
   void PlanCompute(const Call &call) {
+    auto kind = call->annotations.Get("tt.compute_kind");
+    if (kind.has_value() &&
+        PlanDirectRepack(call, Downcast<StringImm>(kind.value())->value))
+      return;
     if (compute_value_mode_) {
       PlanValueCompute(call);
       return;
     }
-    auto kind = call->annotations.Get("tt.compute_kind");
     if (kind.has_value()) {
       auto name = Downcast<StringImm>(kind.value())->value;
       if (name == "accumulator_init" || name == "gemm_update" ||
@@ -2457,13 +2788,12 @@ private:
     for (size_t i = 1; i < call->args.size(); ++i) {
       BufferRegion input =
           NormalizeToAccessRegion(call->args[i], kAccessRead).region;
-      int64_t id = Read(input->buffer, "trisc");
+      int64_t id = PrepareOperand(call, i, Read(input->buffer, "trisc"));
       inputs.emplace(input->buffer, id);
       args.push_back(Integer(id));
       Wait(ComputeStatements(), id, call->span);
     }
     int64_t output_id = Write(output->buffer, "trisc");
-    Reserve(ComputeStatements(), output_id, call->span);
     ffi::Array<PrimExpr> device_args{Integer(output_id)};
     for (const PrimExpr &arg : args)
       device_args.push_back(arg);
@@ -2477,10 +2807,7 @@ private:
       annotations.Set("tt.expression",
                       rewriter(Downcast<PrimExpr>(expression.value())));
     }
-    ComputeStatements()->push_back(
-        Evaluate(Call(DataType::Void(), tenstorrent::dfb_compute(), device_args,
-                      annotations, call->span),
-                 call->span));
+    AppendCompute(device_args, annotations, call->span);
   }
 
   void PlanAccumulator(const Call &call, const ffi::String &kind) {
@@ -2599,6 +2926,38 @@ private:
                        {Integer(id), Integer(output_id)}, call->span));
   }
 
+  // The writer can consume an unchanged BFP load without unpacking it.
+  // Count uses across the entire kernel, including later readers and other
+  // branches. A shared consumer still requires an immutable export snapshot.
+  bool CanForwardBFP(const TTBufferMetadata &src,
+                     const TTBufferMetadata &dst) const {
+    if (src->storage_format.empty() ||
+        src->storage_format != dst->storage_format)
+      return false;
+    const Var &data = src->buffer->data;
+    auto current = current_.find(data);
+    if (current == current_.end() ||
+        !tensor_load_args_.count(current->second) ||
+        !resources_[current->second].consumer.empty())
+      return false;
+    int exports = 0;
+    bool shared_use = false;
+    VisitDeviceCalls(frontend_->body, [&](const Call &call) {
+      if (call->op.same_as(Copy::Get())) {
+        Copy copy = Downcast<Copy>(ParseOperator(call));
+        if (copy->src->data.same_as(data))
+          ++exports;
+        return;
+      }
+      // Legalized compute and communication pass explicit BufferRegions.
+      PostOrderVisit(call, [&](const ffi::ObjectRef &node) {
+        if (const auto *load = node.as<BufferLoadNode>())
+          shared_use |= load->buffer->data.same_as(data);
+      });
+    });
+    return exports == 1 && !shared_use;
+  }
+
   void PlanCopy(const Copy &copy, const Call &call) {
     BufferRegion source(copy->src, copy->src_range);
     BufferRegion destination(copy->dst, copy->dst_range);
@@ -2666,11 +3025,34 @@ private:
       return;
     }
     if (src->kind == "logical_dfb_candidate" && dst->kind == "tensor") {
+      int64_t tensor = dst->global_arg_index.value()->value;
+      tensor_writes_[tensor] = true;
+      // A BRISC result with no other reader is already an immutable
+      // snapshot. Send it directly to the Tensor writer.
+      auto source_id = current_.find(copy->src->data);
+      if (source_id != current_.end() &&
+          repack_outputs_.count(source_id->second) &&
+          resources_[source_id->second].consumer.empty() &&
+          SingleReader(copy->src)) {
+        ExportTensor(source_id->second, tensor, destination, call->span);
+        return;
+      }
+      // Movement-only formats and tiles bypass TRISC. The loaded DFB
+      // remains immutable until the writer completes the export.
+      if (copy->src->dtype == DataType::UInt(8) ||
+          !SupportsElementwiseTile(src->tile_shape) ||
+          (!IsDefaultTile(src->tile_shape) && !src->storage_format.empty()) ||
+          CanForwardBFP(src, dst)) {
+        int64_t input = Read(copy->src, "brisc");
+        if (!tensor_load_args_.count(input))
+          ThrowUnsupported(
+              "movement-only export requires a direct Tensor load");
+        ExportTensor(input, tensor, destination, call->span);
+        return;
+      }
       EnsurePrecision(Call(DataType::Void(), tile_compute(),
                            {source->ToPrimExpr()}, {}, call->span),
                       "copy");
-      int64_t tensor = dst->global_arg_index.value()->value;
-      tensor_writes_[tensor] = true;
       // A separate immutable export snapshot keeps every resource single-slot
       // consumer, even when the original value is used by later computation.
       int64_t input = Read(copy->src, "trisc");
@@ -2754,8 +3136,9 @@ private:
     const bool includes_source = bx <= sx && sx < ex && by <= sy && sy < ey;
     bool row = ey - by == 1 && ex - bx > 1;
     bool column = ex - bx == 1 && ey - by > 1;
-    if (row_col_schedule_ && contract->value == "collective" &&
-        includes_source && (row || column)) {
+    const bool line_broadcast =
+        contract->value == "collective" && includes_source && (row || column);
+    if (row_col_schedule_ && line_broadcast) {
       // A boundary source can multicast to a single remote-only rectangle.
       // When the same panel is both operands, its local definition already
       // has the logical broadcast result on the source core.
@@ -2792,7 +3175,8 @@ private:
     if (destination) {
       Call endpoint(DataType::Void(), tenstorrent::pipe_recv(),
                     {Integer(0), call->args[1]}, annotations, call->span);
-      PlanPipe(endpoint);
+      int64_t received = PlanPipe(endpoint);
+      resources_[received].line_delivery = line_broadcast;
     }
   }
 
@@ -2909,13 +3293,20 @@ private:
     int64_t occurrence = collective_occurrences_[site]++;
     int64_t group_size = (ex - bx) * (ey - by);
     int64_t local_rank = GroupRank(core_x_, core_y_, bx, by, ex);
+    const int64_t base = transfers_->CollectiveBase(
+        site, bx, by, ex, ey,
+        static_cast<__int128>(group_size) * (group_size - 1));
+    // Preserve source-major ordering while skipping each diagonal edge.
+    auto record = [&](int64_t src, int64_t dst) {
+      return base + src * (group_size - 1) + dst - (dst > src);
+    };
 
     for (int64_t dy = by; dy < ey; ++dy)
       for (int64_t dx = bx; dx < ex; ++dx) {
         int64_t destination_rank = GroupRank(dx, dy, bx, by, ex);
         if (destination_rank == local_rank)
           continue;
-        int64_t record_index = local_rank * group_size + destination_rank;
+        int64_t record_index = record(local_rank, destination_rank);
         PlanDirectEndpoint(
             true, source,
             DirectRecord(site, record_index, core_x_, core_y_, dx, dy),
@@ -2935,7 +3326,7 @@ private:
           Buffer temporary = MakeCollectiveTemporary(source, site, occurrence,
                                                      source_rank, call->span);
           BufferRegion temporary_region = BufferRegion::FullRegion(temporary);
-          int64_t record_index = source_rank * group_size + local_rank;
+          int64_t record_index = record(source_rank, local_rank);
           PlanDirectEndpoint(
               false, temporary_region,
               DirectRecord(site, record_index, sx, sy, core_x_, core_y_),
@@ -2974,15 +3365,18 @@ private:
     int64_t group_size = (ex - bx) * (ey - by);
     int64_t local_rank = GroupRank(core_x_, core_y_, bx, by, ex);
     const int64_t root_x = bx, root_y = by;
+    const int64_t gather_base = transfers_->CollectiveBase(
+        site, bx, by, ex, ey, 2 * static_cast<__int128>(group_size - 1));
+    const int64_t broadcast_base = gather_base + group_size - 1;
 
     if (local_rank != 0) {
-      PlanDirectEndpoint(
-          true, source,
-          DirectRecord(site, local_rank, core_x_, core_y_, root_x, root_y),
-          call->span);
+      PlanDirectEndpoint(true, source,
+                         DirectRecord(site, gather_base + local_rank - 1,
+                                      core_x_, core_y_, root_x, root_y),
+                         call->span);
       PlanDirectEndpoint(false, destination,
-                         DirectRecord(site, group_size + local_rank, root_x,
-                                      root_y, core_x_, core_y_),
+                         DirectRecord(site, broadcast_base + local_rank - 1,
+                                      root_x, root_y, core_x_, core_y_),
                          call->span);
       return;
     }
@@ -3003,10 +3397,10 @@ private:
         Buffer temporary = MakeCollectiveTemporary(source, site, occurrence,
                                                    source_rank, call->span);
         BufferRegion temporary_region = BufferRegion::FullRegion(temporary);
-        PlanDirectEndpoint(
-            false, temporary_region,
-            DirectRecord(site, source_rank, sx, sy, root_x, root_y),
-            call->span);
+        PlanDirectEndpoint(false, temporary_region,
+                           DirectRecord(site, gather_base + source_rank - 1, sx,
+                                        sy, root_x, root_y),
+                           call->span);
         int64_t input = Read(temporary, "trisc");
         Wait(ComputeStatements(), input, call->span);
         ComputeStatements()->push_back(MakeCollectiveLocalCall(
@@ -3020,7 +3414,8 @@ private:
         if (destination_rank == 0)
           continue;
         PlanDirectEndpoint(true, destination,
-                           DirectRecord(site, group_size + destination_rank,
+                           DirectRecord(site,
+                                        broadcast_base + destination_rank - 1,
                                         root_x, root_y, dx, dy),
                            call->span);
       }
@@ -3056,13 +3451,17 @@ private:
           MakeDeviceCall(tenstorrent::dfb_copy_wait(), {Integer(id)}, span));
       return id;
     }
+    if (repack_outputs_.count(current->second) && source.consumer.empty() &&
+        SingleReader(region->buffer))
+      return Read(region->buffer, "brisc");
     if (IsPipeline())
       ThrowUnsupported("pipelined transport payload requires a Tensor-backed "
                        "source panel");
-    // The payload already lives in the slot that produced it, so stage it from
-    // that same slot: a generation may only ever have one consumer slot, and
-    // the local copy stays inside L1 (no DRAM traffic).
-    const ffi::String slot = source.producer;
+    // A BRISC result shared with local computation has a single TRISC
+    // reader. Stage that reader's snapshot for the inter-core send.
+    const ffi::String slot = repack_outputs_.count(current->second)
+                                 ? ffi::String("trisc")
+                                 : source.producer;
     ffi::Array<Stmt> *body =
         slot == "trisc" ? ComputeStatements() : TransferStatements();
     int64_t input = Read(region->buffer, slot);
@@ -3095,7 +3494,7 @@ private:
     return id;
   }
 
-  void PlanPipe(const Call &call, bool reuse_source_generation = false) {
+  int64_t PlanPipe(const Call &call, bool reuse_source_generation = false) {
     auto descriptor = call->annotations.Get("tt.pipe_record");
     if (!descriptor.has_value())
       ThrowMalformed("Pipe operation lacks normalized record metadata");
@@ -3117,13 +3516,12 @@ private:
         auto current = current_.find(region->buffer->data);
         if (current == current_.end())
           ThrowMalformed("loopback source has no current DFB generation");
-        MoveTensorLoadToPipe(current->second);
+        if (!repack_outputs_.count(current->second))
+          MoveTensorLoadToPipe(current->second);
         id = Read(region->buffer, "brisc");
       } else {
         Buffer transport = MakeTransportBuffer(region->buffer, record[0]->value,
                                                occurrence, call->span);
-        // NCRISC owns every payload move and BRISC owns the inter-core
-        // transfer.
         id = FillTransportPayload(transport, region, record[0]->value,
                                   occurrence, call->span);
       }
@@ -3139,6 +3537,18 @@ private:
     Stmt completion =
         IssuePipeEndpoint(record, occurrence, send, id, body, call->span);
     body->push_back(completion);
+    return id;
+  }
+
+  // Keep all receivers on the same compute-input stream, including a Core
+  // that only drains its panel. A same-DM drain could alias the loopback
+  // sender's staging stream. Drain once per transaction in its defining scope.
+  void DrainUnusedLineDelivery(int64_t id, ffi::Array<Stmt> *body) {
+    ResourceVersion &resource = resources_[id];
+    if (!resource.line_delivery || !resource.consumer.empty())
+      return;
+    resource.consumer = "trisc";
+    Wait(body, id, resource.metadata->source_span);
   }
 
   void PlanLineBroadcast(const Call &call, const ffi::Array<Integer> &record,
@@ -3163,6 +3573,7 @@ private:
         MoveTensorLoadToPipe(current->second);
       if (reuse_local) {
         payload = current->second;
+        resources_[payload].line_delivery = true;
         // Defer publication of this reservation until its multicast completes.
         auto eval = Downcast<Evaluate>(body->back());
         Call wait = Downcast<Call>(eval->value);
@@ -3182,6 +3593,7 @@ private:
         NormalizeToAccessRegion(call->args[1], kAccessWrite).region;
     FullRegion(dst);
     int64_t received = Write(dst->buffer, slot);
+    resources_[received].line_delivery = true;
     Reserve(body, received, call->span);
     Stmt recv_wait = IssuePipeEndpoint(record, NextOccurrence(record, false),
                                        false, received, body, call->span);
@@ -3214,10 +3626,10 @@ private:
       for (int64_t y = by; y < ey; ++y) {
         auto key = std::make_tuple(record[0]->value, record[1]->value,
                                    occurrence, x, y);
-        auto found = transfers_->find(key);
         int64_t site = record[0]->value, record_index = record[1]->value;
         if (site < 0 || site >= 128 || record_index < 0 ||
-            record_index >= 1024 || occurrence < 0 || occurrence >= 1024)
+            record_index >= TransferKeys::kMaxRecords || occurrence < 0 ||
+            occurrence >= 1024)
           ThrowUnsupported("communication family index exceeds the supported "
                            "site/record/occurrence domain: site=" +
                            std::to_string(site) +
@@ -3226,16 +3638,18 @@ private:
         int64_t destination_rank = x * grid_y_ + y;
         int64_t grid_size = grid_x_ * grid_y_;
         __int128 identity =
-            ((static_cast<__int128>(site) * 1024 + record_index) * 1024 +
+            ((static_cast<__int128>(site) * TransferKeys::kMaxRecords +
+              record_index) *
+                 1024 +
              occurrence) *
                 grid_size +
             destination_rank;
         if (identity < 0 || identity > std::numeric_limits<int64_t>::max())
           ThrowUnsupported("communication transfer identity exceeds int64");
         int64_t transfer = static_cast<int64_t>(identity);
-        if (found != transfers_->end() && found->second != transfer)
+        auto [it, inserted] = transfers_->transfer_ids.emplace(key, transfer);
+        if (!inserted && it->second != transfer)
           ThrowMalformed("communication transfer identity is not stable");
-        (*transfers_)[key] = transfer;
         endpoints_.push_back(
             {transfer, occurrence, record, x, y, id, send, false, 1, span});
       }
@@ -3265,6 +3679,7 @@ private:
   std::vector<std::unordered_set<int64_t>> value_roots_;
   std::vector<std::unordered_set<int64_t>> value_dfb_sources_;
   std::unordered_map<int64_t, std::unordered_set<int64_t>> dfb_roots_;
+  std::map<int64_t, int64_t> feedback_edges_;
   std::unordered_map<Var, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       current_values_;
   std::map<std::string, int64_t> materialization_sites_;
@@ -3275,6 +3690,9 @@ private:
   std::map<std::tuple<int64_t, int64_t, bool>, int64_t> occurrences_;
   std::unordered_map<int64_t, int64_t> collective_occurrences_;
   int64_t generated_collective_buffers_{0};
+  int64_t repack_count_{0};
+  std::unordered_set<int64_t> repack_outputs_;
+  std::map<int64_t, std::pair<int64_t, ffi::String>> reader_padding_;
   std::unordered_set<int64_t> observable_resources_;
   bool has_producer_forwarding_{false};
   bool row_col_schedule_;
@@ -3405,13 +3823,19 @@ PrimFunc MakeSlotFunction(const PrimFunc &frontend, const Target &target,
     if (!buffer.has_value()) {
       ThrowMalformed("slot Tensor ABI parameter has no Buffer");
     }
-    params.push_back(parameter);
-    buffer_map.Set(parameter, buffer.value());
+    // The global Tensor index is shared, but each slot is a separate
+    // PrimFunc and owns its parameter and buffer data variables.
+    Var local = parameter.copy_with_suffix("");
+    Buffer binding = buffer.value();
+    binding.CopyOnWrite()->data = binding->data.same_as(parameter)
+                                      ? local
+                                      : binding->data.copy_with_suffix("");
+    params.push_back(local);
+    buffer_map.Set(local, binding);
   }
 
   const ffi::String symbol = operation + "_" + slot;
-  LogicalKernel logical_kernel("kernel." + slot, logical_role,
-                               frontend->span);
+  LogicalKernel logical_kernel("kernel." + slot, logical_role, frontend->span);
   ffi::Map<ffi::String, ffi::Any> attrs = {
       {tvm::attr::kGlobalSymbol, symbol},
       {tvm::attr::kCallingConv,
@@ -3471,9 +3895,15 @@ public:
                call->op.same_as(tenstorrent::accumulator_materialize())) {
       if (call->op.same_as(tenstorrent::accumulator_materialize()))
         shift(1);
-    } else if (call->op.same_as(tenstorrent::gemm_update())) {
+    } else if (call->op.same_as(tenstorrent::gemm_update()) ||
+               call->op.same_as(tenstorrent::dfb_local_copy()) ||
+               call->op.same_as(tenstorrent::dfb_gather_copy())) {
       shift(0);
       shift(1);
+    } else if (call->op.same_as(tenstorrent::dfb_collective_reduce())) {
+      shift(0);
+      shift(1);
+      shift(2);
     } else if (call->op.same_as(tenstorrent::dfb_compute())) {
       for (size_t index = 0; index < args.size(); ++index)
         shift(index);
@@ -4118,10 +4548,8 @@ std::vector<size_t> StorageDFBOperandPositions(const Call &call) {
       call->op.same_as(tenstorrent::accumulator_materialize()) ||
       call->op.same_as(tenstorrent::compute_value_store()))
     return {1};
-  if (call->op.same_as(tenstorrent::dfb_pipe_send_record()) ||
-      call->op.same_as(tenstorrent::dfb_pipe_recv_record()) ||
-      call->op.same_as(tenstorrent::dfb_pipe_wait_record()))
-    return {3};
+  if (IsRecordPipeOperation(call.get()))
+    return {PipeStreamOperand(call.get())};
   if (call->op.same_as(tenstorrent::compute_value_gemm()))
     return {1, 2};
   if (call->op.same_as(tenstorrent::gemm_update()) ||
@@ -4191,13 +4619,17 @@ struct StorageSchedule {
 
 StorageSchedule
 BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
-                     const ffi::Array<DFBDescriptor> &dfbs) {
+                     const ffi::Array<DFBDescriptor> &dfbs,
+                     const ffi::Array<PipeTransferDescriptor> &transfers) {
   StorageSchedule result;
   std::map<int64_t, DFBDescriptor> descriptors;
   for (const DFBDescriptor &dfb : dfbs)
     descriptors.emplace(dfb->dfb_id, dfb);
-  std::map<StorageLocalKey, std::pair<int64_t, bool>> copy_issues;
-  std::map<StorageLocalKey, int64_t> copy_completions;
+  // A direct transfer has both a load and a store on the same DFB.
+  // Copy handles and their completions belong to individual DM slots.
+  using CopyKey = std::pair<StorageLocalKey, size_t>;
+  std::map<CopyKey, std::pair<int64_t, bool>> copy_issues;
+  std::map<CopyKey, int64_t> copy_completions;
   std::map<StorageLocalKey, std::vector<int64_t>> waits;
   std::map<StorageLocalKey, std::vector<int64_t>> forwarding_completions;
   using TransferKey = std::tuple<int64_t, int64_t, int64_t, int64_t>;
@@ -4205,9 +4637,14 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
   std::set<TransferKey> receives;
   using RecordTransferKey =
       std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
-  std::map<RecordTransferKey, bool> record_sends;
-  std::set<RecordTransferKey> record_receives;
   std::set<StorageLocalKey> reserved_for_send;
+  struct RecordEvents {
+    int64_t issue;
+    bool send;
+    bool forwarding;
+    int64_t completion{-1};
+  };
+  std::map<RecordTransferKey, RecordEvents> record_events;
 
   auto add_edge = [&](int64_t source, int64_t destination) {
     if (source != destination)
@@ -4250,15 +4687,16 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
         } else if (call->op.same_as(tenstorrent::dfb_release())) {
           result.releases[key(static_arg(call, 0))] = event;
         } else if (call->op.same_as(tenstorrent::tensor_to_dfb_nd())) {
-          copy_issues.emplace(key(static_arg(call, 1)),
+          copy_issues.emplace(CopyKey{key(static_arg(call, 1)), slot_index},
                               std::make_pair(event, true));
         } else if (call->op.same_as(tenstorrent::dfb_to_tensor_nd())) {
-          copy_issues.emplace(key(static_arg(call, 0)),
+          copy_issues.emplace(CopyKey{key(static_arg(call, 0)), slot_index},
                               std::make_pair(event, false));
         } else if (call->op.same_as(tenstorrent::dfb_copy_wait())) {
           int64_t resource = static_arg(call, 0);
-          copy_completions[key(resource)] = event;
-          auto issue = copy_issues.find(key(resource));
+          CopyKey copy{key(resource), slot_index};
+          copy_completions[copy] = event;
+          auto issue = copy_issues.find(copy);
           if (issue != copy_issues.end() && issue->second.second) {
             if (call->annotations.count("tt.forward_reserved"))
               reserved_for_send.insert(key(resource));
@@ -4306,35 +4744,60 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
           int64_t resource = static_arg(call, 2);
           RecordTransferKey transfer_key{core_body.x, core_body.y, pipe_net,
                                          record, resource};
-          if (call->op.same_as(tenstorrent::dfb_pipe_send_record())) {
-            const DFBDescriptor &descriptor = descriptors.at(resource);
-            bool forwarding = slot == descriptor->producer_slot &&
-                              descriptor->tensor_backing.has_value();
-            // Different cores can feed this same logical stream from
-            // either a Tensor or a Pipe. Use the local reservation protocol.
-            record_sends[transfer_key] =
-                forwarding || reserved_for_send.count(key(resource));
-          } else {
-            record_receives.insert(transfer_key);
-          }
+          bool send = call->op.same_as(tenstorrent::dfb_pipe_send_record());
+          const DFBDescriptor &descriptor = descriptors.at(resource);
+          // A logical stream may be fed by a Tensor or a Pipe on different
+          // cores. A reserved local panel stays live until the send completes.
+          bool forwarding = send && ((slot == descriptor->producer_slot &&
+                                      descriptor->tensor_backing.has_value()) ||
+                                     reserved_for_send.count(key(resource)));
+          if (!record_events
+                   .emplace(transfer_key, RecordEvents{event, send, forwarding})
+                   .second)
+            ThrowMalformed(
+                "duplicate Pipe record issue for one DFB generation");
         } else if (call->op.same_as(tenstorrent::dfb_pipe_wait_record())) {
           int64_t pipe_net = static_arg(call, 0);
           int64_t record = static_arg(call, 1);
           int64_t resource = static_arg(call, 2);
           RecordTransferKey transfer_key{core_body.x, core_body.y, pipe_net,
                                          record, resource};
-          auto sent = record_sends.find(transfer_key);
-          if (sent != record_sends.end() && sent->second) {
+          auto issued = record_events.find(transfer_key);
+          if (issued == record_events.end() || issued->second.completion >= 0)
+            ThrowMalformed("Pipe record wait requires a unique issue");
+          issued->second.completion = event;
+          if (issued->second.forwarding) {
             if (reserved_for_send.erase(key(resource)))
               result.producers[key(resource)] = event;
             forwarding_completions[key(resource)].push_back(event);
-          } else if (record_receives.count(transfer_key))
+          } else if (!issued->second.send)
             result.producers[key(resource)] = event;
         }
       }
     }
   }
 
+  // Each transfer names one pair of pre-reuse DFB generations. Completion
+  // requires the peer to have posted its matching endpoint. Without these
+  // edges a release-to-reserve reuse edge can block the peer's first post.
+  // Multicast contributes one edge pair per destination to the same send.
+  for (const PipeTransferDescriptor &transfer : transfers) {
+    auto endpoint = [&](const CoreCoord &core, int64_t resource,
+                        bool send) -> const RecordEvents & {
+      auto found = record_events.find({core->x, core->y, transfer->pipe_net_id,
+                                       transfer->record_index, resource});
+      if (found == record_events.end() || found->second.send != send ||
+          found->second.completion < 0)
+        ThrowMalformed("storage planning found an incomplete Pipe endpoint");
+      return found->second;
+    };
+    const auto &source =
+        endpoint(transfer->src_coord, transfer->source_dfb_id, true);
+    const auto &destination =
+        endpoint(transfer->dst_coord, transfer->destination_dfb_id, false);
+    add_edge(destination.issue, source.completion);
+    add_edge(source.issue, destination.completion);
+  }
   for (const auto &[key, events] : waits) {
     auto producer = result.producers.find(key);
     if (producer == result.producers.end())
@@ -4349,7 +4812,7 @@ BuildStorageSchedule(const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
       ThrowMalformed("storage planning found a copy without completion");
     add_edge(issue.first, completion->second);
     if (!issue.second) {
-      auto release = result.releases.find(key);
+      auto release = result.releases.find(key.first);
       if (release == result.releases.end())
         ThrowMalformed("storage planning found an export without release");
       add_edge(completion->second, release->second);
@@ -4378,8 +4841,9 @@ IndexStorageEvents(const std::map<StorageLocalKey, int64_t> &events) {
 ffi::Map<ffi::String, Integer> PlanNonPipelineStorageGroups(
     const ffi::Array<DFBDescriptor> &dfbs,
     const std::array<std::vector<DeviceCoreBody>, 3> &bodies,
-    const std::map<int64_t, std::string> &storage_keys) {
-  StorageSchedule schedule = BuildStorageSchedule(bodies, dfbs);
+    const std::map<int64_t, std::string> &storage_keys,
+    const ffi::Array<PipeTransferDescriptor> &transfers) {
+  StorageSchedule schedule = BuildStorageSchedule(bodies, dfbs, transfers);
   auto reserves = IndexStorageEvents(schedule.reserves);
   auto producers = IndexStorageEvents(schedule.producers);
   auto waits = IndexStorageEvents(schedule.first_waits);
@@ -4504,7 +4968,7 @@ struct LogicalStreamPlan {
 bool SameLogicalStreamContract(const DFBStorageGroupDescriptor &stream,
                                const DFBDescriptor &resource) {
   return stream->element_dtype == resource->element_dtype &&
-        stream->storage_format == resource->storage_format &&
+         stream->storage_format == resource->storage_format &&
          ffi::StructuralEqual()(stream->tile_shape, resource->tile_shape) &&
          ffi::StructuralEqual()(stream->block_shape_in_tiles,
                                 resource->block_shape_in_tiles) &&
@@ -4591,14 +5055,14 @@ void FinalizeLogicalStreamTransactionCounts(
       ThrowMalformed("logical stream has no producer reservation");
     const DFBStorageGroupDescriptor &stream = plan->descriptors[stream_id];
     plan->descriptors.Set(
-        stream_id, DFBStorageGroupDescriptor(
-                       stream->storage_group_id, stream->element_dtype,
-                       stream->tile_shape, stream->block_shape_in_tiles,
-                       stream->block_count, stream->producer_slot,
-                       stream->producer_domain, stream->consumer_slot,
-                       stream->consumer_domain, Integer(maxima[stream_id]),
-                       stream->storage_backing, stream->source_span,
-                       stream->storage_format));
+        stream_id,
+        DFBStorageGroupDescriptor(
+            stream->storage_group_id, stream->element_dtype, stream->tile_shape,
+            stream->block_shape_in_tiles, stream->block_count,
+            stream->producer_slot, stream->producer_domain,
+            stream->consumer_slot, stream->consumer_domain,
+            Integer(maxima[stream_id]), stream->storage_backing,
+            stream->source_span, stream->storage_format));
   }
 }
 
@@ -4660,9 +5124,6 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
     planner.EliminateDeadWrites();
     planner.FinalizeMulticore();
     if (planner.IsPipeline()) {
-      if (accumulation == "dst")
-        ThrowUnsupported(
-            "tt.gemm_accumulation=dst requires T.serial, not T.Pipelined");
       if (pipeline_extent &&
           (pipeline_extent != planner.PipelineExtent() ||
            pipeline_stages != planner.PipelineStages() ||
@@ -4775,9 +5236,6 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
       ++slot_index;
     }
   }
-  if (!pipeline_extent)
-    storage_groups = PlanNonPipelineStorageGroups(dfbs, shared_bodies,
-                                                  resource_storage_keys);
   std::map<int64_t, PipeEndpoint> senders, receivers;
   std::map<PlannedPipeRecordKey, int64_t> record_payloads;
   std::map<PlannedPipeRecordKey, PipeEndpoint> ordered_record_sources;
@@ -4836,11 +5294,11 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
         group_end.push_back(bind_y(bind_x(value)));
       planned_communications.emplace(
           entry->site_id,
-          PlannedCommunication{entry->kind, algorithm,
-                               bind_y(bind_x(entry->parameter)),
-                               std::move(group_begin), std::move(group_end),
-                               entry->occurrence_extents,
-                               ffi::String(entry->source_region->buffer->name)});
+          PlannedCommunication{
+              entry->kind, algorithm, bind_y(bind_x(entry->parameter)),
+              std::move(group_begin), std::move(group_end),
+              entry->occurrence_extents,
+              ffi::String(entry->source_region->buffer->name)});
     }
   }
 
@@ -4864,17 +5322,15 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
     pipe_name_sources[pipe_net_id].insert(
         std::string(communication.source_name));
     const auto &r = endpoint.record;
-    pipes.push_back(
-        PipeDescriptor(pipe_net_id, record_index,
-                       CoreCoord(r[3]->value, r[4]->value),
-                       CoreCoord(r[5]->value, r[6]->value),
-                       CoreCoord(r[7]->value, r[8]->value),
-                       r[2]->value ? "collective" : "point_to_point",
-                       communication.kind, communication.algorithm,
-                       communication.parameter, communication.group_begin,
-                       communication.group_end, communication.occurrence_extents,
-                       communication.source_name, endpoint.dfb_id,
-                       endpoint.span));
+    pipes.push_back(PipeDescriptor(
+        pipe_net_id, record_index, CoreCoord(r[3]->value, r[4]->value),
+        CoreCoord(r[5]->value, r[6]->value),
+        CoreCoord(r[7]->value, r[8]->value),
+        r[2]->value ? "collective" : "point_to_point", communication.kind,
+        communication.algorithm, communication.parameter,
+        communication.group_begin, communication.group_end,
+        communication.occurrence_extents, communication.source_name,
+        endpoint.dfb_id, endpoint.span));
   }
   PipeRecordIdentityRemapper remap_record_ids(&materialized_record_ids);
   for (auto &slot_bodies : shared_bodies)
@@ -4903,6 +5359,9 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
         CoreCoord(sender.x, sender.y), sender.dfb_id, receiver->second.dfb_id,
         sender.transaction_count, sender.span));
   }
+  if (!pipeline_extent)
+    storage_groups = PlanNonPipelineStorageGroups(
+        dfbs, shared_bodies, resource_storage_keys, transfers);
   ffi::Map<ffi::String, Integer> materialized_streams = storage_groups;
   if (pipeline_extent) {
     materialized_streams = {};
@@ -4933,9 +5392,9 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
   ffi::Array<PipeDescriptor> stream_pipes;
   for (const PipeDescriptor &pipe : pipes)
     stream_pipes.push_back(PipeDescriptor(
-        pipe->pipe_net_id, pipe->record_index, pipe->src_coord,
-        pipe->dst_begin, pipe->dst_end, pipe->contract, pipe->kind,
-        pipe->algorithm, pipe->parameter, pipe->group_begin, pipe->group_end,
+        pipe->pipe_net_id, pipe->record_index, pipe->src_coord, pipe->dst_begin,
+        pipe->dst_end, pipe->contract, pipe->kind, pipe->algorithm,
+        pipe->parameter, pipe->group_begin, pipe->group_end,
         pipe->occurrence_extents, pipe->payload_source_name,
         stream_id(pipe->payload_dfb_id), pipe->source_span));
   pipes = std::move(stream_pipes);

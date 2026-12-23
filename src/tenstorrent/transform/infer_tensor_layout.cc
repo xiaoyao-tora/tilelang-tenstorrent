@@ -1,9 +1,12 @@
 /*!
  * \file tenstorrent/transform/infer_tensor_layout.cc
- * \brief Infer the basic 32x32 tiled Tenstorrent frontend layout.
+ * \brief Infer the tiled Tenstorrent frontend layout.
  */
 
+#include "../../op/copy.h"
+#include "../../op/utils.h"
 #include "tensor_layout_utils.h"
+#include "tile_shape.h"
 
 #include <unordered_set>
 #include <utility>
@@ -41,13 +44,24 @@ int SingletonAxis(const Buffer &buffer) {
 // Permit a partial shared tile only if every use of its data is accounted for.
 class ReductionStorage : public StmtExprVisitor {
 public:
-  TileCoveragePolicy Coverage(const TTBufferMetadata &metadata) const {
-    if (metadata.defined() && metadata->buffer.defined() &&
-        metadata->kind == "logical_dfb_candidate" &&
-        reduced_.count(metadata->buffer) &&
-        !other_uses_.count(metadata->buffer->data))
-      return TileCoveragePolicy::kSingletonAxes;
-    return TileCoveragePolicy::kWholeTiles;
+  TileCoveragePolicy Coverage(const TTBufferMetadata &metadata,
+                              const PhysicalShape &tile) const {
+    if (!metadata.defined() || !metadata->buffer.defined())
+      return TileCoveragePolicy::kWholeTiles;
+    const auto &buffer = metadata->buffer;
+    const bool reduction = reduced_.count(buffer);
+    if (reduction && other_uses_.count(buffer->data))
+      return TileCoveragePolicy::kWholeTiles;
+    // Boundary pages require a real storage use. Detached descriptors and
+    // fragments cannot assume a transfer that initializes inactive lanes.
+    if (metadata->kind != "compute_fragment" &&
+        metadata->storage_format.empty() &&
+        SupportsTileTail(tile, buffer->dtype, buffer->shape.size()) &&
+        (reduction ||
+         (buffer->shape.size() == 2 && other_uses_.count(buffer->data))))
+      return TileCoveragePolicy::kBoundaryPages;
+    return reduction ? TileCoveragePolicy::kSingletonAxes
+                     : TileCoveragePolicy::kWholeTiles;
   }
 
 private:
@@ -60,7 +74,31 @@ private:
       other_uses_.insert(ffi::GetRef<Var>(op));
   }
 
+  // A loop may export a complete reduction into a slice of a larger
+  // Tensor. Match the actual transfer, preserving each singleton axis.
+  static bool CopiesReduction(const Copy &copy) {
+    size_t rank = copy->src->shape.size();
+    if (copy->src_range.size() != rank || copy->dst_range.size() != rank)
+      return false;
+    for (size_t axis = 0; axis < rank; ++axis) {
+      const auto &extent = copy->src->shape[axis];
+      if (!is_zero(copy->src_range[axis]->min) ||
+          !ffi::StructuralEqual()(copy->src_range[axis]->extent, extent) ||
+          !ffi::StructuralEqual()(copy->dst_range[axis]->extent, extent) ||
+          (is_one(extent) && !is_one(copy->dst->shape[axis])))
+        return false;
+    }
+    return true;
+  }
+
   void VisitExpr_(const CallNode *op) final {
+    if (!reduced_.empty() && op->op.same_as(Copy::Get())) {
+      Copy copy = Downcast<Copy>(ParseOperator(ffi::GetRef<Call>(op)));
+      if (reduced_.count(copy->src) && CopiesReduction(copy)) {
+        reduced_.insert(copy->dst);
+        return;
+      }
+    }
     if (in_elementwise_ && op->op.same_as(compute_broadcast()) &&
         op->args.size() == 2) {
       auto load = op->args[0].as<BufferLoad>();
@@ -83,8 +121,9 @@ private:
         auto axis = op->annotations.Get("tt.reduce_axis");
         int singleton = SingletonAxis(output.value()->buffer);
         if (source && source.value()->buffer->shape.size() == 2 &&
-            singleton >= 0 && axis &&
-            Downcast<IntImm>(*axis)->value == singleton) {
+            (output.value()->buffer->shape.size() == 1 ||
+             (singleton >= 0 && axis &&
+              Downcast<IntImm>(*axis)->value == singleton))) {
           reduced_.insert(output.value()->buffer);
           VisitExpr(op->args[1]);
           return;
@@ -117,18 +156,19 @@ PrimFunc InferLayout(PrimFunc func) {
     TVM_FFI_THROW(ValueError)
         << "InferTenstorrentTensorLayout requires tt.buffer_metadata_table";
   ffi::Array<TTBufferMetadata> inferred;
+  const auto physical = PhysicalTile(func);
   ReductionStorage storage;
-  for (const auto &metadata : table.value()) {
-    if (metadata.defined() && metadata->buffer.defined() &&
-        metadata->kind == "logical_dfb_candidate" &&
-        SingletonAxis(metadata->buffer) >= 0) {
-      storage(func->body);
-      break;
-    }
-  }
+  storage(func->body);
   for (const TTBufferMetadata &metadata : table.value()) {
-    inferred.push_back(
-        InferTenstorrentBufferLayout(metadata, storage.Coverage(metadata)));
+    const auto &tile = PerBufferTiles(func) && metadata.defined() &&
+                               !metadata->tile_shape.empty()
+                           ? metadata->tile_shape
+                           : physical;
+    if (!IsPhysicalTile(tile))
+      TVM_FFI_THROW(NotImplementedError)
+          << "Unsupported Tenstorrent physical tile shape";
+    inferred.push_back(InferTenstorrentBufferLayout(
+        metadata, storage.Coverage(metadata, tile), tile));
   }
   return WithAttr(std::move(func), kBufferMetadataTableAttr,
                   std::move(inferred));

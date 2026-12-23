@@ -35,4 +35,5 @@ def test_tilelang_keepdims_reduction(ttnn_module, tt_device, tt_arch, dtype, red
         expected,
         dtype,
         reduction=True,
+        seed=17,
     )

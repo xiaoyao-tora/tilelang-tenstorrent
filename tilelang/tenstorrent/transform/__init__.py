@@ -65,6 +65,11 @@ def FormTenstorrentDeviceProgram():
     return _ffi_api.FormTenstorrentDeviceProgram()  # type: ignore[attr-defined]
 
 
+def _verify_streaming_gemm(mod):
+    """Check the complete K reduction before selecting a TTL schedule."""
+    _ffi_api.VerifyStreamingGemm(mod)  # type: ignore[attr-defined]
+
+
 def VerifyTenstorrentDeviceIR():
     return _ffi_api.VerifyTenstorrentDeviceIR()  # type: ignore[attr-defined]
 

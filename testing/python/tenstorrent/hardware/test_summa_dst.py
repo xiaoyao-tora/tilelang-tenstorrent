@@ -8,6 +8,7 @@ import torch
 
 from examples.tenstorrent.summa import make_summa
 from testing.python.tenstorrent._support.dst_summa import make_b_first_summa
+from testing.python.tenstorrent.hardware.report import check_close
 from testing.python.tenstorrent.hardware.test_multicore_summa import _CASES
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device, to_device
 
@@ -36,20 +37,20 @@ def _run(ttnn, arch, device, shape, precision, schedule, a, b, *, b_first=False)
     program = make_b_first_summa(**options) if b_first else make_summa(gemm_accumulation="dst", **options)
     kernel = compile_kernel(program, arch)
     inputs = [to_device(ttnn, x, device) for x in (a, b)]
-    output = to_device(ttnn, torch.zeros((gy * bm, gx * bn), dtype=a.dtype), device)
-    # The process-wide kernel cache retains each distinct program and its
-    # PipeNet receiver buffers. Release those L1 allocations between cases.
-    from ttl.kernel_runner import release_cached_runtime_resources
-
-    try:
-        kernel(*inputs, output)
-        first = from_device(ttnn, output).float().clone()
-        kernel(*inputs, output)
-        result = from_device(ttnn, output).float()
-    finally:
-        release_cached_runtime_resources(kernel.adapter.compiled_kernel._runtime_resource_cache)
-    assert torch.equal(first, result), "inconsistent repeated launches"
-    return result
+    # A missing write on either launch must be visible even when the expected
+    # value is zero. Keep both allocations live so the second cannot reuse C.
+    initial = torch.full((gy * bm, gx * bn), float("nan"), dtype=a.dtype)
+    outputs = [to_device(ttnn, initial, device) for _ in range(2)]
+    results = []
+    for launch, output in enumerate(outputs, 1):
+        result = kernel(*inputs, output)
+        assert result is output
+        actual = from_device(ttnn, output).float()
+        assert torch.isfinite(actual).all(), f"DST GEMM launch {launch} left unwritten or non-finite output"
+        results.append(actual)
+    first, second = results
+    check_close(second, first, rtol=0, atol=0)
+    return second
 
 
 @pytest.mark.parametrize("case,precision", [(name, p) for name in _SHAPES for p in _PRECISIONS if name != "8-tiles" or p == "bf16"])

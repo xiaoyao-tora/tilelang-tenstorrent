@@ -53,11 +53,13 @@ def make_tensor_parallel_linear(
     input_dtype: str = "float32",
     accum_dtype: str = "float32",
     output_dtype: str = "float32",
+    full_k_gather: bool = False,
 ):
     """Return a row-parallel or column-parallel linear PrimFunc.
 
     ``all_reduce`` sums K-sharded partial products. ``all_gather`` concatenates
     independently computed output-column shards into every Core's result.
+    Set full_k_gather to enforce the fragment full-K policy before gathering.
     Leading Tensor axes hold the per-Core input shards and replicated outputs.
     """
     _validate(
@@ -130,7 +132,12 @@ def make_tensor_parallel_linear(
 
             T.copy(A[core_x, 0:block_m, 0:block_k], a_shared)
             T.copy(B[core_x, 0:block_k, 0:block_n], b_shared)
-            T.gemm(a_shared, b_shared, local_shared, clear_accum=True)
+            if full_k_gather:
+                local_accumulator = T.alloc_fragment((block_m, block_n), accum_dtype)
+                T.gemm(a_shared, b_shared, local_accumulator, clear_accum=True)
+                T.copy(local_accumulator, local_shared)
+            else:
+                T.gemm(a_shared, b_shared, local_shared, clear_accum=True)
             T.comm.all_gather(
                 src=local_shared,
                 dst=gathered_shared,

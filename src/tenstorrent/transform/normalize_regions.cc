@@ -7,6 +7,7 @@
 #include "../../op/utils.h"
 #include "../ir/device_ir.h"
 #include "../op/builtin.h"
+#include "tile_shape.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -201,6 +202,11 @@ void ValidateMatchingExtents(const BufferRegion &source,
 
 class RegionNormalizer : public StmtExprMutator {
 public:
+  explicit RegionNormalizer(const PrimFunc &func)
+      : physical_(PhysicalTile(func)),
+        tensor_tiles_(func->GetAttr<ffi::Map<Var, ffi::Any>>(kTensorTileShapes)
+                          .value_or(ffi::Map<Var, ffi::Any>{})) {}
+
   Stmt VisitStmt_(const ForNode *original) final {
     // Validate exactly the bounds that will appear in the normalized loop.
     For loop = GetRef<For>(original);
@@ -288,28 +294,28 @@ public:
   }
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
-    const auto *call_node = op->value.as<CallNode>();
+    // Keep rewritten buffers and scalar aliases even when the region bounds
+    // are already canonical.
+    Evaluate evaluate = Downcast<Evaluate>(StmtExprMutator::VisitStmt_(op));
+    const auto *call_node = evaluate->value.as<CallNode>();
     if (call_node == nullptr) {
-      return StmtExprMutator::VisitStmt_(op);
+      return evaluate;
     }
-    Call call = Downcast<Call>(VisitExpr(ffi::GetRef<Call>(call_node)));
+    Call call = ffi::GetRef<Call>(call_node);
     if (call->op.same_as(Copy::Get())) {
-      return NormalizeCopy(ffi::GetRef<Evaluate>(op), call);
+      return NormalizeCopy(evaluate, call);
     }
     if (call->op.same_as(tenstorrent::transfer()) ||
         call->op.same_as(tenstorrent::all_gather()) ||
         call->op.same_as(tenstorrent::all_reduce())) {
-      return NormalizeCommunication(ffi::GetRef<Evaluate>(op), call);
+      return NormalizeCommunication(evaluate, call);
     }
     if (call->op.same_as(tenstorrent::pipe_send())) {
       ValidatePipeRegion(call, 0, kAccessRead, "Pipe source");
-      return ffi::GetRef<Stmt>(op);
-    }
-    if (call->op.same_as(tenstorrent::pipe_recv())) {
+    } else if (call->op.same_as(tenstorrent::pipe_recv())) {
       ValidatePipeRegion(call, 1, kAccessWrite, "Pipe destination");
-      return ffi::GetRef<Stmt>(op);
     }
-    return StmtExprMutator::VisitStmt_(op);
+    return evaluate;
   }
 
   // Attribute references outlive lexical traversal. Keep the same rewritten
@@ -365,6 +371,8 @@ public:
   void BeginAttributes() { aliases_ = all_aliases_; }
 
 private:
+  PhysicalShape physical_;
+  ffi::Map<Var, ffi::Any> tensor_tiles_;
   size_t expanded_iterations_{0};
   int pipeline_depth_{0};
   int symbolic_region_depth_{0};
@@ -377,18 +385,33 @@ private:
   void ValidateTensorAlignment(const BufferRegion &region) {
     if (!IsGlobalBuffer(region->buffer))
       return;
-    // Match the basic 32x32 Tensor geometry inferred by
-    // InferTenstorrentTensorLayout. Leading batch axes are element coordinates;
-    // local fragment padding is separate.
+    // The final two axes use the Tensor's own physical tile. Rank-one
+    // vectors use its width. Leading batch axes stay in element units.
+    auto physical = physical_;
+    if (auto tile = tensor_tiles_.Get(region->buffer->data))
+      physical = Downcast<PhysicalShape>(tile.value());
+    if (!IsPhysicalTile(physical))
+      ThrowUnsupported("Unsupported Tenstorrent physical tile shape");
     const size_t rank = region->region.size();
+    const bool allow_tail =
+        SupportsTileTail(physical, region->buffer->dtype, rank);
     for (size_t axis = rank > 2 ? rank - 2 : 0; axis < rank; ++axis) {
       const Range &range = region->region[axis];
-      PrimExpr tile = make_const(range->min.dtype(), 32);
+      PrimExpr tile =
+          make_const(range->min.dtype(), TileExtent(physical, rank, axis));
+      const PrimExpr &size = region->buffer->shape[axis];
+      // Whole singleton axes represent keepdims results. Other partial
+      // pages are safe only at the logical boundary of a supported Tensor.
+      bool boundary =
+          (allow_tail || is_one(size)) &&
+          loop_analyzer_.CanProveEqual(range->min, size - range->extent);
       if (!loop_analyzer_.CanProveEqual(floormod(range->min, tile), 0) ||
-          !loop_analyzer_.CanProveEqual(floormod(range->extent, tile), 0)) {
+          (!boundary &&
+           !loop_analyzer_.CanProveEqual(floormod(range->extent, tile), 0))) {
         ThrowUnsupported(
             "Tensor slice for buffer '" + std::string(region->buffer->name) +
-            "' must be tile-aligned on axis " + std::to_string(axis));
+            "' must be tile-aligned on axis " + std::to_string(axis) +
+            ". Partial tiles must end at the Tensor boundary");
       }
     }
   }
@@ -500,7 +523,7 @@ private:
 };
 
 PrimFunc NormalizeRegions(PrimFunc func) {
-  RegionNormalizer normalizer;
+  RegionNormalizer normalizer(func);
   Stmt body = normalizer(func->body);
   if (body.same_as(func->body)) {
     return func;

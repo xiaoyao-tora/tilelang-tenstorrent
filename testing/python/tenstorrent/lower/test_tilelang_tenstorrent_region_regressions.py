@@ -58,6 +58,46 @@ def test_region_buffer_rewrite_updates_metadata_and_layout(block_allocation):
     assert ir.save_json(mod) == before
 
 
+def test_full_transfer_uses_rewritten_strides_on_both_endpoints():
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), "float32"), C: T.Tensor((32, 32), "float32")):
+        with T.Kernel(2, 1, threads=1) as (x, _y):
+            pitch = T.bind(T.int32(32))
+            with T.sblock("allocs"):
+                a = T.sblock_alloc_buffer((32, 32), "float32", scope="shared", strides=(pitch, 1))
+                b = T.sblock_alloc_buffer((32, 32), "float32", scope="shared", strides=(pitch, 1))
+                if x == 0:
+                    T.copy(A, a)
+                T.comm.transfer(src=a, dst=b, src_core=(0, 0), dst_cores=(1, 0))
+                if x == 1:
+                    T.copy(b, C)
+
+    mod = tvm.IRModule({"main": main})
+    for compiler_pass in (
+        transform.NormalizeTenstorrentLaunch(),
+        transform.NormalizeTenstorrentBufferMetadata(),
+        transform.NormalizeTenstorrentTopology(),
+        transform.NormalizeTenstorrentRegions(),
+    ):
+        mod = compiler_pass(mod)
+    transfers = []
+
+    def collect(node):
+        if isinstance(node, tirx.Call) and node.op.name == "tl.tt.transfer":
+            transfers.append(node)
+
+    tirx.stmt_functor.post_order_visit(mod["main"].body, collect)
+    (transfer,) = transfers
+    (topology,) = mod["main"].attrs["tt.normalized_topology"]
+    metadata = {entry.buffer.data: entry.buffer for entry in mod["main"].attrs["tt.buffer_metadata_table"]}
+    for index, region in enumerate((topology.source_region, topology.destination_region)):
+        buffer = transfer.args[index].args[0].buffer
+        assert buffer.same_as(region.buffer)
+        assert buffer.same_as(metadata[buffer.data])
+        assert int(buffer.strides[0]) == 32
+    transform.VerifyTTStructuredDataflow()(mod)
+
+
 @pytest.mark.parametrize("pipeline", [False, True])
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_loop_bounds_use_constant_aliases(pipeline, dynamic):

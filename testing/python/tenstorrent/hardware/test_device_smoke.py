@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from testing.python.tenstorrent.hardware.report import check_close
 from testing.python.tenstorrent.hardware.utils import from_device, to_device
 
 
@@ -20,4 +21,4 @@ def test_ttnn_tensor_round_trip(ttnn_module, tt_device, memory):
         tt_device,
         memory_config=memory_config,
     )
-    torch.testing.assert_close(from_device(ttnn_module, device_tensor), source)
+    check_close(from_device(ttnn_module, device_tensor), source)

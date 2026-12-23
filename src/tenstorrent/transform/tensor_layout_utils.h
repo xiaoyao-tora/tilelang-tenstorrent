@@ -15,10 +15,10 @@ namespace tenstorrent {
 
 /*! \brief Singleton coverage requires an existing compute-value contract.
  * Materializing such a value preserves its logical shape; padding is not made
- * available to arbitrary consumers. Ordinary Tensor/DFB resources use whole
- * tiles.
+ * available to arbitrary consumers. Boundary pages require a supported
+ * transfer that can initialize inactive lanes.
  */
-enum class TileCoveragePolicy { kWholeTiles, kSingletonAxes };
+enum class TileCoveragePolicy { kWholeTiles, kSingletonAxes, kBoundaryPages };
 
 /*! \brief Derive tile counts, preserving batch axes and logical validity. */
 ffi::Array<PrimExpr>
@@ -32,7 +32,8 @@ InferTenstorrentTileGrid(const ffi::Array<PrimExpr> &shape,
  */
 TTBufferMetadata InferTenstorrentBufferLayout(
     const TTBufferMetadata &metadata,
-    TileCoveragePolicy storage_policy = TileCoveragePolicy::kWholeTiles);
+    TileCoveragePolicy storage_policy = TileCoveragePolicy::kWholeTiles,
+    const ffi::Array<PrimExpr> &physical = {});
 
 } // namespace tenstorrent
 } // namespace tl

@@ -7,6 +7,8 @@
 #include "../ir/device_ir.h"
 #include "../op/builtin.h"
 #include "attr.h"
+#include "compute_support.h"
+#include "tile_shape.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -132,6 +134,19 @@ struct ScopePlan {
   std::vector<Access> accesses;
   Span span;
 };
+
+PhysicalShape OutputTile(const PrimFunc &func,
+                         const AllocationCollector &allocation,
+                         const ScopePlan &plan) {
+  if (PerBufferTiles(func)) {
+    auto it = allocation.metadata.find(plan.store->buffer->data);
+    if (it != allocation.metadata.end()) {
+      if (auto shape = it->second.Get("tt.tile_shape"))
+        return Downcast<PhysicalShape>(shape.value());
+    }
+  }
+  return PhysicalTile(func);
+}
 
 // An enclosing bounded serial loop is expanded by program formation. Its
 // binder is a scalar template parameter, unlike the elementwise coordinates.
@@ -422,12 +437,7 @@ private:
       Require(op != nullptr && call->args.size() == 1,
               "only known pure unary Call operations are supported");
       const std::string name = op->name;
-      Require(name == "tirx.exp" || name == "tirx.exp2" || name == "tirx.log" ||
-                  name == "tirx.log2" || name == "tirx.sqrt" ||
-                  name == "tirx.rsqrt" || name == "tirx.tanh" ||
-                  name == "tirx.sin" || name == "tirx.cos" ||
-                  name == "tirx.fabs" || name == "tirx.floor" ||
-                  name == "tirx.ceil",
+      Require(IsSupportedComputeUnary(name),
               "Call operation '" + name +
                   "' is not a supported pure unary expression");
       static auto effects = Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
@@ -472,7 +482,7 @@ private:
   }
 };
 
-SBlockRealize ApplyPlan(const ScopePlan &plan) {
+SBlockRealize ApplyPlan(const ScopePlan &plan, const PhysicalShape &physical) {
   Array<BufferRegion> reads, writes;
   ValueKinds value_kinds;
   for (const Access &access : plan.accesses) {
@@ -495,18 +505,17 @@ SBlockRealize ApplyPlan(const ScopePlan &plan) {
   for (size_t axis = 0; axis < plan.domain.size(); ++axis) {
     iterator_types.push_back("parallel");
     const int64_t extent = Static(plan.domain[axis], "domain");
-    const int64_t tile = axis + 2 < plan.domain.size() ? 1 : 32;
+    const int64_t tile = TileExtent(physical, plan.domain.size(), axis);
     block_shape.push_back(
         make_const(plan.domain[axis].dtype(), (extent + tile - 1) / tile));
   }
-  Map<String, ffi::Any> annotations{
-      {kTTComputeKind, String("elementwise")},
-      {kTTTilesStage, Integer(1)},
-      {kTTLogicalDomain, plan.domain},
-      {kTTPhysicalTileShape, Array<PrimExpr>{Integer(32), Integer(32)}},
-      {kTTBlockShape, block_shape},
-      {kTTIteratorTypes, iterator_types},
-      {kTTValueKinds, value_kinds}};
+  Map<String, ffi::Any> annotations{{kTTComputeKind, String("elementwise")},
+                                    {kTTTilesStage, Integer(1)},
+                                    {kTTLogicalDomain, plan.domain},
+                                    {kTTPhysicalTileShape, physical},
+                                    {kTTBlockShape, block_shape},
+                                    {kTTIteratorTypes, iterator_types},
+                                    {kTTValueKinds, value_kinds}};
   TemplateBuilder builder;
   SBlock block({}, reads, writes, "tl.tt.elementwise", builder(plan.store),
                std::nullopt, {}, {}, annotations, plan.span);
@@ -530,7 +539,8 @@ public:
               "canonicalization requires a bound Tenstorrent target");
       // Capture the whole loop chain before visiting its nested binders.
       ScopeAnalyzer analyzer(allocation_, scalar_parameters_);
-      return ApplyPlan(analyzer.Analyze(ffi::GetRef<For>(op), true));
+      auto plan = analyzer.Analyze(ffi::GetRef<For>(op), true);
+      return ApplyPlan(plan, OutputTile(func_, allocation_, plan));
     }
     Require(!HasFrontendTilesAnnotations(op->annotations),
             "orphan frontend T.Tiles annotations without a tiles_scope root");
@@ -706,7 +716,9 @@ Stmt MergeComputeBranch(const IfThenElse &branch,
                  domain[axis], ForKind::kParallel, merged, std::nullopt, {},
                  std::nullopt, branch->span);
   ScopeAnalyzer analyzer(allocation, scalar_parameters);
-  return ApplyPlan(analyzer.Analyze(Downcast<For>(merged), false));
+  return ApplyPlan(analyzer.Analyze(Downcast<For>(merged), false),
+                   Downcast<PhysicalShape>(then_block.value()->annotations.at(
+                       kTTPhysicalTileShape)));
 }
 
 class ComputeVerifier : public StmtVisitor {
@@ -772,8 +784,9 @@ public:
                  domain.value()[axis], ForKind::kParallel, body);
     }
     ScopeAnalyzer analyzer(allocation_, scalar_parameters_);
+    auto plan = analyzer.Analyze(Downcast<For>(body), false);
     SBlock expected =
-        ApplyPlan(analyzer.Analyze(Downcast<For>(body), false))->block;
+        ApplyPlan(plan, OutputTile(func_, allocation_, plan))->block;
     Require(ffi::StructuralEqual()(op->reads, expected->reads),
             "structured elementwise read regions disagree with expression");
     Require(ffi::StructuralEqual()(op->writes, expected->writes),

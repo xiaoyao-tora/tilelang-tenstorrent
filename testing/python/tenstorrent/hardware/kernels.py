@@ -74,3 +74,24 @@ def make_elementwise_chain():
             T.copy(c, C)
 
     return chain
+
+
+def make_shared_gemm():
+    @T.prim_func
+    def shared_gemm(
+        A: T.Tensor((_TILE, _TILE), "bfloat16"),
+        B: T.Tensor((_TILE, _TILE), "bfloat16"),
+        Bias: T.Tensor((_TILE, _TILE), "bfloat16"),
+        C: T.Tensor((_TILE, _TILE), "bfloat16"),
+    ):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((_TILE, _TILE), "bfloat16", annotations=_DFB_ANNOTATIONS)
+            b = T.alloc_shared((_TILE, _TILE), "bfloat16", annotations=_DFB_ANNOTATIONS)
+            c = T.alloc_shared((_TILE, _TILE), "bfloat16", annotations=_DFB_ANNOTATIONS)
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(Bias, c)
+            T.gemm(a, b, c, clear_accum=False)
+            T.copy(c, C)
+
+    return shared_gemm

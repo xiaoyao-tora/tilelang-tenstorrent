@@ -14,6 +14,7 @@
 #include "dtype_support.h"
 #include "infer_compute_requirements.h"
 #include "tensor_layout_utils.h"
+#include "tile_shape.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -177,7 +178,7 @@ bool IsCurrentDeviceOp(const std::string &op_name) {
       "tl.tt.gemm_update",
       "tl.tt.accumulator_materialize",
   };
-  return allowed.count(op_name) != 0;
+  return allowed.count(op_name) != 0 || IsSupportedComputeUnary(op_name);
 }
 
 bool IsRecordPipeOperation(const tirx::CallNode *call) {
@@ -373,6 +374,14 @@ public:
       return tirx::make_const(op->dtype, x_);
     if (op->op.same_as(tenstorrent::core_y()))
       return tirx::make_const(op->dtype, y_);
+    // Simplify scalar indices, never a subtree that reads a tile. Scalar
+    // algebra can invent an integer literal (x + x -> x * 2) or remove
+    // a floating operand (x == x -> true), including in a Bool predicate.
+    if (op->op.same_as(tenstorrent::dfb_operand()) ||
+        op->op.same_as(tenstorrent::dfb_load()) ||
+        op->op.same_as(tenstorrent::compute_value_operand()) ||
+        op->op.same_as(tenstorrent::compute_value_load()))
+      ++tile_reads_;
     tirx::Call call = Downcast<tirx::Call>(StmtExprMutator::VisitExpr_(op));
     if (!call.same_as(ffi::GetRef<tirx::Call>(op)))
       call.CopyOnWrite()->span = op->span;
@@ -387,7 +396,10 @@ public:
   }
 
   PrimExpr VisitExpr(const PrimExpr &expr) final {
+    const size_t before = tile_reads_;
     PrimExpr result = StmtExprMutator::VisitExpr(expr);
+    if (before != tile_reads_)
+      return result;
     return result.dtype().is_handle() ||
                    tirx::SideEffect(result) > tirx::CallEffectKind::kPure
                ? result
@@ -395,6 +407,7 @@ public:
   }
 
 private:
+  size_t tile_reads_{0};
   int64_t x_;
   int64_t y_;
   arith::Analyzer analyzer_;
@@ -487,15 +500,12 @@ void VerifyStorageFormat(const ffi::String &format, DataType dtype,
   if (format.empty())
     return;
   Check(format == "bfp_bf8" || format == "bfp_bf4",
-      label + " has unsupported storage_format `" + std::string(format) +
-          "`");
+        label + " has unsupported storage_format `" + std::string(format) +
+            "`");
   Check(dtype == DataType::BFloat(16),
-      label + " BFP storage_format requires logical bfloat16 dtype");
-  Check(tile_shape.size() == 2 && tirx::as_const_int(tile_shape[0]) &&
-            tirx::as_const_int(tile_shape[1]) &&
-            *tirx::as_const_int(tile_shape[0]) == 32 &&
-            *tirx::as_const_int(tile_shape[1]) == 32,
-      label + " BFP storage_format requires a 32x32 tile");
+        label + " BFP storage_format requires logical bfloat16 dtype");
+  Check(IsPhysicalTile(tile_shape),
+        label + " unsupported BFP physical tile shape");
 }
 
 TensorTable VerifyTensorTable(const ffi::Array<TensorDescriptor> &tensors,
@@ -523,7 +533,8 @@ TensorTable VerifyTensorTable(const ffi::Array<TensorDescriptor> &tensors,
               tensor->strides.size() == tensor->shape.size(),
           label + " strides rank does not match shape rank");
     Check(!tensor->dtype.is_void(), label + " has a void dtype");
-    Check(!tensor->memory_space.empty(), label + " has no memory_space");
+    Check(tensor->memory_space == "dram" || tensor->memory_space == "l1",
+          label + " has unsupported memory_space");
     Check(!tensor->memory_layout.empty(), label + " has no memory_layout");
     Check(tensor->effect == "input" || tensor->effect == "output" ||
               tensor->effect == "inout",
@@ -1273,11 +1284,13 @@ bool SupportedStorageDType(DataType dtype) {
 void VerifyTileGrid(
     const ffi::Array<PrimExpr> &shape, const ffi::Array<PrimExpr> &grid,
     const std::string &owner,
+    const PhysicalShape &physical = {Integer(32), Integer(32)},
     TileCoveragePolicy policy = TileCoveragePolicy::kSingletonAxes) {
+  Check(IsPhysicalTile(physical), owner + " invalid physical tile shape");
   Check(shape.size() == grid.size() && !shape.empty(),
         owner + " shape/grid rank mismatch");
-  const auto expected = InferTenstorrentTileGrid(
-      shape, {Integer(32), Integer(32)}, policy, owner);
+  const auto expected =
+      InferTenstorrentTileGrid(shape, physical, policy, owner);
   for (size_t axis = 0; axis < grid.size(); ++axis)
     Check(RequireStaticInteger(grid[axis], owner + " tile-grid extent") ==
               RequireStaticInteger(expected[axis], owner + " expected extent"),
@@ -1331,6 +1344,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
     int64_t id = RequireStaticInteger(analyzer.Simplify(call->args[i]),
                                       "dfb_compute resource ID");
     Check(dfbs.count(id), "dfb_compute references missing DFB");
+    Check(dfbs.at(id)->element_dtype != DataType::UInt(8),
+          UnsupportedUInt8Message());
     operands.push_back(dfbs.at(id));
     if (i)
       input_ids.insert(id);
@@ -1349,7 +1364,25 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
               output->tile_shape),
           "dfb_compute tile shape mismatch");
   auto shape = ComputeShape(call, "tt.logical_domain");
-  VerifyTileGrid(shape, output->block_shape_in_tiles, "dfb_compute output");
+  auto coverage = [&](const DFBDescriptor &dfb) {
+    if (allow_stream_inplace && dfb->storage_format.empty() &&
+        SupportsTileTail(dfb->tile_shape, dfb->element_dtype,
+                         dfb->block_shape_in_tiles.size()))
+      return TileCoveragePolicy::kBoundaryPages;
+    return TileCoveragePolicy::kSingletonAxes;
+  };
+  VerifyTileGrid(shape, output->block_shape_in_tiles, "dfb_compute output",
+                 output->tile_shape, coverage(output));
+  ffi::String kind = ComputeString(call, "tt.compute_kind");
+  for (const auto &operand : operands) {
+    Check(kind == "gemm" ||
+              (kind == "transpose" &&
+               SwappedRectangle(operand->tile_shape, output->tile_shape)) ||
+              ffi::StructuralEqual()(operand->tile_shape, output->tile_shape),
+          "dfb_compute physical tile shape mismatch");
+    Check(operand->storage_format.empty() || IsDefaultTile(operand->tile_shape),
+          "BFP compute requires 32x32 tiles");
+  }
   auto maps_value = call->annotations.Get("tt.access_maps");
   ffi::Array<ffi::Array<Integer>> maps =
       maps_value.has_value() ? CheckedMaps(maps_value.value())
@@ -1357,7 +1390,14 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   if (maps_value.has_value())
     Check(maps.size() + 1 == operands.size(),
           "dfb_compute access maps must cover every input operand");
-  ffi::String kind = ComputeString(call, "tt.compute_kind");
+  // The data movement kernel can also rotate the one live column of a
+  // short row-reduction tile into the row of a vector Tensor.
+  bool column_to_vector = kind == "transpose" && shape.size() == 1 &&
+                          output->producer_slot == "brisc" &&
+                          SupportsReductionTile(output->tile_shape, 1);
+  Check(column_to_vector || SupportsTileCompute(output->tile_shape, kind,
+                                                output->element_dtype),
+        "unsupported compute for physical tile shape");
   auto input_shapes_value = call->annotations.Get("tt.input_shapes");
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
   if (input_shapes_value.has_value())
@@ -1379,7 +1419,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   for (size_t i = 0; i < input_shapes.size(); ++i) {
     auto input_shape = input_shapes[i];
     VerifyTileGrid(input_shape, operands[i + 1]->block_shape_in_tiles,
-                   "dfb_compute input");
+                   "dfb_compute input", operands[i + 1]->tile_shape,
+                   coverage(operands[i + 1]));
     shape_by_input.emplace(operands[i + 1]->dfb_id, input_shape);
     if (!maps_value.has_value())
       continue;
@@ -1437,7 +1478,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
         Check(bound_variable || IsSupportedComputeNode(expr.value()),
               "Device expression contains an unsupported expression node");
         if (IsIntegerDType(expr.value().dtype()))
-          Check(bound_variable || IsSupportedDeviceIntegerComputeNode(expr.value()),
+          Check(bound_variable ||
+                    IsSupportedDeviceIntegerComputeNode(expr.value()),
                 "Device integer expression only supports add, sub, mul and "
                 "broadcast");
         if (const auto *select = object.as<SelectNode>())
@@ -1566,8 +1608,10 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
     Check(operands.size() == 2, "copy/transpose requires one input");
     Check(operands[1]->element_dtype == output->element_dtype,
           "copy/transpose dtype mismatch");
-    auto expected = operands[1]->block_shape_in_tiles;
     if (kind == "transpose") {
+      // With rectangular tiles the two grids need not be transposes.
+      // Both grids were checked independently against the logical shapes.
+      auto expected = input_shapes[0];
       Check(expected.size() >= 2, "transpose requires rank at least two");
       auto axes_value = call->annotations.Get("tt.axes");
       Check(axes_value.has_value(), "transpose missing tt.axes");
@@ -1583,9 +1627,18 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
       PrimExpr last = expected[expected.size() - 1];
       expected.Set(expected.size() - 1, expected[expected.size() - 2]);
       expected.Set(expected.size() - 2, last);
+      if (column_to_vector) {
+        Check(expected.size() == 2 && is_one(expected[0]),
+              "vector transpose requires a single input column");
+        expected = {expected[1]};
+      }
+      Check(ffi::StructuralEqual()(expected, shape),
+            "transpose input-output logical shape mismatch");
+    } else {
+      Check(ffi::StructuralEqual()(operands[1]->block_shape_in_tiles,
+                                   output->block_shape_in_tiles),
+            "copy/transpose input-output tile-grid mismatch");
     }
-    Check(ffi::StructuralEqual()(expected, output->block_shape_in_tiles),
-          "copy/transpose input-output tile-grid mismatch");
   } else {
     size_t count = kind == "gemm" ? 3 : 2;
     Check(operands.size() == count || operands.size() == count + 1,
@@ -1611,7 +1664,9 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
                accumulation == dtype),
           "unsupported accumulation dtype");
     if (!clear) {
-      Check(operands.back()->element_dtype == output->element_dtype &&
+      Check(ffi::StructuralEqual()(operands.back()->tile_shape,
+                                   output->tile_shape) &&
+                operands.back()->element_dtype == output->element_dtype &&
                 ffi::StructuralEqual()(operands.back()->block_shape_in_tiles,
                                        output->block_shape_in_tiles),
             "accumulation input must match output DFB");
@@ -1642,6 +1697,10 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
               tb = ComputeInteger(call, "tt.transpose_b");
       Check((ta == 0 || ta == 1) && (tb == 0 || tb == 1),
             "GEMM transpose flags must be Boolean");
+      Check(SupportsMatmulTiles(operands[1]->tile_shape,
+                                operands[2]->tile_shape, output->tile_shape, ta,
+                                tb),
+            "unsupported GEMM physical tile combination");
       auto a = operands[1]->block_shape_in_tiles,
            b = operands[2]->block_shape_in_tiles;
       auto c = output->block_shape_in_tiles;
@@ -1652,6 +1711,14 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
                 ffi::StructuralEqual()(a[n - (ta ? 1 : 2)], c[n - 2]) &&
                 ffi::StructuralEqual()(b[n - (tb ? 2 : 1)], c[n - 1]),
             "GEMM M/N/K tile-grid mismatch");
+      // Different logical dimensions can round to the same physical grid.
+      if (n == 2) {
+        const auto &lhs = input_shapes[0], &rhs = input_shapes[1];
+        Check(ffi::StructuralEqual()(lhs[ta ? 0 : 1], rhs[tb ? 1 : 0]) &&
+                  ffi::StructuralEqual()(lhs[ta ? 1 : 0], shape[0]) &&
+                  ffi::StructuralEqual()(rhs[tb ? 0 : 1], shape[1]),
+              "GEMM logical M/N/K mismatch");
+      }
       for (size_t i = 0; i + 2 < n; ++i)
         Check(ffi::StructuralEqual()(a[i], b[i]) &&
                   ffi::StructuralEqual()(a[i], c[i]),
@@ -1664,6 +1731,10 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
       ffi::String reduction = ComputeString(call, "tt.reduce_kind");
       Check(reduction == "sum" || reduction == "max" || reduction == "min",
             "unsupported reduction kind");
+      if (!IsDefaultTile(output->tile_shape))
+        Check(clear && input.size() == 2 && reduction != "min" &&
+                  SupportsReductionTile(output->tile_shape, axis),
+              "unsupported subtile reduction");
       int64_t nan = 0;
       if (auto annotated = call->annotations.Get("tt.nan_propagate"))
         nan = RequireStaticInteger(Downcast<PrimExpr>(annotated.value()),
@@ -2557,7 +2628,13 @@ int64_t PhysicalCapacityBytes(int64_t capacity, DataType dtype,
       bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
     bytes = CheckedProduct(bytes, dtype.bytes(), label);
   } else {
-    bytes = CheckedProduct(bytes, format == "bfp_bf8" ? 1088 : 576, label);
+    // TT-Lang stores one exponent per 16 elements and aligns the
+    // complete exponent section of each BFP tile to 16 bytes.
+    int64_t elements =
+        *as_const_int(tile_shape[0]) * *as_const_int(tile_shape[1]);
+    int64_t exponents = ((elements / 16 + 15) / 16) * 16;
+    int64_t mantissas = format == "bfp_bf8" ? elements : elements / 2;
+    bytes = CheckedProduct(bytes, mantissas + exponents, label);
   }
   for (const PrimExpr &extent : block_shape)
     bytes = CheckedProduct(bytes, RequireStaticInteger(extent, label), label);
@@ -2793,14 +2870,13 @@ void VerifyGeneralProgram(const IRModule &mod, const TensorTable &tensors,
       Check(ffi::StructuralEqual()(dfb->transaction_count_or_loop_relation,
                                    boundary.value()->extent),
             "DFB transaction relation disagrees with structured loop extent");
-      local.emplace(id, DFBDescriptor(dfb->dfb_id, dfb->source_buffer_identity,
-                                      dfb->element_dtype, dfb->tile_shape,
-                                      dfb->block_shape_in_tiles,
-                                      dfb->block_count, dfb->tensor_backing,
-                                      dfb->producer_slot, dfb->producer_domain,
-                                      dfb->consumer_slot, dfb->consumer_domain,
-                                      Integer(1), dfb->source_span,
-                                      dfb->storage_format));
+      local.emplace(
+          id, DFBDescriptor(
+                  dfb->dfb_id, dfb->source_buffer_identity, dfb->element_dtype,
+                  dfb->tile_shape, dfb->block_shape_in_tiles, dfb->block_count,
+                  dfb->tensor_backing, dfb->producer_slot, dfb->producer_domain,
+                  dfb->consumer_slot, dfb->consumer_domain, Integer(1),
+                  dfb->source_span, dfb->storage_format));
     }
     VerifyGeneralProgram(iteration, tensors, local);
     return;
@@ -2849,7 +2925,7 @@ void VerifyGeneralProgram(const IRModule &mod, const TensorTable &tensors,
     Check(!tensor->shard_spec.has_value(),
           "Phase 4 sharded Tensor unsupported");
     VerifyTileGrid(tensor->shape, tensor->tile_grid_shape,
-                   "Tensor " + std::to_string(id),
+                   "Tensor " + std::to_string(id), tensor->tile_shape,
                    TileCoveragePolicy::kWholeTiles);
   }
   for (const auto &[id, dfb] : dfbs) {
@@ -3318,8 +3394,8 @@ CurrentStoragePlan VerifyCurrentStoragePlan(const IRModule &mod,
       Check(tensors.count(backing->global_arg_index),
             "storage backing references a missing Tensor");
       Check(group->storage_format ==
-            tensors.at(backing->global_arg_index)->storage_format,
-          "storage backing Tensor storage_format mismatch");
+                tensors.at(backing->global_arg_index)->storage_format,
+            "storage backing Tensor storage_format mismatch");
       int64_t offset = RequireStaticInteger(backing->byte_offset,
                                             "storage backing byte offset");
       int64_t size =
@@ -3342,19 +3418,19 @@ CurrentStoragePlan VerifyCurrentStoragePlan(const IRModule &mod,
 void VerifyCurrentL1Budget(
     const IRModule &mod, const DFBTable &dfbs,
     const std::map<int64_t, std::set<CoreKey>> &resource_cores,
-    const CurrentStoragePlan &storage) {
-  std::map<CoreKey, int64_t> payload;
+    const CurrentStoragePlan &storage, std::map<CoreKey, int64_t> payload) {
+  // Private partials count against the per-Core budget, but are not
+  // Device storage groups in the serialized tt.l1_payload_bytes.
   int64_t total_payload = 0;
   for (const auto &[group_id, group] : storage.groups) {
     std::set<CoreKey> cores;
     Check(dfbs.count(group_id),
           "logical stream descriptor references a missing DFB");
-      Check(group->storage_format == dfbs.at(group_id)->storage_format,
+    Check(group->storage_format == dfbs.at(group_id)->storage_format,
           "storage group and DFB storage_format mismatch");
     auto uses = resource_cores.find(group_id);
     Check(uses != resource_cores.end() && !uses->second.empty(),
-          "current Device stream has no body use: " +
-              std::to_string(group_id));
+          "current Device stream has no body use: " + std::to_string(group_id));
     cores.insert(uses->second.begin(), uses->second.end());
     const std::string label =
         "current Device storage group " + std::to_string(group_id);
@@ -3484,7 +3560,7 @@ void VerifyMulticoreProgram(const IRModule &mod, const TensorTable &tensors,
               tensor->memory_layout == "interleaved",
           "Phase 6 requires unaliased interleaved DRAM Tensors");
     VerifyTileGrid(tensor->shape, tensor->tile_grid_shape, "Phase 6 Tensor",
-                   TileCoveragePolicy::kWholeTiles);
+                   tensor->tile_shape, TileCoveragePolicy::kWholeTiles);
     if (!tensor->strides.empty()) {
       arith::Analyzer analyzer;
       PrimExpr stride = Integer(1);
@@ -3556,9 +3632,9 @@ void VerifyMulticoreProgram(const IRModule &mod, const TensorTable &tensors,
             destination->producer_slot == "ncrisc",
         "Pipe source requires BRISC affinity or a forwarding NCRISC producer, "
         "and receiver requires NCRISC");
-      Check(source->storage_format == destination->storage_format,
+    Check(source->storage_format == destination->storage_format,
           "Pipe transfer payload storage_format mismatch");
-      Check(source->element_dtype == destination->element_dtype &&
+    Check(source->element_dtype == destination->element_dtype &&
               ffi::StructuralEqual()(source->tile_shape,
                                      destination->tile_shape) &&
               ffi::StructuralEqual()(source->block_shape_in_tiles,
@@ -4132,13 +4208,21 @@ void VerifyDstReduction(const Stmt &body) {
             is_call(outer->seq[0], accumulator_init()) &&
             is_call(outer->seq[2], dfb_reserve()) &&
             is_call(outer->seq[3], accumulator_materialize()),
-        "tt.gemm_accumulation=dst requires one zero initialization, a serial "
+        "tt.gemm_accumulation=dst requires one zero initialization, a static "
         "K loop and one final output without intermediate consumers");
   const auto *loop = outer->seq[1].as<ForNode>();
-  Check(loop && loop->kind == ForKind::kSerial && loop->annotations.empty() &&
+  // Pipelining changes how the DMA slot feeds the two input FIFOs. TRISC
+  // still consumes one ordered pair per K iteration. The common verifier
+  // checks depth, policy, matching loop bounds and DFB capacity across slots.
+  Check(loop && loop->kind == ForKind::kSerial && !loop->thread_binding &&
+            (loop->annotations.empty() ||
+             (loop->annotations.size() == 2 &&
+              loop->annotations.count(kPipelineStagesAttr) &&
+              loop->annotations.count("tt.pipeline_wait_policy"))) &&
             as_const_int(loop->min) && as_const_int(loop->extent) &&
             *as_const_int(loop->extent) > 0,
-        "tt.gemm_accumulation=dst requires a positive static serial K loop");
+        "tt.gemm_accumulation=dst requires a positive static serial or "
+        "pipelined K loop");
   const auto *stage = loop->body.as<SeqStmtNode>();
   Check(stage && stage->seq.size() == 5 && is_call(stage->seq[0], dfb_wait()) &&
             is_call(stage->seq[1], dfb_wait()) &&
@@ -4223,14 +4307,58 @@ private:
   std::set<std::vector<int64_t>> tiles_;
 };
 
-IRModule VerifyCurrentDeviceModule(IRModule mod) {
+// The direct fold combines corresponding elements without changing either
+// public geometry or precision. DFB storage alone also permits integer tiles.
+void VerifyAllReducePayload(const DFBDescriptor &input,
+                            const DFBDescriptor &output) {
+  Check(SupportedComputeDType(input->element_dtype) &&
+            input->element_dtype == output->element_dtype &&
+            input->block_shape_in_tiles.size() == 2 &&
+            ffi::StructuralEqual()(input->tile_shape, output->tile_shape) &&
+            ffi::StructuralEqual()(input->block_shape_in_tiles,
+                                   output->block_shape_in_tiles),
+        "all_reduce requires matching rank-2 BF16 or FP32 payloads");
+}
+
+void VerifyGatherSlice(const Call &call, const DFBDescriptor &input,
+                       const DFBDescriptor &output, int64_t rank,
+                       int64_t group_size, const PipeDescriptor &transport) {
+  int64_t axis = RequireStaticInteger(call->args[2], "all_gather axis");
+  const auto &source = input->block_shape_in_tiles;
+  const auto &destination = output->block_shape_in_tiles;
+  Check(axis >= 0 && axis < static_cast<int64_t>(source.size()) &&
+            (!transport.defined() ||
+             axis == RequireStaticInteger(transport->parameter,
+                                          "all_gather transport axis")),
+        "all_gather axis disagrees with the collective contract");
+  Check(RequireStaticInteger(call->args[3], "all_gather source rank") == rank,
+        "all_gather source rank is missing, repeated or out of order");
+  Check(RequireStaticInteger(call->args[4], "all_gather group size") ==
+            group_size,
+        "all_gather group size disagrees with the collective contract");
+  Check(source.size() == destination.size() &&
+            input->element_dtype == output->element_dtype &&
+            ffi::StructuralEqual()(input->tile_shape, output->tile_shape),
+        "all_gather input and destination tiles are incompatible");
+  for (size_t dim = 0; dim < source.size(); ++dim) {
+    int64_t extent = RequireStaticInteger(source[dim], "all_gather input size");
+    if (dim == static_cast<size_t>(axis))
+      extent = CheckedProduct(extent, group_size, "all_gather slice extent");
+    Check(RequireStaticInteger(destination[dim], "all_gather output size") ==
+              extent,
+          "all_gather slices do not cover the destination shape");
+  }
+}
+
+IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   auto diagnostic_expansion =
       mod->GetAttr<Integer>("tt.current_device_table_expansion");
   if (diagnostic_expansion.has_value()) {
     Check(diagnostic_expansion.value()->value == 1,
           "invalid current Device diagnostic expansion marker");
-    const auto groups = RequireModuleAttr<ffi::Array<DFBStorageGroupDescriptor>>(
-        mod, kDFBStorageGroupsAttr);
+    const auto groups =
+        RequireModuleAttr<ffi::Array<DFBStorageGroupDescriptor>>(
+            mod, kDFBStorageGroupsAttr);
     for (const DFBDescriptor &dfb :
          RequireModuleAttr<ffi::Array<DFBDescriptor>>(mod, kDFBTableAttr)) {
       Check(dfb.defined() && dfb->dfb_id >= 0 &&
@@ -4243,7 +4371,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
             "storage group and DFB storage_format mismatch");
     }
     IRModule parameterized = ParameterizeCurrentDeviceTables(mod);
-    VerifyCurrentDeviceModule(std::move(parameterized));
+    VerifyCurrentDeviceModule(std::move(parameterized), streaming_gemm);
     return mod;
   }
   IRModule parameterized = mod;
@@ -4321,15 +4449,29 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   }
   DFBTable dfb_table =
       VerifyDFBTable(dfbs, tensor_table, launch_grid, true, false);
+  for (const auto &[id, tensor] : tensor_table) {
+    VerifyTileGrid(tensor->shape, tensor->tile_grid_shape, "Tensor",
+                   tensor->tile_shape,
+                   tensor->storage_format.empty() &&
+                           SupportsTileTail(tensor->tile_shape, tensor->dtype,
+                                            tensor->shape.size())
+                       ? TileCoveragePolicy::kBoundaryPages
+                       : TileCoveragePolicy::kSingletonAxes);
+  }
+  for (const auto &[id, dfb] : dfb_table)
+    Check(IsPhysicalTile(dfb->tile_shape), "invalid DFB physical tile shape");
   auto accumulators =
       mod->GetAttr<ffi::Array<AccumulatorDescriptor>>(kAccumulatorTableAttr);
   auto accumulation =
       mod->GetAttr<ffi::String>(kGemmAccumulationAttr).value_or("default");
   Check(accumulation == "default" || accumulation == "dst",
         "tt.gemm_accumulation must be default or dst");
-  const bool dst = accumulation == "dst";
+  // The Packer L1 path needs the same full-K, ownership and panel lifetime
+  // proof as a DST-resident reduction. Only the residency limit differs.
+  const bool verify_reduction = streaming_gemm || accumulation == "dst";
+  std::map<CoreKey, int64_t> private_partials;
   DstOutputs dst_outputs;
-  if (dst)
+  if (verify_reduction)
     Check(accumulators.has_value() &&
               accumulators.value().size() ==
                   static_cast<size_t>(launch_grid->x * launch_grid->y),
@@ -4349,7 +4491,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           current_accumulators.emplace(accumulator->accumulator_id, accumulator)
               .second,
           "duplicate accumulator descriptor ID");
-      if (dst) {
+      VerifyDomain(accumulator->core_domain, launch_grid,
+                   "accumulator core domain");
+      if (verify_reduction) {
         const auto &region = accumulator->accumulator_region;
         Check(
             region.defined() && region->buffer.defined() &&
@@ -4377,12 +4521,20 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
         }
         int64_t capacity =
             accumulator->accumulation_dtype == DataType::Float(32) ? 4 : 8;
-        Check(slots <= capacity,
-              "tt.gemm_accumulation=dst requires " + std::to_string(slots) +
-                  " DST tiles, available " + std::to_string(capacity));
+        if (accumulation == "dst") {
+          Check(slots <= capacity,
+                "tt.gemm_accumulation=dst requires " + std::to_string(slots) +
+                    " DST tiles, available " + std::to_string(capacity));
+        } else if (slots > capacity &&
+                   accumulator->accumulation_dtype == DataType::Float(32) &&
+                   accumulator->output_dtype != DataType::Float(32)) {
+          constexpr int64_t tile_bytes = 32 * 32 * 4;
+          Check(slots <= std::numeric_limits<int64_t>::max() / tile_bytes,
+                "FP32 partial buffer size overflows");
+          private_partials[CoreOf(accumulator->core_domain)] =
+              slots * tile_bytes;
+        }
       }
-      VerifyDomain(accumulator->core_domain, launch_grid,
-                   "accumulator core domain");
       Check(
           accumulator->core_domain->end->x ==
                   accumulator->core_domain->begin->x + 1 &&
@@ -4492,7 +4644,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
     } else if (transport->kind == "all_reduce") {
       const auto *reduction = transport->parameter.as<StringImmNode>();
       Check(transport->algorithm == "root0_left_fold_broadcast" && reduction &&
-                reduction->value == "sum",
+                (reduction->value == "sum" || reduction->value == "max" ||
+                 reduction->value == "min"),
             "transport all_reduce has an invalid contract, algorithm or "
             "reduction");
     } else {
@@ -4539,12 +4692,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   std::map<LocalKey, int64_t> reserve_events;
   std::map<LocalKey, int64_t> release_events;
   std::map<LocalKey, ffi::Array<PrimExpr>> tensor_load_shapes;
-  std::map<LocalKey, std::pair<int64_t, bool>> copy_issues;
-  std::map<LocalKey, int64_t> copy_completions;
+  std::map<LocalKey, ffi::Array<PrimExpr>> computed_shapes;
+  // Direct DM transfers issue a load and an export per DFB transaction.
+  using CopyKey = std::pair<LocalKey, bool>; // transaction, is_load
+  std::map<CopyKey, int64_t> copy_issues;
+  std::map<CopyKey, int64_t> copy_completions;
   std::map<LocalKey, std::vector<int64_t>> forwarding_completions;
   struct InputShapeUse {
     LocalKey key;
     ffi::Array<PrimExpr> shape;
+    bool contracted;
+    bool needs_neutral_padding;
   };
   std::vector<InputShapeUse> input_shape_uses;
   std::map<LocalKey, int64_t> producer_events;
@@ -4554,6 +4712,28 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   std::map<int64_t, int64_t> accumulator_k_tiles;
   std::map<int64_t, int64_t> accumulator_init_multiplicity;
   std::vector<std::vector<int64_t>> event_successors;
+  // A lexical event may run once per iteration of several nested loops.
+  // Loop IDs are unique to this concrete Core and slot traversal.
+  struct EventContext {
+    int64_t multiplicity;
+    size_t loop;
+    int64_t pipeline_depth{0};
+  };
+  // All slots of the same bounded pipeline must use the same window,
+  // independent of any extra capacity supplied by the user.
+  std::tuple<int64_t, int64_t, int64_t, std::string> pipeline_contract{};
+  std::vector<EventContext> event_contexts;
+  std::vector<size_t> loop_parents{0};
+  auto check_multiplicity = [](const LocalKey &key, const char *operation,
+                               int64_t actual, int64_t expected) {
+    if (actual == expected)
+      return;
+    auto [x, y, resource, transaction] = key;
+    Fail("DFB stream " + std::to_string(resource) + " on Core (" +
+         std::to_string(x) + ", " + std::to_string(y) + ") transaction " +
+         std::to_string(transaction) + " has " + operation + " multiplicity " +
+         std::to_string(actual) + ", expected " + std::to_string(expected));
+  };
   ComputeValueVerifier compute_values(mod);
   std::vector<std::pair<int64_t, DataType>> value_exports;
   using RecordKey = std::pair<int64_t, int64_t>;
@@ -4563,24 +4743,32 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       pipe_completions;
   std::map<RecordKey, int64_t> record_send_counts;
   std::map<RecordEndpointKey, int64_t> record_receive_counts;
-  using CollectiveLocalKey = std::tuple<int64_t, int64_t, int64_t, bool>;
-  std::map<CollectiveLocalKey, int64_t> collective_local_counts;
-  std::map<CollectiveLocalKey, std::map<int64_t, int64_t>> collective_local_epochs;
+  struct Contribution {
+    Call call;
+    LocalKey input;
+    LocalKey output;
+    int64_t epoch;
+    int64_t multiplicity;
+  };
+  using CollectiveLocalKey = std::tuple<int64_t, int64_t, int64_t>;
+  std::map<CollectiveLocalKey, std::vector<Contribution>> contributions;
+  std::map<LocalKey, PipeDescriptor> collective_receives;
+  std::map<int64_t, int64_t> site_to_pipe, pipe_to_site;
   bool raw_resource_operand = false;
   const DeviceResourceAliases *current_resource_aliases = nullptr;
-  std::function<void(const Stmt &, std::vector<Call> *, std::vector<int64_t> *,
-                     int64_t, int64_t, const ffi::Map<Var, PrimExpr> &,
-                     int64_t)>
+  std::function<void(const Stmt &, std::vector<Call> *, size_t, int64_t,
+                     int64_t, const ffi::Map<Var, PrimExpr> &, int64_t)>
       collect_calls = [&](const Stmt &stmt, std::vector<Call> *calls,
-                          std::vector<int64_t> *multipliers, int64_t core_x,
-                          int64_t core_y,
+                          size_t current_loop, int64_t core_x, int64_t core_y,
                           const ffi::Map<Var, PrimExpr> &bindings,
                           int64_t multiplier) {
         if (const auto *seq = stmt.as<SeqStmtNode>()) {
           for (const Stmt &child : seq->seq)
-            collect_calls(child, calls, multipliers, core_x, core_y, bindings,
+            collect_calls(child, calls, current_loop, core_x, core_y, bindings,
                           multiplier);
         } else if (const auto *loop = stmt.as<ForNode>()) {
+          Check(loop->HasTrivialStep(),
+                "current Device structured loop requires unit step");
           if (std::string(loop->loop_var->name_hint).rfind("tt_compact_", 0) ==
               0) {
             int64_t minimum =
@@ -4594,36 +4782,70 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               nested.Set(loop->loop_var, iteration);
               collect_calls(
                   Substitute(loop->body, {{loop->loop_var, iteration}}), calls,
-                  multipliers, core_x, core_y, nested, multiplier);
+                  current_loop, core_x, core_y, nested, multiplier);
             }
           } else {
             int64_t extent =
                 RequireStaticInteger(loop->extent, "Device loop extent");
+            if (extent > 1) {
+              loop_parents.push_back(current_loop);
+              current_loop = loop_parents.size() - 1;
+            }
+            size_t first = event_contexts.size();
             collect_calls(
-                loop->body, calls, multipliers, core_x, core_y, bindings,
+                loop->body, calls, current_loop, core_x, core_y, bindings,
                 CheckedProduct(multiplier, extent,
                                "Device operation dynamic multiplicity"));
+            if (loop->annotations.count(kPipelineStagesAttr) ||
+                loop->annotations.count("tt.pipeline_wait_policy")) {
+              auto stages = loop->annotations.Get(kPipelineStagesAttr);
+              auto policy = loop->annotations.Get("tt.pipeline_wait_policy");
+              Check(loop->kind == ForKind::kSerial && !loop->thread_binding &&
+                        stages.has_value() && policy.has_value() &&
+                        loop->annotations.size() == 2,
+                    "pipeline loop requires stages and a wait policy");
+              auto count = stages.value().as<int64_t>();
+              auto mode = policy.value().as<ffi::String>();
+              Check(count && count.value() >= 1 && count.value() <= 32 &&
+                        extent >= 1 && extent <= 1024,
+                    "pipeline loop requires stages in [1,32] and extent in "
+                    "[1,1024]");
+              Check(mode && (mode.value() == "delayed" ||
+                             mode.value() == "conservative"),
+                    "invalid pipeline wait policy");
+              auto contract = std::make_tuple(
+                  count.value(), extent,
+                  RequireStaticInteger(loop->min, "pipeline minimum"),
+                  std::string(mode.value()));
+              Check(!std::get<0>(pipeline_contract) ||
+                        pipeline_contract == contract,
+                    "pipeline loop contracts disagree across slots");
+              pipeline_contract = contract;
+              for (size_t i = first; i < event_contexts.size(); ++i) {
+                Check(!event_contexts[i].pipeline_depth,
+                      "nested pipeline loops are unsupported");
+                event_contexts[i].pipeline_depth =
+                    std::min(count.value(), extent);
+              }
+            }
           }
         } else if (const auto *branch = stmt.as<IfThenElseNode>()) {
           CoreCoordinateSubstituter bind_core(core_x, core_y);
           PrimExpr condition = arith::Analyzer().Simplify(
               bind_core.VisitExpr(Substitute(branch->condition, bindings)));
           if (is_one(condition)) {
-            collect_calls(branch->then_case, calls, multipliers, core_x, core_y,
-                          bindings, multiplier);
+            collect_calls(branch->then_case, calls, current_loop, core_x,
+                          core_y, bindings, multiplier);
           } else if (is_zero(condition)) {
             if (branch->else_case.has_value())
-              collect_calls(branch->else_case.value(), calls, multipliers,
+              collect_calls(branch->else_case.value(), calls, current_loop,
                             core_x, core_y, bindings, multiplier);
           } else {
-            collect_calls(branch->then_case, calls, multipliers, core_x, core_y,
-                          bindings, multiplier);
-            if (branch->else_case.has_value())
-              collect_calls(branch->else_case.value(), calls, multipliers,
-                            core_x, core_y, bindings, multiplier);
+            Fail("Device operation predicate must resolve on each Core "
+                 "before counting DFB lifecycle events");
           }
         } else if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
-          collect_calls(realize->block->body, calls, multipliers, core_x,
+          collect_calls(realize->block->body, calls, current_loop, core_x,
                         core_y, bindings, multiplier);
         } else if (const auto *evaluate = stmt.as<EvaluateNode>()) {
           if (const auto *call = evaluate->value.as<CallNode>()) {
@@ -4635,8 +4857,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               PrimExpr value = bind_core.VisitExpr(Substitute(expr, bindings));
               if (current_resource_aliases)
                 value = ResourceRefEraser(current_resource_aliases)(value);
-              value = bind_core.VisitExpr(value);
-              return arith::Analyzer().Simplify(value);
+              // Re-bind erased resource IDs. The visitor already simplifies
+              // scalar indices without folding tile operations.
+              return bind_core.VisitExpr(value);
             };
             auto args = concrete->args;
             for (size_t index = 0; index < args.size(); ++index)
@@ -4713,7 +4936,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
             PostOrderVisit(concrete, [&](const ffi::ObjectRef &object) {
               if (const auto *nested = object.as<CallNode>()) {
                 calls->push_back(ffi::GetRef<Call>(nested));
-                multipliers->push_back(multiplier);
+                event_contexts.push_back({multiplier, current_loop});
               }
             });
           }
@@ -4782,6 +5005,11 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           Check(*constant >= 0,
                 std::string(label) + " resolves to a negative ID");
       };
+      if (auto marker = call->annotations.Get("tt.forward_reserved")) {
+        const auto *value = marker.value().as<IntImmNode>();
+        Check(call->op.same_as(dfb_copy_wait()) && value && value->value == 1,
+              "tt.forward_reserved must be 1 on a Tensor load completion");
+      }
       if (call->op.same_as(dfb_reserve()) || call->op.same_as(dfb_wait()) ||
           call->op.same_as(dfb_release()) ||
           call->op.same_as(dfb_copy_wait())) {
@@ -4857,9 +5085,13 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
         check_dfb(1);
       } else if (call->op.same_as(dfb_local_copy()) ||
                  call->op.same_as(dfb_gather_copy())) {
+        Check(call->args.size() == (call->op.same_as(dfb_local_copy()) ? 2 : 5),
+              "collective local copy has invalid operands");
         check_dfb(0);
         check_dfb(1);
       } else if (call->op.same_as(dfb_collective_reduce())) {
+        Check(call->args.size() == 4,
+              "all_reduce reduction requires three DFBs and an operator");
         check_dfb(0);
         check_dfb(1);
         check_dfb(2);
@@ -4917,6 +5149,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
         const DFBDescriptor &dfb = dfb_table.at(dfb_id);
         Check(tensor->storage_format == dfb->storage_format,
               "Tensor transfer storage_format mismatch");
+        Check(ffi::StructuralEqual()(tensor->tile_shape, dfb->tile_shape),
+              "Tensor transfer physical tile shape mismatch");
+        Check(tensor->dtype == dfb->element_dtype,
+              "Tensor transfer dtype mismatch");
         Check(call->args.size() == 2,
               "current Tensor transfer requires Tensor/DFB operands only");
         auto starts_attr = call->annotations.Get("tt.starts");
@@ -4938,6 +5174,44 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
         for (size_t axis = 0; axis < tensor->shape.size(); ++axis) {
           const PrimExpr &start = starts[axis];
           const PrimExpr &extent = extents[axis];
+          const int64_t page =
+              TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
+          const int64_t size =
+              RequireStaticInteger(tensor->shape[axis], "Tensor dimension");
+          const bool partial_pages =
+              IsDefaultTile(tensor->tile_shape) ||
+              (tensor->shape.size() == 1 && tensor->storage_format.empty() &&
+               SupportsTileTail(tensor->tile_shape, tensor->dtype, 1));
+          if (axis >= leading && partial_pages &&
+              (size % page ||
+               (as_const_int(extent) && *as_const_int(extent) % page))) {
+            // A partial page may touch padding only at the physical edge.
+            // Never let a store overwrite adjacent logical Tensor elements.
+            const auto *offset = as_const_int(start);
+            const auto *length = as_const_int(extent);
+            Check(offset && length && *length > 0 && *offset % page == 0 &&
+                      (*length % page == 0 || *offset == size - *length) &&
+                      1 + (*length - 1) / page ==
+                          RequireStaticInteger(
+                              dfb->block_shape_in_tiles[axis - leading],
+                              "DFB tile count"),
+                  "partial tile transfer must cover whole pages up to the "
+                  "Tensor boundary");
+          }
+          if (!partial_pages && axis >= leading) {
+            auto tile =
+                TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
+            auto count = RequireStaticInteger(
+                dfb->block_shape_in_tiles[axis - leading], "DFB tile count");
+            if (is_one(tensor->shape[axis]) && is_one(extent) && count == 1 &&
+                is_zero(start))
+              continue;
+            Check((!as_const_int(start) || *as_const_int(start) % tile == 0) &&
+                      as_const_int(extent) &&
+                      *as_const_int(extent) % tile == 0 &&
+                      *as_const_int(extent) / tile == count,
+                  "Tensor transfer must cover a tile-aligned DFB block");
+          }
           if (as_const_int(start) && as_const_int(extent) &&
               as_const_int(tensor->shape[axis]))
             Check(IsTensorSliceInBounds(*as_const_int(start),
@@ -5001,7 +5275,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       Check(realize->block->name_hint == "tt_device_core_work",
             "shared slot dispatch must realize tt_device_core_work");
       CoreDomain domain = work_domain(realize->block);
-      if (dst && compute) {
+      if (verify_reduction && compute) {
         const SBlock &block = realize->block;
         Check(!predicate.has_value() && is_one(realize->predicate) &&
                   realize->iter_values.empty() && block->iter_vars.empty() &&
@@ -5255,67 +5529,33 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           if (compute_values.Enabled() && owner == "trisc")
             compute_values.EnterCoreInstance(x, y);
           std::vector<Call> calls;
-          std::vector<int64_t> call_multipliers;
-          collect_calls(core_body, &calls, &call_multipliers, x, y, {}, 1);
-          Check(calls.size() == call_multipliers.size(),
+          const size_t first_event = event_successors.size();
+          collect_calls(core_body, &calls, 0, x, y, {}, 1);
+          Check(event_contexts.size() == first_event + calls.size(),
                 "Device call multiplicity analysis is incomplete");
+          // Use the same concrete Core path and loop extents for reservations
+          // and their matching lifecycle events.
           std::map<int64_t, int64_t> block_reservations;
-          std::function<void(const Stmt &, int64_t)> count_reservations =
-              [&](const Stmt &stmt, int64_t multiplier) {
-                if (const auto *seq = stmt.as<SeqStmtNode>()) {
-                  for (const Stmt &child : seq->seq)
-                    count_reservations(child, multiplier);
-                } else if (const auto *loop = stmt.as<ForNode>()) {
-                  Check(loop->HasTrivialStep(),
-                        "current Device structured loop requires unit step");
-                  int64_t extent =
-                      RequireStaticInteger(loop->extent, "Device loop extent");
-                  if (std::string(loop->loop_var->name_hint)
-                          .rfind("tt_compact_", 0) == 0) {
-                    int64_t minimum =
-                        RequireStaticInteger(loop->min, "compact loop minimum");
-                    for (int64_t offset = 0; offset < extent; ++offset)
-                      count_reservations(
-                          Substitute(loop->body,
-                                     {{loop->loop_var,
-                                       make_const(loop->loop_var.dtype(),
-                                                  minimum + offset)}}),
-                          multiplier);
-                  } else {
-                    count_reservations(
-                        loop->body,
-                        CheckedProduct(multiplier, extent,
-                                       "Device DFB transaction count"));
-                  }
-                } else if (const auto *branch = stmt.as<IfThenElseNode>()) {
-                  PrimExpr condition =
-                      arith::Analyzer().Simplify(branch->condition);
-                  if (is_one(condition)) {
-                    count_reservations(branch->then_case, multiplier);
-                  } else if (is_zero(condition)) {
-                    if (branch->else_case.has_value())
-                      count_reservations(branch->else_case.value(), multiplier);
-                  } else {
-                    count_reservations(branch->then_case, multiplier);
-                    if (branch->else_case.has_value())
-                      count_reservations(branch->else_case.value(), multiplier);
-                  }
-                } else if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
-                  count_reservations(realize->block->body, multiplier);
-                } else if (const auto *evaluate = stmt.as<EvaluateNode>()) {
-                  const auto *call = evaluate->value.as<CallNode>();
-                  if (call && call->op.same_as(dfb_reserve())) {
-                    int64_t resource = ResolveResourceRef(
-                        call->args[0], DeviceResourceKind::kDFBStream,
-                        resource_aliases, "reserved DFB transaction identity");
-                    Check(block_reservations[resource] <=
-                              std::numeric_limits<int64_t>::max() - multiplier,
-                          "Device DFB transaction count overflows");
-                    block_reservations[resource] += multiplier;
-                  }
-                }
-              };
-          count_reservations(core_body, 1);
+          for (size_t index = 0; index < calls.size(); ++index) {
+            const Call &call = calls[index];
+            if (!call->op.same_as(dfb_reserve()))
+              continue;
+            int64_t resource = RequireStaticInteger(
+                call->args[0], "reserved DFB transaction identity");
+            const auto &context = event_contexts[first_event + index];
+            if (context.pipeline_depth) {
+              Check(dfb_table.count(resource) &&
+                        RequireStaticInteger(
+                            dfb_table.at(resource)->block_count,
+                            "pipeline capacity") >= context.pipeline_depth,
+                    "DFB capacity insufficient for pipeline depth");
+            }
+            int64_t count = context.multiplicity;
+            Check(block_reservations[resource] <=
+                      std::numeric_limits<int64_t>::max() - count,
+                  "Device DFB transaction count overflows");
+            block_reservations[resource] += count;
+          }
           for (const auto &[resource, transactions] : block_reservations) {
             Check(dfb_table.count(resource),
                   "DFB reservation references a missing logical stream");
@@ -5434,6 +5674,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                   "DFB transaction is published more than once");
             if (partial)
               producer->second = event;
+            else
+              check_multiplicity(
+                  key, "publication", event_contexts[event].multiplicity,
+                  event_contexts[reserve_events.at(key)].multiplicity);
             entry.produced = true;
             if (compute_values.Enabled())
               compute_values.PublishDFB(resource, std::get<3>(key));
@@ -5469,10 +5713,20 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                     "Pipe record operation references missing transport");
               Check(dfb_table.count(id(call, 2)),
                     "Pipe record operation references missing DFB");
-              Check(dfb_table.at(id(call, 2))->storage_format ==
-                        dfb_table.at(transport->second->payload_dfb_id)
-                            ->storage_format,
+              const auto &endpoint = dfb_table.at(id(call, 2));
+              const auto &payload =
+                  dfb_table.at(transport->second->payload_dfb_id);
+              Check(endpoint->storage_format == payload->storage_format,
                     "Pipe record payload storage_format mismatch");
+              if (!record_wait && transport->second->kind == "all_reduce")
+                VerifyAllReducePayload(endpoint, payload);
+              Check(SupportsElementwiseTile(endpoint->tile_shape) &&
+                        ffi::StructuralEqual()(endpoint->tile_shape,
+                                               payload->tile_shape) &&
+                        ffi::StructuralEqual()(endpoint->block_shape_in_tiles,
+                                               payload->block_shape_in_tiles) &&
+                        endpoint->element_dtype == payload->element_dtype,
+                    "Pipe record payload dtype or physical geometry mismatch");
               CoreCoord source = transport->second->src_coord;
               if (record_send) {
                 Check(source->x == x && source->y == y,
@@ -5495,6 +5749,14 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                               dynamic_multiplier,
                       "Pipe record receive multiplicity overflows");
                 record_receive_counts[endpoint] += dynamic_multiplier;
+                if (transport->second->kind == "all_gather" ||
+                    transport->second->kind == "all_reduce") {
+                  Check(
+                      collective_receives
+                          .emplace(producer_key(id(call, 2)), transport->second)
+                          .second,
+                      "multiple collective receives for one DFB transaction");
+                }
               }
               return;
             }
@@ -5506,8 +5768,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
             auto kind = call->annotations.Get("tt.communication_local_kind");
             Check(site.has_value() && occurrence.has_value() &&
                       site.value().as<IntImmNode>() &&
-                      occurrence.value().as<IntImmNode>() &&
-                      kind.has_value() && kind.value().as<StringImm>(),
+                      occurrence.value().as<IntImmNode>() && kind.has_value() &&
+                      kind.value().as<StringImm>(),
                   "local communication operation has no semantic identity");
             Check(Downcast<Integer>(occurrence.value())->value >= 0,
                   "local communication operation has a negative occurrence");
@@ -5519,23 +5781,41 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                       (!local_reduce && kind_name == "local_copy"),
                   "local communication operation has the wrong semantic kind");
             auto network = call->annotations.Get("tt.communication_pipe_net");
-            if (network.has_value()) {
-              const auto *net = network.value().as<IntImmNode>();
-              Check(net && net->value >= 0,
-                    "local communication has an invalid PipeNet identity");
-              auto &count =
-                  collective_local_counts[{net->value, x, y, local_reduce}];
-              Check(count <= std::numeric_limits<int64_t>::max() -
-                                 dynamic_multiplier,
-                    "local communication multiplicity overflows");
-              count += dynamic_multiplier;
-              int64_t epoch = Downcast<Integer>(occurrence.value())->value;
-              Check(epoch <= std::numeric_limits<int64_t>::max() - dynamic_multiplier,
-                    "local communication occurrence range overflows");
-              auto &epochs = collective_local_epochs[{net->value, x, y, local_reduce}];
-              ++epochs[epoch];
-              --epochs[epoch + dynamic_multiplier];
+            int64_t epoch = Downcast<Integer>(occurrence.value())->value;
+            if (local_copy || local_reduce)
+              VerifyAllReducePayload(
+                  dfb_table.at(id(call, local_reduce ? 1 : 0)),
+                  dfb_table.at(id(call, local_reduce ? 2 : 1)));
+            if (!network.has_value()) {
+              // Singletons have no transport record. Their only contribution
+              // is a local copy, or rank zero of a one-member gather.
+              Check(!local_reduce &&
+                        (!gather_copy ||
+                         RequireStaticInteger(call->args[4],
+                                              "all_gather group size") == 1),
+                    "collective local copy/reduce multiplicity mismatch: "
+                    "missing PipeNet for a non-singleton");
+              if (gather_copy)
+                VerifyGatherSlice(call, dfb_table.at(id(call, 0)),
+                                  dfb_table.at(id(call, 1)), 0, 1, {});
+              return;
             }
+            const auto *net = network.value().as<IntImmNode>();
+            Check(net && net->value >= 0,
+                  "local communication has an invalid PipeNet identity");
+            // PipeNet IDs are dense, whereas sites also number singletons.
+            Check(site_to_pipe.emplace(communication_site, net->value)
+                              .first->second == net->value &&
+                      pipe_to_site.emplace(net->value, communication_site)
+                              .first->second == communication_site,
+                  "collective communication site disagrees with its PipeNet");
+            LocalKey output = producer_key(id(call, local_reduce ? 2 : 1));
+            if (local_reduce)
+              Check(consumer_key(id(call, 0)) == output,
+                    "all_reduce left fold must update its accumulator");
+            contributions[{net->value, x, y}].push_back(
+                {call, consumer_key(id(call, local_reduce ? 1 : 0)), output,
+                 epoch, dynamic_multiplier});
           };
           for (size_t call_index = 0; call_index < calls.size(); ++call_index) {
             const Call &call = calls[call_index];
@@ -5548,7 +5828,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               event_successors[previous->second].push_back(event);
             last_slot_event[slot] = event;
             try {
-              verify_communication_call(call, call_multipliers[call_index]);
+              verify_communication_call(call,
+                                        event_contexts[event].multiplicity);
               if (call->op.same_as(accumulator_init())) {
                 int64_t accumulator = accumulator_id(call, 0);
                 Check(current_accumulators.count(accumulator),
@@ -5563,7 +5844,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                       "accumulator initialized more than once");
                 accumulator_state[accumulator] = 1;
                 accumulator_init_multiplicity[accumulator] =
-                    call_multipliers[call_index];
+                    event_contexts[event].multiplicity;
               } else if (call->op.same_as(dfb_reserve())) {
                 int64_t resource = id(call, 0);
                 LocalKey key = begin_producer(resource);
@@ -5613,8 +5894,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                           dfb_table.at(resource)->storage_format,
                       "Tensor transfer storage_format mismatch");
                 LocalKey key = producer_key(resource);
-                Check(copy_issues.emplace(key, std::make_pair(event, true))
-                          .second,
+                Check(copy_issues.emplace(CopyKey{key, true}, event).second,
                       "DFB transaction has multiple asynchronous copy issues");
                 ffi::Array<PrimExpr> shape;
                 for (size_t index = 3; index < call->args.size(); index += 2)
@@ -5630,14 +5910,13 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 Check(tensor_table.at(tensor)->storage_format ==
                           dfb_table.at(resource)->storage_format,
                       "Tensor transfer storage_format mismatch");
-                if (dst)
+                if (verify_reduction)
                   dst_outputs.Store({x, y}, resource, tensor_table.at(tensor),
                                     call, dfb_table.at(resource),
-                                    call_multipliers[call_index]);
+                                    event_contexts[event].multiplicity);
                 use(resource);
                 LocalKey key = consumer_key(resource);
-                Check(copy_issues.emplace(key, std::make_pair(event, false))
-                          .second,
+                Check(copy_issues.emplace(CopyKey{key, false}, event).second,
                       "DFB transaction has multiple asynchronous copy issues");
               } else if (call->op.same_as(dfb_copy_wait())) {
                 int64_t resource = id(call, 0);
@@ -5647,34 +5926,94 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 LocalKey key = active_producer_transaction.count(resource)
                                    ? producer_key(resource)
                                    : consumer_key(resource);
-                auto issue = copy_issues.find(key);
+                CopyKey copy{key,
+                             active_producer_transaction.count(resource) != 0};
+                auto issue = copy_issues.find(copy);
                 Check(issue != copy_issues.end(),
                       "DFB copy completion has no matching issue");
-                Check(copy_completions.emplace(key, event).second,
+                check_multiplicity(key, "copy completion",
+                                   event_contexts[event].multiplicity,
+                                   event_contexts[issue->second].multiplicity);
+                Check(copy_completions.emplace(copy, event).second,
                       "DFB transaction has multiple copy completions");
                 if (call->annotations.count("tt.forward_reserved")) {
-                  Check(issue->second.second &&
-                            active_producer_transaction.count(resource),
+                  Check(copy.second,
                         "forwarding requires a completed Tensor load");
                   reserved_for_send.insert(key);
-                } else if (issue->second.second) {
+                } else if (copy.second) {
                   produce(resource, event);
                 }
               } else if (call->op.same_as(dfb_compute())) {
+                if (owner != "trisc") {
+                  auto kind = ComputeString(call, "tt.compute_kind");
+                  auto output = dfb_table.at(id(call, 0));
+                  Check(owner == "brisc" && call->args.size() == 2 &&
+                            output->storage_format.empty() &&
+                            dfb_table.at(id(call, 1))->storage_format.empty() &&
+                            (output->element_dtype == DataType::BFloat(16) ||
+                             output->element_dtype == DataType::Float(32)),
+                        "data movement compute requires a native floating "
+                        "BRISC operation with one input");
+                  if (kind == "typecast") {
+                    auto expr = call->annotations.Get("tt.expression");
+                    auto cast = expr.has_value() ? expr.value().as<CastNode>()
+                                                 : nullptr;
+                    auto value = cast ? cast->value.as<CallNode>() : nullptr;
+                    Check(value && value->op.same_as(dfb_operand()) &&
+                              value->dtype == DataType::BFloat(16) &&
+                              cast->dtype == DataType::Float(32) &&
+                              TileExtent(output->tile_shape, 2, 0) == 8,
+                          "BRISC widening requires a direct short BF16 "
+                          "operand and FP32 output");
+                  } else {
+                    Check((kind == "copy" || kind == "transpose") &&
+                              !call->annotations.count("tt.expression"),
+                          "BRISC repacking requires copy or transpose");
+                  }
+                }
                 produce(id(call, 0), event);
+                computed_shapes.emplace(
+                    producer_key(id(call, 0)),
+                    ComputeShape(call, "tt.logical_domain"));
                 for (size_t index = 1; index < call->args.size(); ++index)
                   use(id(call, index));
                 auto shapes = call->annotations.Get("tt.input_shapes");
                 if (shapes.has_value()) {
-                  auto typed =
-                      shapes.value().as<ffi::Array<ffi::Array<PrimExpr>>>();
-                  Check(typed.has_value() &&
-                            typed.value().size() == call->args.size() - 1,
+                  // Validate nested entries before indexing a contracted
+                  // dimension. An FFI Array can also hold boxed integers.
+                  auto typed = CheckedShapes(shapes.value(), "tt.input_shapes");
+                  Check(typed.size() == call->args.size() - 1,
                         "dfb_compute input shapes must cover every input "
                         "operand");
-                  for (size_t index = 1; index < call->args.size(); ++index)
-                    input_shape_uses.push_back({consumer_key(id(call, index)),
-                                                typed.value()[index - 1]});
+                  auto kind = ComputeString(call, "tt.compute_kind");
+                  for (size_t index = 1; index < call->args.size(); ++index) {
+                    const auto &shape = typed[index - 1];
+                    const auto &tile =
+                        dfb_table.at(id(call, index))->tile_shape;
+                    int64_t axis = -1;
+                    if (kind == "reduce" && index == 1)
+                      axis = ComputeInteger(call, "tt.reduce_axis");
+                    if (kind == "gemm" && index <= 2)
+                      axis = index == 1
+                                 ? !ComputeInteger(call, "tt.transpose_a")
+                                 : ComputeInteger(call, "tt.transpose_b");
+                    bool contracted =
+                        shape.size() == 2 && axis >= 0 && axis < 2;
+                    bool tail =
+                        contracted &&
+                        RequireStaticInteger(shape[axis], "input extent") %
+                                TileExtent(tile, 2, axis) !=
+                            0;
+                    if (owner == "brisc" && kind != "transpose")
+                      Check(shape.size() == 2 &&
+                                ffi::StructuralEqual()(
+                                    ComputeShape(call, "tt.logical_domain"),
+                                    shape),
+                            "BRISC repacking must preserve the logical shape");
+                    input_shape_uses.push_back(
+                        {consumer_key(id(call, index)), shape,
+                         contracted || owner == "brisc", tail});
+                  }
                 }
               } else if (call->op.same_as(compute_value()) ||
                          call->op.same_as(compute_value_gemm())) {
@@ -5695,7 +6034,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 use(id(call, 0));
                 use(id(call, 1));
                 int64_t transpose_a = id(call, 3), transpose_b = id(call, 4);
-                if (dst)
+                if (verify_reduction)
                   Check(!transpose_a && !transpose_b,
                         "tt.gemm_accumulation=dst does not support transposes");
                 Check((transpose_a == 0 || transpose_a == 1) &&
@@ -5712,7 +6051,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                       "GEMM update K shapes disagree");
                 const AccumulatorDescriptor &descriptor =
                     current_accumulators.at(accumulator);
-                int64_t updates = call_multipliers[call_index];
+                int64_t updates = event_contexts[event].multiplicity;
                 if (accumulator_init_multiplicity[accumulator] == updates)
                   updates = 1;
                 Check(updates > 0 &&
@@ -5734,16 +6073,15 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                           current_accumulators.at(accumulator)->full_k_tiles,
                       "materialization must follow all full-K updates");
                 accumulator_state[accumulator] = 2;
-                if (dst)
+                if (verify_reduction)
                   dst_outputs.Materialize({x, y}, id(call, 1));
                 produce(id(call, 1), event);
               } else if (call->op.same_as(dfb_pipe_send())) {
                 int64_t transfer = id(call, 0);
                 int64_t resource = id(call, 1);
                 const DFBDescriptor &descriptor = dfb_table.at(resource);
-                bool forwarding =
-                    owner == descriptor->producer_slot &&
-                    active_producer_transaction.count(resource);
+                bool forwarding = owner == descriptor->producer_slot &&
+                                  active_producer_transaction.count(resource);
                 if (forwarding) {
                   auto &entry = state(producer_key(resource));
                   Check(
@@ -5783,20 +6121,25 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               } else if (call->op.same_as(dfb_pipe_send_record())) {
                 int64_t resource = id(call, 2);
                 const DFBDescriptor &descriptor = dfb_table.at(resource);
-                bool forwarding =
-                    owner == descriptor->producer_slot &&
-                    active_producer_transaction.count(resource);
+                bool forwarding = owner == descriptor->producer_slot &&
+                                  active_producer_transaction.count(resource);
                 if (forwarding) {
-                  auto &entry = state(producer_key(resource));
-                  Check(entry.produced ||
-                            reserved_for_send.count(producer_key(resource)),
-                        "record forwarding must follow Tensor copy completion");
+                  // TT-Lang sends from the write pointer unless this slot
+                  // acquired the published block with a wait. A wait on a
+                  // different slot cannot justify sending after push_back.
+                  LocalKey key = producer_key(resource);
+                  const auto &entry = state(key);
+                  Check(reserved_for_send.count(key) ||
+                            (entry.produced && entry.waited &&
+                             entry.consumer_slot == owner),
+                        "Pipe send requires a local dfb_wait or a completed "
+                        "Tensor load with tt.forward_reserved");
                 } else {
                   use(resource);
                 }
                 RecordTransferKey record{id(call, 0), id(call, 1), resource};
                 pipe_sends[{id(call, 0), id(call, 1)}].push_back(
-                    {event, call_multipliers[call_index]});
+                    {event, event_contexts[event].multiplicity});
                 Check(sent_records.emplace(record, forwarding).second,
                       "Pipe record is sent more than once in one Core work "
                       "item");
@@ -5805,7 +6148,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 state(producer_key(resource));
                 RecordTransferKey record{id(call, 0), id(call, 1), resource};
                 pipe_posts[{id(call, 0), id(call, 1), x, y}].push_back(
-                    {event, call_multipliers[call_index]});
+                    {event, event_contexts[event].multiplicity});
                 Check(received_records.insert(record).second,
                       "Pipe record is received more than once in one Core work "
                       "item");
@@ -5821,7 +6164,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                   sent_records.erase(sent);
                 } else if (received_records.count(record)) {
                   pipe_completions[{id(call, 0), id(call, 1), x, y}].push_back(
-                      {event, call_multipliers[call_index]});
+                      {event, event_contexts[event].multiplicity});
                   produce(resource, event);
                   received_records.erase(record);
                 } else if (sent != sent_records.end()) {
@@ -5835,7 +6178,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
               } else if (call->op.same_as(dfb_local_copy()) ||
                          call->op.same_as(dfb_gather_copy())) {
                 Check(dfb_table.at(id(call, 0))->storage_format ==
-                      dfb_table.at(id(call, 1))->storage_format,
+                          dfb_table.at(id(call, 1))->storage_format,
                       "raw DFB transfer storage_format mismatch");
                 use(id(call, 0));
                 produce(id(call, 1), event, /*partial=*/true);
@@ -5850,10 +6193,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 if (call->op.same_as(compute_value()) ||
                     call->op.same_as(dfb_compute()))
                   compute_values.Expression(call, dfb_table,
-                                            call_multipliers[call_index]);
+                                            event_contexts[event].multiplicity);
                 else if (call->op.same_as(compute_value_gemm()))
                   compute_values.Gemm(call, dfb_table,
-                                      call_multipliers[call_index]);
+                                      event_contexts[event].multiplicity);
                 else if (call->op.same_as(compute_value_store()))
                   compute_values.Store(call, dfb_table);
                 else if (call->op.same_as(compute_value_state_init()) ||
@@ -5885,19 +6228,40 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       }
     });
   }
-  if (dst)
+  if (verify_reduction)
     dst_outputs.Verify(launch_grid->x * launch_grid->y);
   if (!compute_values.Enabled())
     for (const auto &[id, accumulator] : current_accumulators)
       Check(accumulator_state[id] == 2,
             "accumulator lifetime is missing final materialization");
+  auto count_occurrences = [](const PipeDescriptor &transport) {
+    const std::string kind =
+        transport->kind == "transfer" ? "transfer" : "collective";
+    int64_t count = 1;
+    for (const PrimExpr &extent : transport->occurrence_extents) {
+      int64_t size = RequireStaticInteger(extent, kind + " occurrence extent");
+      Check(size > 0 && count <= std::numeric_limits<int64_t>::max() / size,
+            kind + " occurrence multiplicity overflows");
+      count *= size;
+    }
+    return count;
+  };
   for (const auto &[key, transport] : transport_records) {
-    Check(record_send_counts[key] > 0, "transport record has no sender");
+    const int64_t sends = record_send_counts[key];
+    Check(sends > 0, "transport record has no sender");
     for (int64_t x = transport->dst_begin->x; x < transport->dst_end->x; ++x)
       for (int64_t y = transport->dst_begin->y; y < transport->dst_end->y; ++y)
-        Check(record_receive_counts[{key.first, key.second, x, y}] ==
-                  record_send_counts[key],
+        Check(record_receive_counts[{key.first, key.second, x, y}] == sends,
               "transport send/receive multiplicity mismatch");
+    if (transport->kind == "transfer") {
+      // One send per occurrence reaches every destination of this record.
+      const int64_t expected = count_occurrences(transport);
+      Check(sends == expected,
+            "transfer occurrence multiplicity mismatch for PipeNet " +
+                std::to_string(key.first) + " record " +
+                std::to_string(key.second) + ": expected " +
+                std::to_string(expected) + ", got " + std::to_string(sends));
+    }
   }
   using CollectiveGroupKey =
       std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
@@ -5941,14 +6305,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   }
   for (const auto &[group, prototype] : collective_prototypes) {
     auto [pipe, bx, by, ex, ey] = group;
-    int64_t occurrences = 1;
-    for (const PrimExpr &extent : prototype->occurrence_extents) {
-      int64_t size =
-          RequireStaticInteger(extent, "collective occurrence extent");
-      Check(occurrences <= std::numeric_limits<int64_t>::max() / size,
-            "collective occurrence multiplicity overflows");
-      occurrences *= size;
-    }
+    const int64_t occurrences = count_occurrences(prototype);
     std::map<CollectiveEdge, int64_t> expected;
     for (int64_t sx = bx; sx < ex; ++sx)
       for (int64_t sy = by; sy < ey; ++sy)
@@ -5967,32 +6324,70 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           "collective local multiplicity overflows");
     for (int64_t x = bx; x < ex; ++x)
       for (int64_t y = by; y < ey; ++y) {
-        bool root = x == bx && y == by;
-        int64_t copies = prototype->kind == "all_gather"
-                             ? group_size * occurrences
-                             : (root ? occurrences : 0);
-        int64_t reductions = prototype->kind == "all_reduce" && root
-                                 ? (group_size - 1) * occurrences
-                                 : 0;
-        Check(collective_local_counts[{pipe, x, y, false}] == copies &&
-                  collective_local_counts[{pipe, x, y, true}] == reductions,
+        bool gather = prototype->kind == "all_gather";
+        int64_t local_rank = (y - by) * (ex - bx) + x - bx;
+        if (!gather && local_rank != 0)
+          continue;
+        CollectiveLocalKey key{pipe, x, y};
+        const auto &steps = contributions[key];
+        Check(steps.size() % group_size == 0,
               "collective local copy/reduce multiplicity mismatch");
-        for (bool reduce : {false, true}) {
-          int64_t per_epoch = (reduce ? reductions : copies) / occurrences;
-          int64_t active = 0, previous = 0;
-          for (const auto &[epoch, delta] :
-               collective_local_epochs[{pipe, x, y, reduce}]) {
-            Check(epoch <= occurrences &&
-                      (epoch == previous || active == per_epoch),
-                  "collective local occurrence coverage mismatch");
-            active += delta;
-            previous = epoch;
-          }
-          Check(active == 0 && (previous == occurrences || per_epoch == 0),
+        // A preserved loop represents a whole interval of occurrences. All
+        // ranks in that interval must contribute to the same DFB transaction
+        // in x-fastest order. TTL publishes a gather on its last rank.
+        int64_t epoch = 0;
+        for (size_t start = 0; start < steps.size(); start += group_size) {
+          const auto &first = steps[start];
+          Check(first.multiplicity <= occurrences - epoch,
                 "collective local occurrence coverage mismatch");
+          for (int64_t rank = 0; rank < group_size; ++rank) {
+            const auto &step = steps[start + rank];
+            Check(step.epoch == epoch &&
+                      step.multiplicity == first.multiplicity,
+                  "collective local occurrence coverage mismatch");
+            Check(step.output == first.output,
+                  "collective contributions target different DFB transactions");
+            const Call &call = step.call;
+            if (gather) {
+              Check(call->op.same_as(dfb_gather_copy()),
+                    "all_gather requires a gather copy for every rank");
+              VerifyGatherSlice(call, dfb_table.at(std::get<2>(step.input)),
+                                dfb_table.at(std::get<2>(step.output)), rank,
+                                group_size, prototype);
+            } else if (rank == 0) {
+              Check(call->op.same_as(dfb_local_copy()),
+                    "all_reduce must start with the root's local copy");
+            } else {
+              Check(call->op.same_as(dfb_collective_reduce()) &&
+                        ffi::StructuralEqual()(call->args[3],
+                                               prototype->parameter),
+                    "all_reduce reduction disagrees with the collective "
+                    "contract");
+            }
+            // Slot traversal order is arbitrary. Match the contribution to
+            // its receive only after visiting all producers and consumers.
+            auto recv = collective_receives.find(step.input);
+            if (rank == local_rank) {
+              Check(recv == collective_receives.end() ||
+                        recv->second->pipe_net_id != pipe,
+                    "collective local contribution uses a remote input");
+            } else {
+              Check(recv != collective_receives.end() &&
+                        recv->second->pipe_net_id == pipe &&
+                        recv->second->src_coord->x == bx + rank % (ex - bx) &&
+                        recv->second->src_coord->y == by + rank / (ex - bx),
+                    "collective remote contribution has the wrong source rank");
+            }
+          }
+          epoch += first.multiplicity;
         }
+        Check(epoch == occurrences,
+              "collective local copy/reduce multiplicity mismatch");
+        contributions.erase(key);
       }
   }
+  Check(contributions.empty(),
+        "collective local contribution does not match a PipeNet and Core");
   Check(
       !raw_resource_operand,
       "current Device body contains a raw resource ID instead of a kinded ref");
@@ -6012,15 +6407,19 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
     for (int64_t wait : waits)
       event_successors[producer->second].push_back(wait);
   }
-  for (const auto &[key, issue] : copy_issues) {
-    auto completion = copy_completions.find(key);
+  for (const auto &[copy, issue] : copy_issues) {
+    const auto &[key, load] = copy;
+    auto completion = copy_completions.find(copy);
     Check(completion != copy_completions.end(),
           "DFB asynchronous copy is missing completion");
-    event_successors[issue.first].push_back(completion->second);
-    if (!issue.second) {
+    event_successors[issue].push_back(completion->second);
+    if (!load) {
       auto release = release_events.find(key);
       Check(release != release_events.end(),
             "Tensor export DFB is missing release");
+      check_multiplicity(key, "Tensor export",
+                         event_contexts[completion->second].multiplicity,
+                         event_contexts[release->second].multiplicity);
       event_successors[completion->second].push_back(release->second);
     }
   }
@@ -6102,10 +6501,27 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       Check(
           IsCompatibleLogicalInput(loaded->second, use.shape),
           "dfb_compute input logical shape disagrees with its Tensor producer");
+    } else if (use.contracted) {
+      auto computed = computed_shapes.find(use.key);
+      if (computed != computed_shapes.end()) {
+        // Equal tile counts can hide a changed extent, including an
+        // apparently aligned use that would omit the producer's tail mask.
+        Check(ffi::StructuralEqual()(computed->second, use.shape),
+              "contracted input shape disagrees with its compute producer");
+      } else if (use.needs_neutral_padding) {
+        TVM_FFI_THROW(NotImplementedError)
+            << "A partial reduction or GEMM K axis requires a Tensor load "
+               "or a shared compute producer";
+      }
     }
   }
   Check(actual_symbols == ordered_symbols,
         "tt.kernel_order does not match Device function symbols");
+  // A loop must restore every FIFO it consumes from its enclosing scope.
+  // Match opposite crossings of each boundary on the same stream. A
+  // generation crossing several nested loops contributes to each boundary.
+  using LoopEdge = std::tuple<int64_t, size_t, size_t>;
+  std::map<LoopEdge, std::vector<LocalKey>> unmatched;
   for (const auto &[key, state] : lifecycles) {
     int64_t resource = std::get<2>(key);
     const DFBDescriptor &descriptor = dfb_table.at(resource);
@@ -6134,8 +6550,74 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           "DFB release precedes its last local use");
     Check(!state.produced || state.released,
           "published DFB transaction is missing release");
+    if (!state.produced)
+      continue;
+    const auto &reserve = event_contexts[reserve_events.at(key)];
+    const auto &release = event_contexts[release_events.at(key)];
+    bool local = descriptor->producer_slot == descriptor->consumer_slot;
+    if (state.waited) {
+      for (int64_t event : wait_events.at(key)) {
+        const auto &wait = event_contexts[event];
+        // An updated value can be read inside the loop before its final
+        // release. Ordinary reads need no one-to-one count with the wait.
+        if (local && reserve.multiplicity > release.multiplicity &&
+            wait.loop == reserve.loop)
+          continue;
+        check_multiplicity(key, "wait", wait.multiplicity,
+                           local ? release.multiplicity : reserve.multiplicity);
+      }
+    }
+    if (reserve.multiplicity == release.multiplicity)
+      continue;
+    size_t inner = std::max(reserve.loop, release.loop);
+    size_t outer = std::min(reserve.loop, release.loop);
+    while (inner > outer) {
+      size_t parent = loop_parents[inner];
+      bool entering = reserve.loop < release.loop;
+      size_t from = entering ? parent : inner;
+      size_t to = entering ? inner : parent;
+      auto &opposite = unmatched[{resource, to, from}];
+      if (opposite.empty())
+        unmatched[{resource, from, to}].push_back(key);
+      else
+        opposite.pop_back();
+      inner = parent;
+    }
+    if (!local || inner != outer)
+      check_multiplicity(key, "release", release.multiplicity,
+                         reserve.multiplicity);
   }
-  VerifyCurrentL1Budget(mod, dfb_table, resource_cores, storage);
+  for (const auto &[edge, keys] : unmatched) {
+    for (const LocalKey &key : keys)
+      check_multiplicity(key, "release",
+                         event_contexts[release_events.at(key)].multiplicity,
+                         event_contexts[reserve_events.at(key)].multiplicity);
+  }
+  // Check pipeline membership after verifying the lexical lifecycle. A
+  // missing wait or release must keep its own diagnostic.
+  if (std::get<0>(pipeline_contract)) {
+    for (const auto &[key, reservation] : reserve_events) {
+      int64_t depth = event_contexts[reservation].pipeline_depth;
+      auto same_window = [&](int64_t event) {
+        Check(event_contexts[event].pipeline_depth == depth,
+              "DFB operations disagree on pipeline membership");
+      };
+      same_window(producer_events.at(key));
+      same_window(release_events.at(key));
+      if (auto found = wait_events.find(key); found != wait_events.end())
+        for (int64_t event : found->second)
+          same_window(event);
+      for (bool load : {false, true}) {
+        CopyKey copy{key, load};
+        if (auto found = copy_issues.find(copy); found != copy_issues.end()) {
+          same_window(found->second);
+          same_window(copy_completions.at(copy));
+        }
+      }
+    }
+  }
+  VerifyCurrentL1Budget(mod, dfb_table, resource_cores, storage,
+                        std::move(private_partials));
   compute_values.Finish();
   for (const auto &[resource, dtype] : value_exports)
     compute_values.Export(resource, dtype);
@@ -6288,6 +6770,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = ffi::reflection;
   refl::GlobalDef().def("tl.tenstorrent.transform.VerifyTenstorrentDeviceIR",
                         VerifyTenstorrentDeviceIR);
+  refl::GlobalDef().def(
+      "tl.tenstorrent.transform.VerifyStreamingGemm", [](IRModule mod) {
+        VerifyCurrentDeviceModule(ExpandDeviceProgram(mod), true);
+      });
 }
 
 } // namespace tenstorrent

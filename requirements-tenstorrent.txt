@@ -1,0 +1,2 @@
+# Runtime for the separately installed TT-Lang light wheel (see README.md).
+ttnn==0.77.0

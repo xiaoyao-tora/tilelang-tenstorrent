@@ -4,10 +4,12 @@ import pytest
 import torch
 
 from tilelang.tenstorrent import language as T
+from testing.python.tenstorrent.hardware.kernels import make_shared_gemm
+from testing.python.tenstorrent.hardware.report import check_close
 from testing.python.tenstorrent.hardware.utils import compile_kernel, from_device, to_device
 
 
-def make_shared_gemm(stages, clear):
+def make_staged_shared_gemm(stages, clear):
     k = stages * 32
     panel = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
 
@@ -39,7 +41,23 @@ def test_shared_gemm_accumulation(ttnn_module, tt_device, tt_arch, stages, clear
     if stages == 2:
         b[32, :] = 3
     inputs = [to_device(ttnn_module, tensor, tt_device) for tensor in (a, b)]
-    kernel = compile_kernel(make_shared_gemm(stages, clear), tt_arch)
+    kernel = compile_kernel(make_staged_shared_gemm(stages, clear), tt_arch)
     for _ in range(2):
         result = from_device(ttnn_module, kernel(*inputs))
         torch.testing.assert_close(result, torch.full_like(result, expected), atol=0, rtol=0)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("zero_product", [True, False], ids=["zero", "nonzero"])
+def test_shared_gemm_accumulates_input(ttnn_module, tt_device, tt_arch, zero_product):
+    # Exactly representable values distinguish a missing bias from a duplicated one.
+    lhs = torch.eye(32, dtype=torch.bfloat16)
+    if zero_product:
+        lhs.zero_()
+    rhs = torch.arange(32).repeat(32, 1).to(torch.bfloat16)
+    bias = (torch.arange(32) + 1).repeat(32, 1).T.contiguous().to(torch.bfloat16)
+    inputs = [to_device(ttnn_module, x, tt_device) for x in (lhs, rhs, bias)]
+    kernel = compile_kernel(make_shared_gemm(), tt_arch)
+    result = from_device(ttnn_module, kernel(*inputs))
+    expected = bias.float() + lhs.float() @ rhs.float()
+    check_close(result.float(), expected, rtol=0, atol=0)

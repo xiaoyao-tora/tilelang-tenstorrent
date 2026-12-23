@@ -5,7 +5,9 @@ device, launches the kernel through TTNN and reads back every output. The
 test checks output count, dtype, shape, finite values and agreement with a
 PyTorch reference computed from the same inputs. A passing case covers the
 specified shape, schedule, precision and tolerances. These tests do not
-measure performance.
+measure performance. Keep architecture-specific regressions in
+[hardware](../hardware/README.md), offline compiler checks in
+[codegen](../codegen/) and timing runs in [performance](../performance/README.md).
 
 ## Running tests
 
@@ -75,14 +77,14 @@ these device results.
   The tests require exact agreement for BF16 and FP32 on two and four cores.
   [Linear with All-Gather](linear_all_gather/) uses the same schedule after
   a local GEMM and checks every replica against a full PyTorch matrix product.
-  This covers the numerical operation using explicit broadcasts. The direct
-  `T.comm.all_gather` path into a shared buffer remains unsupported by TTL
-  codegen.
 - [Sum All-Reduce](all_reduce/) broadcasts each contribution to the row,
   including the sender, and sums all contributions locally. The inputs are
   multiples of 1/64 so the two- and four-core sums are exactly representable
   in BF16 and FP32. [Linear with All-Reduce](linear_all_reduce/) partitions
   the K dimension across cores and compares every replica with a full,
-  unpartitioned PyTorch matrix product. These kernels use explicit broadcasts.
-  The direct `T.comm.all_reduce` workload still encounters dynamic DFB selection
-  on two cores and a DFB reservation count mismatch on four cores.
+  unpartitioned PyTorch matrix product.
+
+These examples exercise explicit broadcasts. The [collective programs](../_support/collective_cases.py)
+call `T.comm.all_gather` and `T.comm.all_reduce` directly with shared buffers.
+The [hardware tests](../hardware/test_collectives.py) check those results on
+each participating core when a device or simulator is available.

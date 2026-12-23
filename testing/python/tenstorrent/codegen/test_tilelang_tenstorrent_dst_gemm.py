@@ -25,11 +25,16 @@ def _compile(monkeypatch, *, device=None, **options):
     assert "ttl.compiler_allocated" not in source
     assert source.count("ttl.tile_store") == artifact.metadata.dst_gemm.slots
 
+    captured = None
+
     def inspect(module, *args, **kwargs):
-        return ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc"), args[4]
+        nonlocal captured
+        captured = ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc"), args[4]
 
     monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
-    return ttlang_adapter.compile_ttl_module(artifact)
+    ttlang_adapter.compile_ttl_module(artifact)
+    assert captured is not None
+    return captured
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
@@ -64,7 +69,7 @@ def test_bf16_limit(monkeypatch):
         _lower(block_n=160)
 
 
-@pytest.mark.parametrize("mode", ["nonzero", "intermediate", "duplicate", "transpose", "multiple_updates", "pipelined"])
+@pytest.mark.parametrize("mode", ["nonzero", "intermediate", "duplicate", "transpose", "multiple_updates", "pipelined_transpose"])
 def test_invalid_lifetime(mode):
     @T.prim_func
     def invalid(a: T.Tensor((32, 64), "bfloat16"), b: T.Tensor((64, 32), "bfloat16"), out: T.Tensor((32, 32), "bfloat16")):
@@ -77,11 +82,11 @@ def test_invalid_lifetime(mode):
                 T.fill(c, 1)
             else:
                 T.clear(c)
-            if mode == "pipelined":
+            if mode == "pipelined_transpose":
                 for k in T.Pipelined(2, num_stages=2):
                     T.copy(a[:, k * 32 : k * 32 + 32], x)
                     T.copy(b[k * 32 : k * 32 + 32, :], y)
-                    T.gemm(x, y, c, clear_accum=False)
+                    T.gemm(x, y, c, clear_accum=False, transpose_B=True)
             else:
                 for k in T.serial(2):
                     T.copy(a[:, k * 32 : k * 32 + 32], x)
@@ -96,7 +101,7 @@ def test_invalid_lifetime(mode):
                 T.copy(c, out)
 
     target = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
-    with pytest.raises((ValueError, NotImplementedError), match="accumulat|materializ|T.clear|T.Pipelined|GEMM"):
+    with pytest.raises((ValueError, NotImplementedError), match="accumulat|materializ|T.clear|GEMM"):
         lower_tenstorrent_ir(tvm.IRModule({"main": invalid}), target)
 
 
@@ -201,17 +206,11 @@ def test_full_k_fp32(monkeypatch, arch, schedule, storage, stages):
 
 
 def test_default_full_k_fp32(monkeypatch):
-    ttl_api = pytest.importorskip("ttl.ttl_api")
     device = _lower(input_dtype="float32", accum_dtype="float32", gemm_accumulation="default", k_stages=1)
-    artifact = codegen.build_ttl_without_compile(*device)
-    assert artifact.metadata.dst_gemm is None
-    assert artifact.metadata.full_fp32_k_tiles == 2
-
-    def inspect(module, *args, **kwargs):
-        return ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc")
-
-    monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
-    assert "matmul_block(" in ttlang_adapter.compile_ttl_module(artifact)
+    plan = build_module_metadata(device[0]).dst_gemm
+    assert plan.fp32 and plan.stages == 1 and plan.k == 2
+    cpp, _ = _compile(monkeypatch, device=device)
+    assert "matmul_block(" in cpp
 
 
 @pytest.mark.parametrize("storage", ["bfloat16", "float32"])
@@ -219,17 +218,9 @@ def test_fp32_limits_and_policy(monkeypatch, storage):
     options = dict(input_dtype=storage, accum_dtype="float32")
     with pytest.raises(ValueError, match="requires 6 DST tiles, available 4"):
         _lower(**options, block_n=96)
-    default = _lower(**options, gemm_accumulation="default")
-    if storage == "bfloat16":
-        with pytest.raises(NotImplementedError, match="matmul_full_fp32=required"):
-            codegen.build_ttl_without_compile(*default)
-    else:
-        pytest.importorskip("ttl.ttl_api")
-        artifact = codegen.build_ttl_without_compile(*default)
-        assert artifact.metadata.dst_gemm is None
-        assert artifact.metadata.full_fp32_k_tiles == 8
-        with pytest.raises(NotImplementedError, match="all 8 K tiles in one FP32 DST matmul"):
-            ttlang_adapter.compile_ttl_module(artifact)
+    default = codegen.build_ttl_without_compile(*_lower(**options, gemm_accumulation="default"))
+    assert default.metadata.dst_gemm.fp32
+    assert default.metadata.dst_gemm.slots == 4
     _compile(monkeypatch, **options, block_k=32, block_m=32, block_n=32)
 
 

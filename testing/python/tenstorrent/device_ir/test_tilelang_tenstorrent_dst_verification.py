@@ -153,7 +153,12 @@ def test_dst_reversed_panel_transactions(monkeypatch, schedule, pos):
     artifact = codegen.build_ttl_without_compile(mod, _TARGET)
     plan = artifact.metadata.dst_gemm
     assert (plan.waits if pos == 0 else plan.releases) == (plan.rhs, plan.lhs)
-    monkeypatch.setattr(
-        ttl_api, "_compile_ttnn_kernel", lambda module, *args, **kwargs: ttl_api.ttkernel_to_cpp_by_name(module, plan.symbol)
-    )
-    assert "matmul_block(" in compile_ttl_module(artifact)
+    cpp = None
+
+    def inspect(module, *args, **kwargs):
+        nonlocal cpp
+        cpp = ttl_api.ttkernel_to_cpp_by_name(module, plan.symbol)
+
+    monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
+    compile_ttl_module(artifact)
+    assert cpp is not None and "matmul_block(" in cpp

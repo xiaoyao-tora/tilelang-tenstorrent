@@ -4,7 +4,8 @@ Device IR v5 adds a persistent GEMM accumulator independently of DFB storage.
 The initial supported lowering subset is one Core, rank-2 full fragment regions,
 32×32 physical tiles and bounded static serial K loops. Device IR v6 composes
 these accumulator lifetimes with static multicore PipeNet programs, including
-fixed-source SUMMA. Pipeline/accumulator overlap remains unsupported. Existing
+fixed-source SUMMA. The current shared-grid backend also supports a static
+K pipeline with a verified full-reduction DST lifetime. Existing
 v1–v5 operations retain their original storage and scheduling contracts.
 
 ## Lowering and ownership
@@ -82,6 +83,7 @@ Device verifier. It derives typed `tt.compute_requirements` per compute function
 | --- | --- | --- | --- | --- |
 | BF16 | BF16 | BF16 | bits16_required | forbidden |
 | BF16 | FP32 | BF16 | bits32_required | required |
+| BF16 | FP32 | FP32 | bits32_required | required |
 | FP32 | FP32 | FP32 | bits32_required | required |
 
 The final verifier resolves each local ID in the current Core, then independently
@@ -105,6 +107,14 @@ TT-Lang production bindings. It constructs and verifies typed MLIR operations
 and returns an in-memory `TenstorrentTTLModuleNode` that owns the MLIR context
 and Module. `inspect_source()` is a debug view; normal compilation does not
 serialize and parse the Module.
+
+For a shared GEMM with `clear_accum=False`, TT-Lang folds the addition of
+the previous output into a preload of the matmul destination registers.
+When C uses `bfp_bf8` or `bfp_bf4` storage, the emitter first unpacks C
+into a private circular buffer holding one logical BF16 block. This keeps
+the in-place type conversion separate from the preload so that the copy
+and the matmul use the same DST slots. A 32×32 block needs 2 KiB of BF16
+payload. Overwrites and ordinary BF16 updates skip this temporary.
 
 With `tt.gemm_accumulation="dst"`, program formation retains the selected
 strategy on the Device module. The strategy contributes to the serialized
@@ -133,19 +143,59 @@ After affine lowering and before EmitC, the adapter verifies the compute functio
 destination width, acquisition, both K loop bounds and strides, matmul
 operands, final pack coverage, release and publication. Unit-trip loops can
 fold away. Any unexpected operation, including an intermediate pack, reload,
-clear or Packer L1 reconfiguration, fails verification. An explicit `"dst"`
-request always uses this verification path. A failed check stops compilation.
+clear or Packer L1 reconfiguration, fails verification inside the reduction.
 
-With `"default"`, initial TTL generation accepts `matmul_full_fp32=required`
-only on Wormhole B0 with one fragment accumulator and FP32 inputs,
-accumulation and output. It records the full local K tile count in
-`full_fp32_k_tiles`. Before affine lowering the adapter checks that the
-TTKernel module contains exactly one `ttkernel.matmul_block` whose constant
-K operand equals that count. It also checks the resolved 32-bit DST setting.
-Multiple K updates can reach initial TTL and fail the adapter check. For
-example, four stages of two K tiles require a single block matmul covering
-eight tiles under `"default"`. The explicit DST verifier instead checks the
-four iterations and the two tiles per iteration.
+A default-policy FP32 pipeline can select this same lowering after the
+verifier checks its entire TRISC reduction and the input pipeline contracts.
+Selection leaves the original Device module and data movement policy intact.
+
+If a uniform streaming reduction exceeds four FP32 or eight BF16 slots,
+the default policy reserves a single buffer in L1 across K. It can use
+the output CB when its format matches the accumulator. FP32 accumulation
+with BF16 output uses a one-block private FP32 CB and a final conversion.
+`VerifyStreamingGemm` counts that private block in the per-core
+`tt.l1_capacity_bytes` check. The serialized Device storage groups stay
+unchanged. Explicit `"dst"` still requires the entire accumulator to fit.
+
+The [L1 boundary tests](../../testing/python/tenstorrent/codegen/test_streaming_l1_budget.py)
+check the maximum per-core payload against the physical CB list in the
+compiled package. They use the pinned TT-Lang offline default of 1432 KiB
+when the module has no system descriptor. These programs allocate no
+synchronized-reset scratch or PipeNet scratch. For example, a 12×16 tile
+output and 5-tile K panel with single-buffered BF16 inputs use 140 input
+tiles, 192 BF16 output tiles and 192 FP32 partials. The total is
+`(140 + 192) × 2048 + 192 × 4096 = 1466368` bytes. A one-byte reduction
+of either budget must fail. The tests also cover two 2×2 SUMMA schedules
+and increased input FIFO depth on a 2×2 grid. Physical placement and
+available L1 on a running device still require device measurements.
+
+The pinned compiler lowers `ttl.store` with `accumulate` to Packer L1.
+Mixed BF16 inputs and FP32 accumulation use explicit subblocks inside
+`ttl.l1_acc_loop`. Widening the panels would create other packs in the
+same loop while L1 accumulation is enabled. The TTKernel checker evaluates
+the subblock indices for one stage and verifies K coverage and a unique
+absolute pack per output tile. The packer starts disabled, enables after
+the first complete stage and resets after publication. The final BF16
+conversion reads each FP32 tile once with accumulation disabled.
+
+For a straight-line TRISC body, `analyze_block_gemms` resolves local value
+versions and accumulator IDs from the family columns. A product must start
+at zero and cover every K tile with a single pair of input blocks.
+The emitter creates one DST section per subblock of up to four FP32
+output tiles. It packs directly to a one-block FP32 CB before resuming the
+epilogue or collective. A result ordinal on `ttl.bind_cb` survives
+renumbering of compiler-allocated DFBs.
+
+The final TTKernel check visits guarded per-Core bodies, validates live
+input panels and physical result bindings, and matches each complete
+transaction. A preceding row reduction may temporarily enable Packer L1
+accumulation. Every path to a GEMM must have it disabled.
+
+When no verified GEMM plan matches, Wormhole B0 can verify a single fragment with
+FP32 inputs, accumulation and output. The adapter records the local K tile
+count in `full_fp32_k_tiles` and requires exactly one static
+`ttkernel.matmul_block` with that K operand and 32-bit DST. Split K updates
+that reach this path fail the check before EmitC conversion.
 
 See [frontend usage and limits](../developer_guide/tenstorrent_frontend.md#dst-resident-gemm).
 

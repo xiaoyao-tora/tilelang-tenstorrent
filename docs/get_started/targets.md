@@ -17,7 +17,7 @@ dictionary when you need options such as GPU architecture or CPU model. The most
 | `cutedsl` | NVIDIA CUTLASS/CuTe DSL backend. Requires `nvidia-cutlass-dsl`. |
 | `hip` | AMD GPUs via ROCm. Use a config dict for options such as `{"kind": "hip", "mcpu": "gfx90a"}`. |
 | `metal` | Apple Silicon GPUs (arm64 Macs). |
-| `tenstorrent` | Tenstorrent devices. Requires `wormhole_b0` or `blackhole`; lowers to verified shared-grid Device IR, emits an in-memory initial TTL Module, compiles it with the pinned TT-Lang pipeline, and executes the resulting `CompiledTTNNKernel` through the `ttnn` JIT adapter. Full-K FP32 accumulation requires a verified `tt.gemm_accumulation="dst"` schedule or, on Wormhole B0, a single all-FP32 fragment with one full-K block matmul in 32-bit DST. Dynamic family-row CB selection remains unsupported. |
+| `tenstorrent` | Tenstorrent devices. Requires `wormhole_b0` or `blackhole`; lowers to verified shared-grid Device IR, emits an in-memory initial TTL Module, compiles it with the pinned TT-Lang pipeline, and executes the resulting `CompiledTTNNKernel` through the `ttnn` JIT adapter. Collective loads, receives and gather copies can select static CBs using Core coordinates. Full-K FP32 accumulation uses verified DST schedules for explicit serial reductions, eligible pipelines and complete single-update GEMMs. |
 | `llvm` | CPU execution. Use a config dict for options such as `{"kind": "llvm", "mtriple": "x86_64-linux-gnu"}`. |
 | `webgpu` | Browser / WebGPU runtimes. |
 | `c` | Emit plain C source for inspection or custom toolchains. |
@@ -69,11 +69,13 @@ fragment values, mixed shared/fragment elementwise computation, old/new versions
 GEMM epilogues and exact-dtype materialization. TTL mapping covers a restricted
 subset. For a complete serial reduction with one GEMM per stage, set
 `tt.gemm_accumulation` to `"dst"` to keep the accumulator in DST across K.
+The default policy also recognizes eligible static K pipelines and
+single-update FP32 GEMMs followed by epilogues or collective operations.
 See [DST-resident GEMM](../developer_guide/tenstorrent_frontend.md#dst-resident-gemm)
 for tile limits, precision guarantees and usage.
 
-The [TTNN hardware tests](../../testing/python/tenstorrent/hardware/README.md)
-passed on Wormhole B0, including 110 DST cases. Blackhole silicon validation
+The [TTNN hardware records](../../testing/python/tenstorrent/hardware/README.md)
+document the Wormhole B0 runs, including 110 DST cases. Blackhole silicon validation
 is pending.
 
 Tenstorrent's language facade exposes inter-Core communication topology under `T.comm`:

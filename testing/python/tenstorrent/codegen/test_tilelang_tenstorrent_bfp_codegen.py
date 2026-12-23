@@ -7,6 +7,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from tilelang import tvm
+from tvm import tirx
 from tvm.target import Target
 
 from tilelang.tenstorrent import codegen, lower_tenstorrent_ir
@@ -148,23 +149,25 @@ def test_bfp_compute_uses_logical_result_before_publication(storage_format, kind
             function = bindings.func.FuncOp("compute", ([bindings.ir.Type.parse(BF16_BLOCK), converter.circular_buffer_type(group)], []))
             block = function.add_entry_block()
             with bindings.ir.InsertionPoint(block):
-                emitter = SimpleNamespace(
-                    bindings=bindings,
-                    context=context,
-                    type_converter=converter,
-                    groups={0: group},
-                    dfb_id=lambda operand: operand,
-                    value_for_dfb_operand=lambda operand: block.arguments[0],
-                    _annotation_string=lambda call, name: call.annotations[name],
-                    reserved={0: bindings.ttl.cb_reserve(physical_type, block.arguments[1])},
-                    cbs={0: block.arguments[1]},
-                    assembled={},
-                )
-                emitter.store_and_publish = lambda output, value: TTLFunctionEmitter.store_and_publish(emitter, output, value)
-                annotations = {"tt.compute_kind": "transpose" if kind == "transpose" else "reduce"}
+                # Start at the compute boundary with an already unpacked BF16 input.
+                emitter = TTLFunctionEmitter.__new__(TTLFunctionEmitter)
+                emitter.bindings = bindings
+                emitter.context = context
+                emitter.type_converter = converter
+                emitter.groups = {0: group, 1: SimpleNamespace(tile_shape=(32, 32), element_dtype="bfloat16", storage_format="")}
+                emitter.reader_padding = {}
+                emitter.dfb_id = lambda operand: operand
+                emitter.value_for_dfb_operand = lambda operand: block.arguments[0]
+                emitter.reserved = {0: bindings.ttl.cb_reserve(physical_type, block.arguments[1])}
+                emitter.cbs = {0: block.arguments[1]}
+                emitter.assembled = {}
+                annotations = {
+                    "tt.compute_kind": tirx.StringImm("transpose" if kind == "transpose" else "reduce"),
+                    "tt.input_shapes": [(64, 64)],
+                }
                 if kind != "transpose":
-                    annotations.update({"tt.reduce_kind": kind, "tt.reduce_axis": 0})
-                TTLFunctionEmitter.emit_dfb_compute(emitter, SimpleNamespace(args=[0, 1], annotations=annotations))
+                    annotations.update({"tt.reduce_kind": tirx.StringImm(kind), "tt.reduce_axis": 0})
+                emitter.emit_dfb_compute(SimpleNamespace(args=[0, 1], annotations=annotations))
                 bindings.func.ReturnOp([])
         assert module.operation.verify()
         operations = list(block.operations)

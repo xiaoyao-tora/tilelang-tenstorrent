@@ -105,8 +105,7 @@ inline bool IsSupportedDeviceIntegerComputeNode(const PrimExpr &expr) {
       return false;
     const std::string &name = operation->name;
     return name == "tl.tt.dfb_operand" ||
-           name == "tl.tt.compute_value_operand" ||
-           name == "tl.tt.dfb_load" ||
+           name == "tl.tt.compute_value_operand" || name == "tl.tt.dfb_load" ||
            name == "tl.tt.compute_value_load" ||
            name.find("compute_broadcast") != std::string::npos;
   }
@@ -117,7 +116,14 @@ inline bool IsSupportedComputeUnary(const std::string &name) {
   return name == "tirx.exp" || name == "tirx.log" || name == "tirx.sqrt" ||
          name == "tirx.tanh" || name == "tirx.rsqrt" || name == "tirx.floor" ||
          name == "tirx.ceil" || name == "tirx.exp2" || name == "tirx.log2" ||
-         name == "tirx.sin" || name == "tirx.cos" || name == "tirx.fabs";
+         name == "tirx.sin" || name == "tirx.cos" || name == "tirx.fabs" ||
+         name == "tirx.sigmoid" || name == "tirx.tan" || name == "tirx.asin" ||
+         name == "tirx.acos" || name == "tirx.atan" || name == "tirx.trunc" ||
+         name == "tl.tt.neg" || name == "tl.tt.relu" || name == "tl.tt.recip" ||
+         name == "tl.tt.sign" || name == "tl.tt.gelu" || name == "tl.tt.silu" ||
+         name == "tl.tt.hardsigmoid" || name == "tl.tt.expm1" ||
+         name == "tl.tt.square" || name == "tl.tt.softsign" ||
+         name == "tl.tt.signbit" || name == "tl.tt.frac";
 }
 
 } // namespace tvm::tl::tenstorrent

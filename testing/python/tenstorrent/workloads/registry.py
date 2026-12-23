@@ -34,11 +34,15 @@ from testing.python.tenstorrent.workloads.rms_norm import make_rms_norm
 from testing.python.tenstorrent.workloads.rotary_qk import make_rotary_qk
 from testing.python.tenstorrent.workloads.silu_linear import make_silu_linear
 from testing.python.tenstorrent.workloads.softmax import make_softmax
-from testing.python.tenstorrent.workloads.spec import WORKLOAD_STAGES, WorkloadCase
+from testing.python.tenstorrent.workloads.spec import BASE_REQUIRED_STAGES, WORKLOAD_STAGES, WorkloadCase
 from testing.python.tenstorrent.workloads.tensor_parallel_linear import (
     make_tensor_parallel_linear,
 )
 from testing.python.tenstorrent.workloads.transpose_copy import make_transpose_copy
+
+
+_TTL_STAGES = BASE_REQUIRED_STAGES | {"ttl"}
+_JIT_STAGES = _TTL_STAGES | {"jit"}
 
 
 def _case(
@@ -47,12 +51,35 @@ def _case(
     *,
     tags,
     parameters=(),
+    required_stages=BASE_REQUIRED_STAGES,
 ):
     return WorkloadCase(
         id=workload_id,
         factory=factory,
         tags=frozenset(tags),
         parameters=tuple(parameters),
+        required_stages=required_stages,
+    )
+
+
+def _attention(workload_id, *, head_dim, accum_dtype):
+    return _case(
+        workload_id,
+        make_flash_attention,
+        tags={"attention", "broadcast", "gemm", "multicore", "reduction"},
+        required_stages=_JIT_STAGES,
+        parameters=(
+            ("batch", 1),
+            ("heads", 1),
+            ("seq_q", 64),
+            ("seq_kv", 64),
+            ("head_dim", head_dim),
+            ("core_q", 2),
+            ("core_bh", 1),
+            ("block_q", 32),
+            ("block_kv", 32),
+            ("accum_dtype", accum_dtype),
+        ),
     )
 
 
@@ -61,103 +88,105 @@ ALL_WORKLOADS = (
         "broadcast_elementwise.default",
         make_broadcast_elementwise,
         tags={"broadcast", "elementwise"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "deep_unary_chain.default",
         make_deep_unary_chain,
         tags={"elementwise", "sfpu", "stress"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "elementwise_add.multicore",
         make_elementwise_add,
         tags={"elementwise", "multicore"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "elementwise_broadcast_reduce.default",
         make_elementwise_broadcast_reduce,
         tags={"broadcast", "elementwise", "reduction"},
+        required_stages=_JIT_STAGES,
     ),
-    _case(
-        "flash_attention.multicore",
-        make_flash_attention,
-        tags={"attention", "broadcast", "gemm", "multicore", "reduction"},
-        parameters=(
-            ("batch", 1),
-            ("heads", 1),
-            ("seq_q", 64),
-            ("seq_kv", 64),
-            ("head_dim", 32),
-            ("core_q", 2),
-            ("core_bh", 1),
-            ("block_q", 32),
-            ("block_kv", 32),
-            ("accum_dtype", "bfloat16"),
-        ),
-    ),
+    _attention("flash_attention.multicore", head_dim=32, accum_dtype="bfloat16"),
+    _attention("flash_attention.mixed", head_dim=64, accum_dtype="float32"),
     _case(
         "fused_elementwise_pipeline.default",
         make_fused_elementwise_pipeline,
         tags={"elementwise", "pipeline", "sfpu"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "layer_norm.multicore",
         make_layer_norm,
         tags={"broadcast", "multicore", "normalization", "reduction"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "matmul_bias.default",
         make_matmul_bias,
         tags={"elementwise", "gemm"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "matmul_k_accumulation.default",
         make_matmul_k_accumulation,
         tags={"accumulator", "gemm", "pipeline"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "max_min_fusion.default",
         make_max_min_fusion,
         tags={"elementwise", "sfpu"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "norm_mlp_residual.default",
         make_norm_mlp_residual,
         tags={"gemm", "normalization", "reduction", "transformer"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "norm_qkv_projection.default",
         make_norm_qkv_projection,
         tags={"gemm", "normalization", "reduction", "transformer"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "projection_residual.default",
         make_projection_residual,
         tags={"elementwise", "gemm", "transformer"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "rms_norm.default",
         make_rms_norm,
         tags={"normalization", "reduction", "sfpu"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "rotary_qk.default",
         make_rotary_qk,
         tags={"elementwise", "transformer"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "silu_linear.default",
         make_silu_linear,
         tags={"elementwise", "gemm", "sfpu"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "softmax.default",
         make_softmax,
         tags={"reduction", "sfpu"},
+        required_stages=_JIT_STAGES,
     ),
     _case(
         "summa.multicore",
         make_summa,
         tags={"broadcast", "gemm", "multicore"},
+        required_stages=_JIT_STAGES,
         parameters=(
             ("core_m", 2),
             ("core_n", 2),
@@ -172,18 +201,21 @@ ALL_WORKLOADS = (
         "tensor_parallel_linear.all_gather",
         make_tensor_parallel_linear,
         tags={"collective", "gemm", "multicore"},
-        parameters=(("mode", "all_gather"),),
+        required_stages=_JIT_STAGES,
+        parameters=(("mode", "all_gather"), ("full_k_gather", True)),
     ),
     _case(
         "tensor_parallel_linear.all_reduce",
         make_tensor_parallel_linear,
         tags={"collective", "gemm", "multicore", "reduction"},
+        required_stages=_JIT_STAGES,
         parameters=(("mode", "all_reduce"),),
     ),
     _case(
         "transpose_copy.non_square",
         make_transpose_copy,
         tags={"data_movement", "elementwise", "transpose"},
+        required_stages=_JIT_STAGES,
     ),
 )
 

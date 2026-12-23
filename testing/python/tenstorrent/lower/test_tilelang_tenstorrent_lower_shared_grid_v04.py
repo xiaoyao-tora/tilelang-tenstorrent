@@ -15,8 +15,13 @@ from tvm import arith, ir, tirx
 TARGET = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
 
 
-def lower(program):
-    mod = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+@pytest.fixture(params=["wormhole_b0", "blackhole"])
+def grid_target(request):
+    return tvm.target.Target({"kind": "tenstorrent", "arch": request.param})
+
+
+def lower(program, target=TARGET):
+    mod = lower_tenstorrent_ir(tvm.IRModule({"main": program}), target)
     assert str(mod.attrs["tt.ir_stage"]) == "device"
     assert "tt.device_ir_version" not in mod.attrs
     assert len(mod.functions) == 3
@@ -926,56 +931,69 @@ def _structured_loop_names(mod):
     return names
 
 
+def _dfb_operands(function):
+    # Follow the kinded stream refs in the current ABI. A record's index can
+    # depend on the Core even when its DFB operand is a static prologue alias.
+    aliases = {}
+
+    def collect_alias(node):
+        if isinstance(node, tirx.Bind) and isinstance(node.value, tirx.Call):
+            aliases[node.var] = node.value
+
+    tirx.stmt_functor.post_order_visit(function.body, collect_alias)
+    for call in calls(function.body):
+        for operand in call.args:
+            ref = aliases.get(operand) if isinstance(operand, tirx.Var) else operand
+            if isinstance(ref, tirx.Call) and ref.op.name == "tl.tt.dfb_stream_ref":
+                (identifier,) = ref.args
+                yield call, identifier
+
+
 def _dynamic_dfb_operands(mod):
-    found = []
     analyzer = arith.Analyzer()
-    positions = {
-        "tl.tt.dfb_reserve": (0,),
-        "tl.tt.dfb_wait": (0,),
-        "tl.tt.dfb_copy_wait": (0,),
-        "tl.tt.dfb_release": (0,),
-        "tl.tt.dfb_pipe_send": (1,),
-        "tl.tt.dfb_pipe_recv": (1,),
-        "tl.tt.dfb_pipe_wait": (1,),
-        "tl.tt.dfb_pipe_send_record": (2,),
-        "tl.tt.dfb_pipe_recv_record": (2,),
-        "tl.tt.dfb_pipe_wait_record": (2,),
-        "tl.tt.tensor_to_dfb_nd": (1,),
-        "tl.tt.dfb_to_tensor_nd": (0,),
-        "tl.tt.gemm_update": (0, 1),
-        "tl.tt.accumulator_materialize": (1,),
-        "tl.tt.compute_value_store": (1,),
-        "tl.tt.compute_value_gemm": (1, 2),
-    }
+    return [
+        (call.op.name, identifier)
+        for function in mod.functions.values()
+        for call, identifier in _dfb_operands(function)
+        if not isinstance(analyzer.simplify(identifier), tirx.IntImm)
+    ]
 
+
+def test_dynamic_dfb_operands_distinguish_stream_selection_from_record_selection(grid_target):
+    # On this two-Core reduction the receive stream depends on core_x.
+    dynamic = _dynamic_dfb_operands(lower(all_reduce, grid_target))
+    pipe_ops = {name for name, _ in dynamic if name.startswith("tl.tt.dfb_pipe_")}
+    assert pipe_ops == {"tl.tt.dfb_pipe_recv_record", "tl.tt.dfb_pipe_wait_record"}
+
+
+def _assert_broadcast_streams(mod):
+    from tilelang.tenstorrent.ttl_codegen.resources import resolve_resource_operand, resource_alias_prologue
+
+    groups = mod.attrs["tt.dfb_storage_groups"]
+    payloads = {(int(row.pipe_net_id), int(row.payload_dfb_id)) for row in expanded(mod).attrs["tt.transport_table"]}
+    sends, receives = set(), set()
     for function in mod.functions.values():
-        aliases = {}
-
-        def collect_alias(node, aliases=aliases):
-            if isinstance(node, tirx.Bind) and isinstance(node.value, tirx.Call) and node.value.op.name == "tl.tt.dfb_stream_ref":
-                aliases[node.var] = node.value.args[0]
-
-        tirx.stmt_functor.post_order_visit(function.body, collect_alias)
-
-        def visit(node, aliases=aliases):
-            if not isinstance(node, tirx.Call) or not hasattr(node.op, "name"):
-                return
-            operands = positions.get(node.op.name, ())
-            if node.op.name == "tl.tt.dfb_compute":
-                operands = range(len(node.args))
-            elif node.op.name == "tl.tt.compute_value":
-                operands = range(1, len(node.args))
-            for index in operands:
-                operand = node.args[index]
-                if isinstance(operand, tirx.Var) and operand in aliases:
-                    operand = aliases[operand]
-                elif isinstance(operand, tirx.Call) and operand.op.name == "tl.tt.dfb_stream_ref":
-                    operand = operand.args[0]
-                if not isinstance(analyzer.simplify(operand), tirx.IntImm):
-                    found.append((node.op.name, node.args[index]))
-
-        tirx.stmt_functor.post_order_visit(function.body, visit)
-    return found
+        slot = str(function.attrs["tt.kernel_slot"])
+        aliases = resource_alias_prologue(function)
+        for call, identifier in _dfb_operands(function):
+            if call.op.name not in ("tl.tt.dfb_pipe_send_record", "tl.tt.dfb_pipe_recv_record"):
+                continue
+            record, _ = call.args
+            assert record.op.name == "tl.tt.pipe_record_ref"
+            pipe = resolve_resource_operand(record.args[0], aliases, "tl.tt.pipe_net_ref").identifier
+            group = groups[int(identifier)]
+            if call.op.name == "tl.tt.dfb_pipe_send_record":
+                assert slot == group.producer_slot == group.consumer_slot == "brisc"
+                sends.add((pipe, int(identifier)))
+            else:
+                assert slot == group.producer_slot == "ncrisc"
+                assert group.consumer_slot == "trisc"
+                receives.add((pipe, int(identifier)))
+    assert sends == payloads
+    assert {pipe for pipe, _ in receives} == {pipe for pipe, _ in sends}
+    send_ids = {stream for _, stream in sends}
+    assert len(send_ids) == len({stream for _, stream in receives}) == len(payloads)
+    return send_ids
 
 
 def _column_values(column):
@@ -1419,11 +1437,7 @@ def test_current_codegen_enters_emitter_without_standalone_preflight(monkeypatch
     assert imported
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BRISC-owned transport buffers add per-core DFB generations, so the body no longer keeps one static DFB id per Core; see the slot-ownership change in PlanPipe",
-)
-def test_lower_preserves_parameterized_storage_group_selection_for_codegen():
+def test_lower_preserves_parameterized_storage_group_selection_for_codegen(grid_target):
     from examples.tenstorrent.summa import make_summa
     from tilelang.tenstorrent.ttl_codegen.resources import (
         resolve_current_function_groups,
@@ -1438,7 +1452,8 @@ def test_lower_preserves_parameterized_storage_group_selection_for_codegen():
             block_m=32,
             block_n=32,
             block_k=32,
-        )
+        ),
+        grid_target,
     )
     assert "tt.storage_group_statements_specialized" not in mod.attrs
     assert _structured_loop_names(mod)
@@ -1447,14 +1462,22 @@ def test_lower_preserves_parameterized_storage_group_selection_for_codegen():
     assert len(mod.attrs["tt.dfb_storage_groups"]) == len(expanded(mod).attrs["tt.dfb_table"])
     resolved = resolve_current_function_groups(mod)
     assert set(resolved) == set(map(str, mod.attrs["tt.kernel_order"]))
-    assert resolved["main_trisc"]
-    assert resolved["main_ncrisc"]
-    assert not resolved["main_brisc"]
+    payloads = _assert_broadcast_streams(mod)
+    assert len(payloads) == 2
+    assert set(resolved["main_brisc"]) == payloads
+    compute_and_io = set(range(len(mod.attrs["tt.dfb_storage_groups"]))) - payloads
+    assert set(resolved["main_trisc"]) == set(resolved["main_ncrisc"]) == compute_and_io
     restored = from_source(D.device_ir_to_tirx(mod))
     assert resolve_current_function_groups(restored) == resolved
-    with pytest.raises(NotImplementedError) as error:
-        codegen.prepare_ttl_codegen(mod, TARGET)
-    assert "DFB stream binding resolution failed" not in str(error.value)
+    # Preparation only checks the stage/target handoff. The emitter enforces
+    # the required full-K precision policy for this FP32 accumulation.
+    assert codegen.prepare_ttl_codegen(mod, grid_target).same_as(mod)
+    from tilelang.tenstorrent.ttl_codegen.artifact import build_module_metadata
+
+    plan = build_module_metadata(restored).dst_gemm
+    assert plan.fp32 and plan.stages == 4 and plan.slots == 1
+    assert {plan.lhs, plan.rhs, plan.output} == compute_and_io
+    assert "tt.gemm_accumulation" not in mod.attrs
 
 
 def test_core_predicate_must_match_its_typed_work_domain():
@@ -1472,56 +1495,67 @@ def test_core_predicate_must_match_its_typed_work_domain():
         transform.VerifyTenstorrentDeviceIR()(mod)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BRISC-owned transport buffers add per-core DFB generations, so the body no longer keeps one static DFB id per Core; see the slot-ownership change in PlanPipe",
-)
-def test_flash_attention_core_and_kv_repetition_remain_parameterized():
+def test_flash_attention_core_and_kv_repetition_remain_parameterized(grid_target):
     from examples.tenstorrent.flash_attn import make_flash_attention
 
-    modules = []
+    body_counts = []
+    sizes = []
     for seq_q, seq_kv, cores in ((64, 64, 2), (64, 96, 2), (128, 96, 4)):
-        modules.append(
-            lower(
-                make_flash_attention(
-                    batch=1,
-                    heads=1,
-                    seq_q=seq_q,
-                    seq_kv=seq_kv,
-                    head_dim=32,
-                    core_q=cores,
-                    core_bh=1,
-                    input_dtype="float32",
-                    accum_dtype="float32",
-                    output_dtype="float32",
-                )
-            )
+        mod = lower(
+            make_flash_attention(
+                batch=1,
+                heads=1,
+                seq_q=seq_q,
+                seq_kv=seq_kv,
+                head_dim=32,
+                core_q=cores,
+                core_bh=1,
+                input_dtype="float32",
+                accum_dtype="float32",
+                output_dtype="float32",
+            ),
+            grid_target,
         )
-
-    family_keys = (
-        "tt.accumulator_families",
-        "tt.compute_value_families",
-        "tt.transport_families",
-    )
-    assert [tuple(len(mod.attrs[key]) for key in family_keys) for mod in modules] == [
-        (2, 8, 1),
-        (2, 8, 1),
-        (2, 8, 1),
-    ]
-    assert [len(mod.attrs["tt.dfb_storage_groups"]) for mod in modules] == [14, 14, 14]
-    for mod in modules:
+        assert len(mod.attrs["tt.accumulator_families"]) == 2
+        assert len(mod.attrs["tt.compute_value_families"]) == 8
         assert "tt.storage_group_statements_specialized" not in mod.attrs
         assert not _dynamic_dfb_operands(mod)
         _assert_logical_streams(mod)
-        trisc = next(function for function in mod.functions.values() if str(function.attrs["tt.kernel_slot"]) == "trisc")
-        counts = _body_counts(trisc)
-        assert counts["if"] == 0
-        assert counts["block"] == 1
-        assert counts["for"] >= 1
 
-    sizes = [len(tvm.ir.save_json(mod)) for mod in modules]
-    assert sizes[1] < 3 * sizes[0] // 2
-    assert sizes[2] < 3 * sizes[1] // 2
+        # K and V each have a separate BRISC payload and multicast all KV
+        # tiles to the entire query group, including the sending Core.
+        families = mod.attrs["tt.transport_families"]
+        assert len(families) == 2
+        assert {str(f.prototype.payload_source_name) for f in families} == {"k_compute_shared", "v_compute_shared"}
+        records = resolve_transport_records(mod)
+        assert set(records) == {0, 1}
+        for family in families:
+            assert tuple(map(int, family.prototype.occurrence_extents)) == (1, 1, seq_kv // 32)
+            (record,) = records[int(family.prototype.pipe_net_id)]
+            assert record.contract == "collective"
+            assert record.source == record.destination_begin == (0, 0)
+            assert record.destination_end == (cores, 1)
+        payloads = _assert_broadcast_streams(mod)
+        assert len(mod.attrs["tt.dfb_storage_groups"]) == 14 + len(payloads)
+
+        counts = {}
+        for function in mod.functions.values():
+            kv_loops = []
+
+            def collect_kv(node, kv_loops=kv_loops):
+                if isinstance(node, tirx.For) and node.loop_var.name == "kv_tile":
+                    kv_loops.append(int(node.extent))
+
+            tirx.stmt_functor.post_order_visit(function.body, collect_kv)
+            assert kv_loops == [seq_kv // 32]
+            counts[str(function.attrs["tt.kernel_slot"])] = _body_counts(function)
+        assert counts["trisc"]["if"] == 0
+        assert counts["trisc"]["block"] == 1
+        body_counts.append(counts)
+        sizes.append(len(ir.save_json(mod)))
+
+    assert all(counts == body_counts[0] for counts in body_counts)
+    assert max(sizes) < 3 * min(sizes) // 2
 
 
 def test_stateful_loop_preserves_the_source_iteration_domain():

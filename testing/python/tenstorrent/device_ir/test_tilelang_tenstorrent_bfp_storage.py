@@ -15,12 +15,8 @@ from testing.python.tenstorrent.semantics.test_tilelang_tenstorrent_phase4_seman
 @T.prim_func
 def program(A: T.Tensor((64, 64), "bfloat16"), C: T.Tensor((64, 64), "bfloat16")):
     with T.Kernel(1, 1, threads=1):
-        a = T.alloc_shared(
-            (64, 64), "bfloat16", annotations={"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
-        )
-        c = T.alloc_shared(
-            (64, 64), "bfloat16", annotations={"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
-        )
+        a = T.alloc_shared((64, 64), "bfloat16", annotations={"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2})
+        c = T.alloc_shared((64, 64), "bfloat16", annotations={"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2})
         T.copy(A, a)
         for i, j in T.Tiles(c):
             c[i, j] = a[i, j] + a[i, j]
@@ -29,11 +25,7 @@ def program(A: T.Tensor((64, 64), "bfloat16"), C: T.Tensor((64, 64), "bfloat16")
 
 def replace(descriptor, **changes):
     cls = type(descriptor)
-    fields = {
-        name: getattr(descriptor, name)
-        for name in inspect.signature(cls.__init__).parameters
-        if name != "self"
-    }
+    fields = {name: getattr(descriptor, name) for name in inspect.signature(cls.__init__).parameters if name != "self"}
     return cls(**(fields | changes))
 
 
@@ -65,7 +57,8 @@ def test_exact_physical_capacity(format, tile_bytes):
     [
         ({"storage_format": "bfp_bad"}, "unsupported storage_format"),
         ({"dtype": "float32"}, "requires logical bfloat16"),
-        ({"tile_shape": [16, 32]}, "requires a 32x32 tile"),
+        ({"tile_shape": [16, 32]}, "tile-grid metadata"),
+        ({"tile_shape": [12, 32]}, "unsupported BFP physical tile shape"),
     ],
 )
 def test_invalid_tensor_format(changes, match):
@@ -119,9 +112,7 @@ def test_complete_storage_backing_capacity(format, tile_bytes):
     backing = D.TensorStorageBacking(int(tensor.global_arg_index), 0, size)
     groups[0] = replace(group, storage_backing=backing)
     transform.VerifyTenstorrentDeviceIR()(mod.with_attr("tt.dfb_storage_groups", groups))
-    groups[0] = replace(
-        group, storage_backing=D.TensorStorageBacking(int(tensor.global_arg_index), 0, size + 1)
-    )
+    groups[0] = replace(group, storage_backing=D.TensorStorageBacking(int(tensor.global_arg_index), 0, size + 1))
     rejected(mod.with_attr("tt.dfb_storage_groups", groups), "must equal the complete DFB capacity")
     groups[0] = replace(group, storage_backing=backing)
     tensors = list(mod.attrs["tt.tensor_table"])

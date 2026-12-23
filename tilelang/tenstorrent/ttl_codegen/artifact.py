@@ -13,7 +13,8 @@ from typing import Any
 
 from tilelang import tvm
 
-from ..contracts import PrecisionPolicy, TTLANG_REFERENCE_COMMIT
+from ..contracts import PrecisionPolicy, TTLANG_REFERENCE_COMMIT, validate_matmul_precision
+from .block_gemm import BlockGemms, analyze_block_gemms
 from .dst import DstGemm, analyze_dst_gemm
 
 
@@ -40,22 +41,14 @@ class TTLModuleMetadata:
     dependency_revisions: tuple[tuple[str, str], ...]
     source_map_summary: tuple[tuple[str, str, int, int], ...]
     build_digest: str
-    dst_gemm: DstGemm | None = None
+    dst_gemm: DstGemm | BlockGemms | None = None
     full_fp32_k_tiles: int | None = None
 
     def validate_precision_policy(self) -> None:
         """Reject unprovable hard requirements before loading TT-Lang."""
-        if self.dst_gemm is not None:
-            if self.full_fp32_k_tiles is not None:
-                raise ValueError("Explicit DST GEMM and ordinary full-K matmul plans are mutually exclusive")
-            return
-        if self.target_arch == "wormhole_b0" and self.full_fp32_k_tiles is not None:
-            return
-        if any(policy.matmul_full_fp32 == "required" for policy in self.precision_policy):
-            raise NotImplementedError(
-                "matmul_full_fp32=required needs a TT-Lang hard-require API and "
-                "resolved-schedule query; the current boolean is only a preference"
-            )
+        validate_matmul_precision(
+            self.precision_policy, self.dst_gemm, target_arch=self.target_arch, full_fp32_k_tiles=self.full_fp32_k_tiles
+        )
 
 
 def _static_int(value: Any, name: str) -> int:
@@ -86,7 +79,7 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
     )
     precision = []
     source_map = []
-    dst_gemm = analyze_dst_gemm(device_mod)
+    dst_gemm = analyze_dst_gemm(device_mod) or analyze_block_gemms(device_mod)
     full_fp32_k_tiles = None
     for function in device_mod.functions.values():
         span = function.span
@@ -144,26 +137,11 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
 def _codegen_build_digest() -> str:
     directory = Path(__file__).resolve().parent
     digest = hashlib.sha256()
-    for name in ("contracts.py", "ttlang_adapter.py", "ttkernel_passes.py"):
-        digest.update(name.encode())
-        digest.update((directory.parent / name).read_bytes())
-    for name in (
-        "artifact.py",
-        "attributes.py",
-        "bindings.py",
-        "dst.py",
-        "verify_dst.py",
-        "expression.py",
-        "function.py",
-        "module.py",
-        "records.py",
-        "resources.py",
-        "scalar.py",
-        "stmt.py",
-        "types.py",
-    ):
-        path = directory / name
-        digest.update(name.encode())
+    # Include new emitters automatically, as well as the Python Lower
+    # pipeline, compiler handoff and precision contracts outside this package.
+    files = [directory.parent / name for name in ("contracts.py", "pipeline.py", "ttlang_adapter.py", "ttkernel_passes.py")]
+    for path in [*files, *sorted(directory.glob("*.py"))]:
+        digest.update(path.relative_to(directory.parent).as_posix().encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -180,7 +158,7 @@ class TenstorrentTTLModuleNode:
         self.metadata = metadata
         self.bindings = bindings
         self._mutation_lock = threading.Lock()
-        self._compiled = False
+        self._consumed = False
 
     @property
     def context(self):
@@ -206,10 +184,12 @@ class TenstorrentTTLModuleNode:
         if not self._mutation_lock.acquire(blocking=False):
             raise RuntimeError("the same initial TTL Module cannot run concurrent TT-Lang pipelines")
         try:
-            if self._compiled:
+            if self._consumed:
                 raise RuntimeError("the initial TTL Module has already been consumed by TT-Lang")
+            # A failed pass can mutate the module before raising. Never
+            # expose a partially lowered module to a second pipeline.
+            self._consumed = True
             yield self._module
-            self._compiled = True
         finally:
             self._mutation_lock.release()
 

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from testing.python.tenstorrent.hardware.report import DeviceReport, observe, target_arch
+
 
 def _module_available(name: str) -> bool:
     try:
@@ -27,11 +29,14 @@ def _hardware_available() -> bool:
 _DEPENDENCIES_AVAILABLE = _module_available("ttl") and _module_available("ttnn")
 _HARDWARE_AVAILABLE = _hardware_available()
 _TEST_DIR = Path(__file__).resolve().parent
-_HARDWARE_TEST_DIRS = (_TEST_DIR / "hardware", _TEST_DIR / "e_to_e", _TEST_DIR / "e2e")
-collect_ignore = ["e_to_e/log"]
+_HARDWARE_TEST_DIRS = (_TEST_DIR / "hardware", _TEST_DIR / "e2e")
 
 
 def pytest_configure(config):
+    if path := os.environ.get("TILELANG_TT_HARDWARE_REPORT"):
+        if hasattr(config, "workerinput"):
+            raise pytest.UsageError("Run hardware acceptance reports without pytest-xdist workers")
+        config.pluginmanager.register(DeviceReport(path), "tt-device-report")
     config.addinivalue_line(
         "markers",
         "tenstorrent_hardware: executes a TileLang kernel on a Tenstorrent device",
@@ -59,31 +64,50 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture(scope="session")
-def ttnn_module():
+def ttnn_module(request):
     if os.environ.get("TTLANG_COMPILE_ONLY"):
         pytest.fail("hardware tests require TTLANG_COMPILE_ONLY to be unset")
     try:
         import ttnn
     except Exception as error:
         pytest.fail(f"failed to import TTNN in a hardware environment: {error}")
+    arch = _detected_arch(ttnn)
+    if report := request.config.pluginmanager.getplugin("tt-device-report"):
+        from tilelang.tenstorrent.ttlang_adapter import compiler_builds
+
+        report.data.update(arch=arch, builds=compiler_builds())
     return ttnn
+
+
+def _detected_arch(ttnn):
+    simulator = bool(os.environ.get("TT_METAL_SIMULATOR"))
+    override = os.environ.get("TILELANG_TT_ARCH")
+    return target_arch(None if simulator and override else ttnn.get_arch_name(), override, simulator)
 
 
 @pytest.fixture(scope="session")
 def tt_arch(ttnn_module):
-    override = os.environ.get("TILELANG_TT_ARCH")
-    raw_arch = override or str(ttnn_module.get_arch_name())
-    normalized = raw_arch.lower()
-    if "wormhole" in normalized:
-        return "wormhole_b0"
-    if "blackhole" in normalized:
-        return "blackhole"
-    pytest.fail(f"unsupported Tenstorrent architecture: {raw_arch!r}")
+    return _detected_arch(ttnn_module)
+
+
+@pytest.fixture(autouse=True)
+def _observe_hardware(request):
+    if not request.config.pluginmanager.hasplugin("tt-device-report"):
+        yield
+        return
+    observations = []
+    request.node.user_properties.append(("measurements", observations))
+    with observe(observations):
+        yield
 
 
 @pytest.fixture(scope="session")
-def tt_device(ttnn_module):
+def tt_device(ttnn_module, tt_arch, request):
     from testing.python.tenstorrent.hardware.utils import open_device
 
     with open_device(ttnn_module) as device:
+        if not os.environ.get("TT_METAL_SIMULATOR"):
+            target_arch(device.arch(), tt_arch)
+        if report := request.config.pluginmanager.getplugin("tt-device-report"):
+            report.data["device_ids"] = list(map(int, device.get_device_ids()))
         yield device

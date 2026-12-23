@@ -25,7 +25,7 @@ class CapabilityStatus(str, Enum):
 # src/tenstorrent/transform/dtype_support.h.
 FLOAT_DTYPES = ("bfloat16", "float32")
 INTEGER_DTYPES = ("int32", "uint32", "uint16")
-STORAGE_DTYPES = FLOAT_DTYPES + INTEGER_DTYPES
+STORAGE_DTYPES = FLOAT_DTYPES + INTEGER_DTYPES + ("uint8",)
 # Integer tiles only survive TT-Lang lowering through add/sub/mul/broadcast, so
 # only storage-level and elementwise queries can be satisfied. Fill, typecast,
 # transpose, GEMM, reduction and communication stay float-only.
@@ -40,15 +40,10 @@ def _unsupported_dtype_reason(dtype):
     dtype = str(dtype)
     if dtype == "float16":
         return (
-            "Device Lower has no float16 route (BF16/FP32 or INT32/UINT32/UINT16 tiles only): "
+            "Device Lower has no float16 route (use BF16/FP32 for floating tiles): "
             "tt-metal defines no FLOAT16 tensor type (tensor_types.hpp:26-37)"
         )
-    if dtype in ("uint8", "int8"):
-        return (
-            "Device Lower has no uint8 route (BF16/FP32 or INT32/UINT32/UINT16 tiles only): "
-            "TT-Lang compute passthrough rejects uint8 (ComputeTarget.cpp:51-56)"
-        )
-    return "Device Lower storage supports scalar BF16/FP32 or INT32/UINT32/UINT16 tiles only"
+    return "Device Lower storage supports BF16, FP32, INT32, UINT32, UINT16 and movement-only UINT8"
 
 
 @dataclass(frozen=True)
@@ -72,6 +67,10 @@ def lower_capability(
     rank=2,
     shape_class="static_tile_aligned",
     tile_shape=(32, 32),
+    rhs_tile_shape=None,
+    output_tile_shape=None,
+    transpose_b=False,
+    reduction_axis=1,
     memory_layout="interleaved",
     sharded=False,
     compact=True,
@@ -94,14 +93,21 @@ def lower_capability(
     ``rank`` describes the local input (output for Fill); Tensor copies may
     additionally have leading extent-one slice axes, which remain in the Tensor
     ABI and do not contribute to this local rank. Reduction removes one axis,
-    except ``keepdims=True`` supports rank-2 row reductions into a ``[B, 1]``
-    fragment with physical tile padding.
-    ``static_tile_aligned`` assumes positive static extents, 32-divisible final
+    except ``keepdims=True`` retains a singleton dimension. Shared GEMM
+    accepts independent RHS and output tile shapes, defaulting to the LHS.
+    ``static_tile_aligned`` assumes positive static extents, tile-aligned final
     dimensions, and matching operation-specific shapes. Elementwise means the
     canonical arithmetic/unary expression subset accepted by legalization.
     Value kinds are ``shared``, ``fragment``, ``mixed`` (shared and fragment
     inputs), or ``accumulator``. GEMM accumulator queries use the last as the
     output kind and describe its final materialization with ``output_dtype``.
+
+    AllReduce preserves rank-2 BF16 or FP32 input shape and dtype. The root
+    starts from its own contribution and folds the remaining members in
+    x-fastest rank order. There is no separate accumulation dtype. The
+    numerical reference covers finite values with representable intermediate
+    results. Device rounding, NaN propagation and signed-zero tie breaking
+    are outside this Lower query.
 
     Supported queries still require frontend/dataflow/resource verification.
     ``legalizable`` denotes implemented control-flow normalization;
@@ -147,6 +153,10 @@ def lower_capability(
     for dtype in (input_dtype, output_dtype):
         if dtype not in STORAGE_DTYPES:
             return reject(_unsupported_dtype_reason(dtype))
+    if "uint8" in (input_dtype, output_dtype) and (
+        operation != "copy" or input_dtype != output_dtype or (input_value_kind, output_value_kind) != ("shared", "shared")
+    ):
+        return reject("UINT8 only supports data movement without compute")
     if is_integer_dtype(input_dtype) or is_integer_dtype(output_dtype):
         if operation not in INTEGER_OPERATIONS:
             return reject(
@@ -157,12 +167,54 @@ def lower_capability(
             return reject("Device Lower integer tiles cannot mix with floating-point dtypes")
         if input_dtype != output_dtype:
             return reject("Device Lower integer copy and elementwise require identical input and output dtypes")
-    if rank < 1 or tuple(tile_shape) != (32, 32):
-        return reject("Device Lower requires positive rank and 32x32 tiles")
+    if rank < 1:
+        return reject("Device Lower requires positive rank")
+    tile = tuple(tile_shape)
+    rhs = tile if rhs_tile_shape is None else tuple(rhs_tile_shape)
+    out = tile if output_tile_shape is None else tuple(output_tile_shape)
+    for pair in (tile, rhs, out):
+        if len(pair) != 2 or any(type(v) is not int for v in pair) or pair[0] not in (1, 2, 4, 8, 16, 32) or pair[1] not in (16, 32):
+            return reject("Unsupported Tenstorrent physical tile shape")
+    swapped = operation == "transpose" and out == tile[::-1]
+    if operation != "gemm" and (rhs != tile or (out != tile and not swapped)):
+        return reject("Different operand tiles require GEMM or a transpose with swapped tile dimensions")
+    if any(pair != (32, 32) for pair in (tile, rhs, out)):
+        if rank != 2 or (input_value_kind, output_value_kind) != ("shared", "shared"):
+            return reject("Non-32x32 physical tiles require rank-2 Tensor and shared buffers")
+        if operation == "transpose":
+            if tile[0] < 16:
+                return reject("Transpose requires tile dimensions of 16 or 32")
+        elif operation == "gemm":
+            m, k = tile
+            inner, n = reversed(rhs) if transpose_b else rhs
+            if not (
+                inner == k
+                and out == (m, n)
+                and ((k == 32 and (n == 32 or m == 16 or (not transpose_b and m == 32))) or (k == 16 and not transpose_b and m == n == 32))
+            ):
+                return reject("Unsupported GEMM physical tile combination")
+        elif operation == "reduce":
+            if reduction_kind == "min" or (tile[0] < 16 and (tile != (8, 32) or reduction_axis != 1)):
+                return reject("Subtile reduction requires supported axis and sum/max")
+        elif operation not in communication and operation not in ("copy", "elementwise", "fill", "typecast"):
+            return reject("This operation requires 32x32 physical tiles")
+        if tile[0] < 16 and tile[1] == 16 and (operation != "copy" or input_dtype != output_dtype):
+            return reject("Short 16-wide tiles support only pure data movement")
     if operation == "elementwise" and rank != 2:
         return reject("Tenstorrent elementwise requires a rank-2 T.Tiles domain")
-    if shape_class != "static_tile_aligned":
-        return reject("Device Lower requires positive static tile-aligned shapes; padding/masks are not implemented")
+    if shape_class == "static_tail":
+        if (
+            rank != 2
+            or operation not in ("copy", "elementwise", "reduce", "gemm")
+            or input_dtype not in FLOAT_DTYPES
+            or output_dtype not in FLOAT_DTYPES
+            or any(pair != (32, 32) for pair in (tile, rhs, out))
+            or (input_value_kind, output_value_kind) != ("shared", "shared")
+            or (operation == "reduce" and reduction_kind not in ("sum", "max"))
+        ):
+            return reject("Static tails require native rank-2 shared floating operations and 32x32 tiles")
+    elif shape_class != "static_tile_aligned":
+        return reject("Device Lower requires positive static tile-aligned shapes; use static_tail for supported padding/masks")
     if memory_layout != "interleaved" or sharded or not compact or aliased:
         return reject("Device Lower requires compact interleaved storage without sharding or cross-Buffer aliases")
     if materialization != "exact_dtype":
@@ -201,8 +253,10 @@ def lower_capability(
     if operation == "reduce":
         if rank < 2 or reduction_kind not in ("sum", "max", "min"):
             return reject("Reduction requires rank >= 2, sum/max/min, and reduction of exactly one axis")
-        if keepdims and (rank != 2 or output_value_kind != "fragment"):
-            return reject("Keepdims Reduction requires rank-2 input and a row fragment output")
+        if keepdims and rank != 2:
+            return reject("Keepdims Reduction requires rank-2 input")
+        if not 0 <= reduction_axis < rank:
+            return reject("Reduction axis out of range")
         if input_dtype != output_dtype and output_dtype != "float32":
             return reject("Reduction output must use input dtype or float32")
         expected_accumulation = "float32" if reduction_kind == "sum" else output_dtype
@@ -212,6 +266,8 @@ def lower_capability(
         return reject("Communication Lower requires multicore shared DFB payloads")
     if operation in communication and input_dtype != output_dtype:
         return reject("Communication Lower preserves the public payload dtype")
+    if operation in ("all_gather", "all_reduce") and rank != 2:
+        return reject("Collectives require rank-2 payloads")
     if operation == "all_reduce" and reduction_kind not in ("sum", "max", "min"):
         return reject("all_reduce supports sum/max/min")
     if control_flow not in ("straight_line", "static_loop", "static_branch", "pure_value_branch", "dynamic_loop", "dynamic_branch"):
@@ -307,12 +363,10 @@ def gemm_capability(
     )
     if not lower.device_lower:
         return GemmCapability(False, False, False, False, lower.reason)
-    if pipelined:
+    if pipelined or (multicore and str(accumulation_dtype) != "float32"):
         return GemmCapability(
-            True, False, False, False, "Pipelined accumulator Device Lower is implemented; TTL mapping is not implemented"
+            True, False, False, False, "Pipelined and multicore TTL mapping requires verification of the complete Device schedule"
         )
-    if multicore and str(accumulation_dtype) != "float32":
-        return GemmCapability(True, False, False, False, "Multicore accumulator TTL mapping is limited to FP32 fragment GEMM")
     if transpose_a:
         return GemmCapability(True, False, False, False, "TTL accumulator GEMM transpose_a mapping is not implemented")
     # The production TTL matmul builder directly supports transpose_rhs.

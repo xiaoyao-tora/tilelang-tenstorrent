@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-import importlib
+from dataclasses import asdict, is_dataclass
+from functools import lru_cache
 import hashlib
+import importlib
 import json
 from importlib import metadata as package_metadata
+from pathlib import Path
 
-from .contracts import PrecisionPolicy, destination_width_enabled
-from .ttkernel_passes import run_wormhole_passes
+from .contracts import PrecisionPolicy, destination_width_enabled, validate_matmul_precision
+from .ttkernel_passes import lower_repack_layouts, normalize_matmul_startup, run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
+from .ttl_codegen.dst import DstGemm
 from .ttl_codegen.verify_dst import bind_dst_gemm, verify_dst_gemm
 
 
@@ -33,13 +37,24 @@ def stable_program_hash(
     artifact: TenstorrentTTLModuleNode,
     *,
     compiler_options=None,
+    math_fidelity: str | None = None,
 ) -> int:
+    metadata = artifact.metadata
     payload = {
-        "contract": artifact.metadata.contract_digest,
-        "dependencies": artifact.metadata.dependency_revisions,
-        "compiler_options": repr(compiler_options),
-        "packages": {name: _package_version(name) for name in ("tt-lang", "ttnn")},
+        "contract": metadata.contract_digest,
+        "arch": metadata.target_arch,
+        "grid": metadata.launch_grid,
+        "tensors": [asdict(entry) for entry in metadata.tensor_abi],
+        "precision": metadata.precision_policy,
+        "codegen": metadata.build_digest,
+        "dependencies": metadata.dependency_revisions,
+        "compiler_options": {k: v for k, v in asdict(compiler_options).items() if not k.startswith("_")}
+        if is_dataclass(compiler_options)
+        else compiler_options,
+        "builds": compiler_builds(),
     }
+    if math_fidelity is not None:
+        payload["math_fidelity"] = math_fidelity
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     return int(digest[:16], 16)
 
@@ -51,6 +66,61 @@ def _package_version(name: str) -> str:
         return "source"
 
 
+@lru_cache(maxsize=16)
+def _binary_digest(path: Path, stamp: tuple[int, ...]) -> str:
+    # The stamp invalidates the local memoization only. Identical builds in
+    # different installation directories must have identical program hashes.
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def compiler_builds() -> dict:
+    """Identify both the Metal revision used by TT-Lang and the installed runtime."""
+    builds = {name: _package_version(name) for name in ("tt-lang", "ttnn")}
+    for package, patterns in (
+        ("ttl", ("_mlir_libs/libTTLangPythonCAPI.so",)),
+        ("ttnn", ("_ttnn*.so", "build/lib/libtt_metal.so")),
+    ):
+        spec = importlib.util.find_spec(package)
+        if spec is None or not spec.origin:
+            continue
+        if package == "ttl":
+            builds["ttl.build_info"] = importlib.import_module("ttl").build_info()
+        directory = Path(spec.origin).parent
+        for pattern in patterns:
+            for path in directory.glob(pattern):
+                stat = path.stat()
+                builds[path.name] = _binary_digest(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return builds
+
+
+class KernelSourceError(RuntimeError):
+    """An external TT-Metal kernel source is missing or has changed."""
+
+
+def _kernel_sources(compiled_kernel):
+    sources = []
+    for path, kind in compiled_kernel.kernel_paths:
+        try:
+            content = Path(path).read_bytes()
+        except OSError as exc:
+            raise KernelSourceError(f"Cannot read TT-Metal kernel source {path}") from exc
+        if not content:
+            raise KernelSourceError(f"Empty TT-Metal kernel source {path}")
+        sources.append((kind, hashlib.sha256(content).hexdigest()))
+    return tuple(sources)
+
+
+def verify_kernel_sources(compiled_kernel):
+    """Check the external C++ files before cache reuse or dispatch."""
+    expected = getattr(compiled_kernel, "_tilelang_source_digests", None)
+    if expected is not None and _kernel_sources(compiled_kernel) != expected:
+        raise KernelSourceError("TT-Metal kernel source digest mismatch. Recompile the kernel.")
+
+
 def _compile_prebuilt_module(
     ttl_api,
     module,
@@ -60,6 +130,7 @@ def _compile_prebuilt_module(
     target_arch,
     compiler_options,
     bindings,
+    math_fidelity=None,
     precision_policy=(),
     dst_gemm=None,
     full_fp32_k_tiles=None,
@@ -70,27 +141,17 @@ def _compile_prebuilt_module(
     module.operation.verify()
 
     precision_policy = tuple(PrecisionPolicy(*entry) for entry in precision_policy)
-    full_fp32_policies = {str(entry.matmul_full_fp32) for entry in precision_policy}
-    unknown_policies = full_fp32_policies - {"required", "forbidden", "allowed"}
-    if unknown_policies:
-        raise ValueError("invalid matmul_full_fp32 policy: " + ", ".join(sorted(unknown_policies)))
-    if {"required", "forbidden"}.issubset(full_fp32_policies):
-        raise ValueError("conflicting matmul_full_fp32 policies: required and forbidden")
+    validate_matmul_precision(precision_policy, dst_gemm, target_arch=target_arch, full_fp32_k_tiles=full_fp32_k_tiles)
+    full_fp32_policies = {entry.matmul_full_fp32 for entry in precision_policy}
     required = "required" in full_fp32_policies
     if dst_gemm is not None:
-        expected = PrecisionPolicy(
-            dst_gemm.symbol,
-            "bits32_required" if dst_gemm.fp32 else "bits16_required",
-            "required" if dst_gemm.fp32 else "forbidden",
-        )
-        if precision_policy != (expected,):
-            raise ValueError("DST GEMM requires a matching hard destination and full-K precision policy")
         matmul_full_fp32 = dst_gemm.fp32
     else:
-        if required and (full_fp32_k_tiles is None or target_arch != "wormhole_b0"):
-            raise NotImplementedError("matmul_full_fp32=required needs a TT-Lang hard-require API for this kernel")
         matmul_full_fp32 = "forbidden" not in full_fp32_policies and (required or compiler_options.matmul_full_fp32)
 
+    l1_gemm = isinstance(dst_gemm, DstGemm) and dst_gemm.use_l1
+    if l1_gemm and (not compiler_options.maximize_dst or not compiler_options.use_block_matmul or compiler_options.subblock_sync):
+        raise ValueError("Packer L1 GEMM requires maximize_dst, use_block_matmul and no subblock_sync")
     options = {
         "lower-to-emitc": False,
         "maximize-dst": compiler_options.maximize_dst,
@@ -100,7 +161,7 @@ def _compile_prebuilt_module(
         "combine-pack-tiles": compiler_options.combine_pack_tiles,
         "reduce-full-fp32": compiler_options.reduce_full_fp32,
         "matmul-full-fp32": matmul_full_fp32,
-        "strict-f32-acc": compiler_options.strict_f32_acc,
+        "strict-f32-acc": compiler_options.strict_f32_acc or (l1_gemm and dst_gemm.fp32),
         "compiler-dfbs": compiler_options.compiler_dfbs,
         "pipe-computed-addresses": compiler_options.pipe_computed_addresses,
         "pipe-capacity-sync": compiler_options.pipe_capacity_sync,
@@ -125,10 +186,12 @@ def _compile_prebuilt_module(
     # incorrectly. EmitC translation also accepts the unformed operations.
     lower = f"ttl-to-ttkernel-pipeline{{{option_string}}}"
     emit = "convert-ttkernel-to-emitc,canonicalize"
+    layout_key = "tilelang.repack_layouts"
+    repacks = int(module.operation.attributes[layout_key]) if layout_key in getattr(module.operation, "attributes", {}) else 0
     if dst_gemm is not None:
         # Split the expanded pass list at the last point where ttl.bind_cb
         # still exists. Let the pinned compiler resolve all pass options.
-        expanded = str(ttl_api.PassManager.parse(f"builtin.module({lower},lower-affine)", context=module.context))
+        expanded = str(ttl_api.PassManager.parse(f"builtin.module({lower})", context=module.context))
         passes = expanded.removeprefix("builtin.module(").removesuffix(")")
         boundary = passes.find(",convert-ttl-to-ttkernel{")
         if boundary < 0 or "ttl-finalize-dfb-indices" not in passes[:boundary]:
@@ -136,21 +199,37 @@ def _compile_prebuilt_module(
         run(passes[:boundary])
         bound_gemm = bind_dst_gemm(module, dst_gemm)
         run(passes[boundary + 1 :])
+    else:
+        run(lower)
+
+    if repacks:
+        lower_repack_layouts(module, bindings, repacks)
+        run("canonicalize")
+
+    # A verified DST region may feed a transpose or a narrowing conversion.
+    # Configure their physical CBs before lowering the affine loop structure.
+    if target_arch == "wormhole_b0":
+        run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles)
+
+    if dst_gemm is not None:
+        run("lower-affine")
         verify_dst_gemm(ttl_api, module, bound_gemm)
         run(emit)
-    elif target_arch == "wormhole_b0":
-        run(lower)
-        run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles if required else None)
-        run(f"lower-affine,{emit}")
     else:
-        run(f"{lower},lower-affine,{emit}")
+        run(f"lower-affine,{emit}")
 
-    compute_kernels = [name for name, thread_type in ttl_api.get_ttkernel_names(module) if thread_type == "compute"]
-    if required and not compute_kernels:
-        raise RuntimeError("Cannot verify required FP32 DST because TT-Lang emitted no compute kernel")
+    kernel_info = list(ttl_api.get_ttkernel_names(module))
+    compute_kernels = [name for name, thread_type in kernel_info if thread_type == "compute"]
+    for function in module.body.operations:
+        if function.attributes["sym_name"].value in compute_kernels:
+            normalize_matmul_startup(function, bindings.ir)
     for policy in precision_policy:
         destination_width = policy.destination_width
         expected_width = destination_width_enabled(destination_width)
+        # Transfer-only programs may lack a compute kernel. A hard precision
+        # constraint needs a resolved configuration for every compute clone.
+        if not compute_kernels and (expected_width is not None or policy.matmul_full_fp32 == "forbidden"):
+            raise RuntimeError(f"TT-Lang produced no compute kernel to verify the precision requirements of {policy.kernel_symbol!r}")
         for kernel_name in compute_kernels:
             resolved_width = ttl_api._get_kernel_bool_attr(module, kernel_name, "fp32_dest_acc_en")
             if expected_width is not None and resolved_width != expected_width:
@@ -161,7 +240,6 @@ def _compile_prebuilt_module(
     pipe_sync_semaphore_count = ttl_api._extract_pipe_sync_semaphore_count(module)
     if pipe_sync_semaphore_count is None:
         raise RuntimeError("compiled module is missing pipe synchronization semaphore metadata")
-    kernel_info = ttl_api.get_ttkernel_names(module)
     thread_tensor_indices = [ttl_api._get_kernel_crta_indices(module, name) for name, _ in kernel_info]
     return ttl_api._compile_ttnn_kernel(
         module,
@@ -177,6 +255,7 @@ def _compile_prebuilt_module(
         num_pipe_global_semaphores=ttl_api._extract_pipe_global_semaphore_count(module),
         target_arch=target_arch,
         operation_name="tilelang",
+        math_fidelity=math_fidelity,
         verbose=verbose,
     )
 
@@ -185,6 +264,7 @@ def compile_ttl_module(
     artifact: TenstorrentTTLModuleNode,
     *,
     compiler_options=None,
+    math_fidelity: str | None = None,
     program_hash: int | None = None,
     verbose: bool = False,
 ):
@@ -199,21 +279,27 @@ def compile_ttl_module(
         raise ImportError(
             f"pinned TT-Lang {TTLANG_REVISION} is missing the private compiler ABI required by TileLang: " + ", ".join(missing)
         )
+    if math_fidelity is not None:
+        importlib.import_module("ttl.constants").validate_math_fidelity(math_fidelity)
+        if program_hash is not None:
+            raise ValueError("math_fidelity requires a configuration-derived program hash")
     if compiler_options is None:
         compiler_options = importlib.import_module("ttl.compiler_options").CompilerOptions()
     if program_hash is None:
         program_hash = stable_program_hash(
             artifact,
             compiler_options=compiler_options,
+            math_fidelity=math_fidelity,
         )
     with artifact.exclusive_mutation() as module:
-        return _compile_prebuilt_module(
+        compiled = _compile_prebuilt_module(
             ttl_api,
             module,
             tensor_abi=metadata.tensor_abi,
             grid=metadata.launch_grid,
             target_arch=metadata.target_arch,
             compiler_options=compiler_options,
+            math_fidelity=math_fidelity,
             precision_policy=metadata.precision_policy,
             dst_gemm=metadata.dst_gemm,
             full_fp32_k_tiles=metadata.full_fp32_k_tiles,
@@ -221,6 +307,9 @@ def compile_ttl_module(
             verbose=verbose,
             bindings=bindings,
         )
+    if compiled is not None:
+        compiled._tilelang_source_digests = _kernel_sources(compiled)
+    return compiled
 
 
 __all__ = ["compile_ttl_module", "stable_program_hash"]

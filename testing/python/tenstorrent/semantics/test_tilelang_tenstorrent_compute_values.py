@@ -235,13 +235,18 @@ def _interpreter_expression_module(expr, output_dtype):
             [0],
             {"tt.compute_kind": tirx.StringImm("elementwise"), "tt.expression": expr, "tt.logical_domain": [1, 1]},
         ),
+        tirx.Call("handle", tvm.ir.Op.get("tl.tt.dfb_reserve"), [0]),
         tirx.Call("handle", tvm.ir.Op.get("tl.tt.compute_value_store"), [0, 0]),
+        tirx.Call("handle", tvm.ir.Op.get("tl.tt.dfb_wait"), [0]),
         tirx.Call("handle", tvm.ir.Op.get("tl.tt.dfb_to_tensor_nd"), [0, 0, 0, 1, 0, 1]),
+        tirx.Call("handle", tvm.ir.Op.get("tl.tt.dfb_release"), [0]),
     ]
     return SimpleNamespace(
         attrs={
             "tt.compute_value_table": [SimpleNamespace(value_id=0, buffer=SimpleNamespace(dtype=expr.dtype))],
-            "tt.dfb_table": [SimpleNamespace(dfb_id=0, element_dtype=output_dtype)],
+            "tt.dfb_table": [
+                SimpleNamespace(dfb_id=0, element_dtype=output_dtype, block_count=1, producer_slot="trisc", consumer_slot="trisc")
+            ],
         },
         functions={"compute": SimpleNamespace(body=tirx.SeqStmt([tirx.Evaluate(call) for call in calls]))},
     )

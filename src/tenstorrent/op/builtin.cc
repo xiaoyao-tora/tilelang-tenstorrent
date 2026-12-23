@@ -21,6 +21,30 @@ using namespace tirx;
   TVM_REGISTER_OP("tl.tt." #OpName)                                            \
       .set_attr<TScriptPrinterName>("TScriptPrinterName", "tt." #OpName)
 
+// Floating-point tile intrinsics without a corresponding generic TIR op.
+#define TT_UNARY(Name)                                                         \
+  TVM_REGISTER_OP("tl.tt." #Name)                                              \
+      .set_num_inputs(1)                                                       \
+      .set_attr<TScriptPrinterName>("TScriptPrinterName", "tt." #Name)         \
+      .set_attr<TScriptDtypePrintLocation>(                                    \
+          "TScriptDtypePrintLocation",                                         \
+          Integer(ScriptDtypePrintLocation::kFirst))                           \
+      .set_attr<TCallEffectKind>("TCallEffectKind",                            \
+                                 Integer(CallEffectKind::kPure))
+TT_UNARY(neg);
+TT_UNARY(relu);
+TT_UNARY(recip);
+TT_UNARY(sign);
+TT_UNARY(gelu);
+TT_UNARY(silu);
+TT_UNARY(hardsigmoid);
+TT_UNARY(expm1);
+TT_UNARY(square);
+TT_UNARY(softsign);
+TT_UNARY(signbit);
+TT_UNARY(frac);
+#undef TT_UNARY
+
 TIR_DEFINE_TT_BUILTIN(is_src).set_num_inputs(1).set_attr<TCallEffectKind>(
     "TCallEffectKind", Integer(CallEffectKind::kPure));
 

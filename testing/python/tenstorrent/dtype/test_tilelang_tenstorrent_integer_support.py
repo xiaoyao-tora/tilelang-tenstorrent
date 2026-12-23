@@ -128,11 +128,14 @@ def test_integer_broadcast_reaches_device_ir(dtype):
     assert str(mod.attrs["tt.ir_stage"]) == "device"
 
 
-@pytest.mark.parametrize("dtype,width", [
-    ("int32", "bits32_required"),
-    ("uint32", "bits32_required"),
-    ("uint16", "bits16_required"),
-])
+@pytest.mark.parametrize(
+    "dtype,width",
+    [
+        ("int32", "bits32_required"),
+        ("uint32", "bits32_required"),
+        ("uint16", "bits16_required"),
+    ],
+)
 def test_integer_destination_width(dtype, width):
     mod = lower_tenstorrent_ir(tvm.IRModule({"main": binary_program(dtype, "add")}), TARGET)
     assert destination_width(mod) == width
@@ -159,10 +162,13 @@ def test_integer_unary_intrinsic_is_rejected_as_mixed_expression():
         lower_tenstorrent_ir(tvm.IRModule({"main": binary_program("int32", "exp")}), TARGET)
 
 
-@pytest.mark.parametrize("dtype,reason", [
-    ("uint8", "TT-Lang compute passthrough accepts"),
-    ("float16", "no FLOAT16 tensor type"),
-])
+@pytest.mark.parametrize(
+    "dtype,reason",
+    [
+        ("int8", "unsupported scalar dtype int8"),
+        ("float16", "no FLOAT16 tensor type"),
+    ],
+)
 def test_unsupported_storage_dtype_diagnoses_downstream_cause(dtype, reason):
     with pytest.raises(NotImplementedError, match=reason):
         lower_tenstorrent_ir(tvm.IRModule({"main": storage_program(dtype)}), TARGET)
@@ -183,9 +189,7 @@ def test_capabilities_reject_integer_non_elementwise_routes(operation):
 
 
 def test_capabilities_reject_mixed_integer_float():
-    capability = lower_capability(
-        "elementwise", arch="wormhole_b0", input_dtype="int32", output_dtype="float32"
-    )
+    capability = lower_capability("elementwise", arch="wormhole_b0", input_dtype="int32", output_dtype="float32")
     assert capability.status == CapabilityStatus.UNSUPPORTED
     assert "cannot mix" in capability.reason
 

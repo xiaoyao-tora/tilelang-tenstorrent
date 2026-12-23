@@ -139,7 +139,7 @@ def test_conflicting_kernels_requirements_are_not_silently_widened():
 
 
 @pytest.mark.parametrize(
-    "dtypes", [("bfloat16", "float32", "float32"), ("float32", "float32", "bfloat16"), ("float32", "bfloat16", "float32")]
+    "dtypes", [("bfloat16", "bfloat16", "float32"), ("float32", "float32", "bfloat16"), ("float32", "bfloat16", "float32")]
 )
 def test_device_accumulator_dtype_registry_is_enforced(dtypes):
     from tilelang.tenstorrent.device_ir import is_supported_accumulator_dtype_triple

@@ -6,9 +6,45 @@ from contextlib import contextmanager
 
 from tvm import tirx
 
+from .pipeline import emit_transfer_window
+from .resources import ResourceResolutionError, stream_selector
+
+
+# Only self-contained sequences can be guarded without an SSA value or CB
+# escaping the branch. Each entry specifies the acquire, transfer and release
+# or completion operations and their selected DFB operand positions.
+_STREAM_TRANSACTIONS = {
+    "tl.tt.tensor_to_dfb_nd": ("tl.tt.dfb_reserve", 1, "tl.tt.dfb_copy_wait", 0),
+    "tl.tt.dfb_pipe_recv_record": ("tl.tt.dfb_reserve", 1, "tl.tt.dfb_pipe_wait_record", 1),
+    "tl.tt.dfb_gather_copy": ("tl.tt.dfb_wait", 0, "tl.tt.dfb_release", 0),
+}
+
+
+def _call(statement):
+    if isinstance(statement, tirx.Evaluate) and isinstance(statement.value, tirx.Call):
+        return statement.value
+    return None
+
+
+def _transaction(sequence, index, selector):
+    if index + 2 < len(sequence):
+        first, transfer, last = map(_call, sequence[index : index + 3])
+        pattern = _STREAM_TRANSACTIONS.get(str(transfer.op.name)) if transfer is not None else None
+        if pattern is not None and last is not None:
+            start, operand, end, completion = pattern
+            if (
+                str(first.op.name) == start
+                and str(last.op.name) == end
+                and stream_selector(transfer.args[operand]) == selector
+                and stream_selector(last.args[completion]) == selector
+            ):
+                return transfer
+    raise ResourceResolutionError("dynamic DFB selection requires a balanced load, receive or gather transaction")
+
 
 _TRANSIENT_STATE_FACTORIES = {
     "reserved": dict,
+    "forward_reserved": set,
     "values": dict,
     "pending_copies": dict,
     "pending_pipe_copies": dict,
@@ -16,6 +52,8 @@ _TRANSIENT_STATE_FACTORIES = {
     "assembled": dict,
     "collective_inputs": dict,
     "compute_values": dict,
+    "widened_values": dict,
+    "loop_counters": dict,
     "loop_states": dict,
     "accumulators": dict,
 }
@@ -63,8 +101,7 @@ class TTLStatementEmitterMixin:
             if str(self.device_mod.attrs.get("tt.dm_schedule", "")) == "row_col" and self.selected_pipe is None:
                 self._emit_pipe_sequence(iter(statement.seq))
                 return
-            for child in statement.seq:
-                self.emit_statement(child)
+            self._emit_sequence(list(statement.seq))
             return
         if isinstance(statement, tirx.Bind):
             if isinstance(statement.value, tirx.Call) and str(statement.value.op.name) in {
@@ -89,15 +126,60 @@ class TTLStatementEmitterMixin:
             self.emit_sblock(statement)
             return
         if isinstance(statement, tirx.For):
-            self.emit_for(statement)
+            with self.scalar.loop_indices(statement):
+                if (
+                    "tt.pipeline_stages" in statement.annotations
+                    and self.function.attrs["tt.kernel_slot"] == "ncrisc"
+                    and emit_transfer_window(self, statement)
+                ):
+                    return
+                self.emit_for(statement)
             return
         if isinstance(statement, tirx.IfThenElse):
             self.emit_if(statement)
             return
         raise NotImplementedError(f"TTL statement emitter has no mapping for {type(statement).__name__}")
 
+    def _emit_sequence(self, sequence):
+        index = 0
+        while index < len(sequence):
+            call = _call(sequence[index])
+            selector = None
+            if call is not None and str(call.op.name) in ("tl.tt.dfb_wait", "tl.tt.dfb_reserve"):
+                selector = stream_selector(call.args[0])
+            if selector is None:
+                self.emit_statement(sequence[index])
+                index += 1
+                continue
+            transfer = _transaction(sequence, index, selector)
+            # Guard the effects, so every operand still traces to a static
+            # bind_cb and neither a CB nor a pending handle crosses scf.if.
+            selected = self.scalar.emit(call.args[0].args[0])
+            b = self.bindings
+            for identifier in selector.identifiers(self.core_domain):
+                condition = b.arith.cmpi(b.arith.CmpIPredicate.eq, selected, self.scalar.index_constant(identifier))
+                branch = b.scf.IfOp(cond=condition, results_=[], has_else=False)
+                with self._isolated_transient_state(), b.ir.InsertionPoint(branch.then_block):
+                    self.selected_stream = (selector, identifier)
+                    try:
+                        for child in sequence[index : index + 3]:
+                            self.emit_statement(child)
+                        b.scf.YieldOp([])
+                    finally:
+                        self.selected_stream = None
+            if str(transfer.op.name) == "tl.tt.dfb_gather_copy":
+                self.finish_gather(transfer)
+            index += 3
+
     def emit_sblock(self, realize) -> None:
-        block = realize.block
+        previous = self.core_domain
+        try:
+            self.core_domain = realize.block.annotations.get("tt.core_domain", previous)
+            self._emit_block_body(realize.block)
+        finally:
+            self.core_domain = previous
+
+    def _emit_block_body(self, block) -> None:
         name = str(block.name_hint)
         if name in ("root", "tt_device_core_work"):
             self.emit_statement(block.body)
@@ -119,9 +201,19 @@ class TTLStatementEmitterMixin:
     @contextmanager
     def pipe_region(self, pipe_net_id, role):
         try:
-            records = self.pipenet_attributes[pipe_net_id]
+            binding = self.pipenet_bindings[pipe_net_id]
         except KeyError as error:
             raise RuntimeError(f"Device communication region references missing PipeNet {pipe_net_id}") from error
+        if binding.partitioned:
+            # Reserve and publish once under the Device guard. Each leaf copy
+            # below selects its own record, including multiple peers at a root.
+            yield
+            return
+        with self._pipe_region(role, pipe_net_id, binding.attributes[0]):
+            yield
+
+    @contextmanager
+    def _pipe_region(self, role, pipe_net_id, records):
         if role == "source":
             operation = self.bindings.ttl.pipenet_foreach_src(records)
             pipe_type = self.bindings.ttl.SelectedPipeSrcType.get(self.context)
@@ -197,17 +289,20 @@ class TTLStatementEmitterMixin:
             ("accumulators", identifier) for identifier in sorted(accumulators - initialized_accumulators)
         )
 
-    def _allocate_state_cb(self, value, blocks):
-        tensor_type = self.bindings.ir.RankedTensorType(value.type)
-        cb_type = self.bindings.ttl.CircularBufferType.get(self.context, list(tensor_type.shape), tensor_type.element_type, blocks)
+    def bind_private_cb(self, tensor_type, *, block_count):
+        tensor_type = self.bindings.ir.RankedTensorType(tensor_type)
+        cb_type = self.bindings.ttl.CircularBufferType.get(self.context, list(tensor_type.shape), tensor_type.element_type, block_count)
         with self.bindings.ir.InsertionPoint.at_block_begin(self.entry_block):
-            cb = self.bindings.ttl.bind_cb(cb_type, self.next_state_cb, block_count=blocks)
+            cb = self.bindings.ttl.bind_cb(cb_type, self.next_private_cb, block_count=block_count)
             cb.owner.attributes["ttl.compiler_allocated"] = self.bindings.ir.UnitAttr.get(self.context)
-        self.next_state_cb += 1
+        self.next_private_cb += 1
         return cb
 
     def emit_for(self, statement) -> None:
-        lower = self.scalar.emit(statement.min)
+        # The pinned compiler lowers SCF indices to size_t. Never use a
+        # negative starting index as the unsigned loop counter.
+        rebase = int(statement.min) < 0
+        lower = self.scalar.index_constant(0) if rebase else self.scalar.emit(statement.min)
         upper = self.bindings.arith.addi(lower, self.scalar.emit(statement.extent))
         step = self.scalar.index_constant(1)
         carried_bindings = self._loop_carried_bindings(statement.body)
@@ -223,7 +318,7 @@ class TTLStatementEmitterMixin:
         # state is reserved before the old state is consumed. Own that protocol
         # here so both generations fit and allocation still sees the capacity.
         for value in carried:
-            cb = self._allocate_state_cb(value, 2)
+            cb = self.bind_private_cb(value.type, block_count=2)
             state_cbs.append(cb)
             reserved = self.bindings.ttl.cb_reserve(value.type, cb)
             self.bindings.ttl.store(value, reserved)
@@ -231,9 +326,14 @@ class TTLStatementEmitterMixin:
         operation = self.bindings.scf.ForOp(lower, upper, step, [])
         previous_scalar = self.scalar_values.get(statement.loop_var)
         outer_values = set(self.values)
+        republished = {}
         try:
             with self._isolated_transient_state(), self.bindings.ir.InsertionPoint(operation.body):
-                self.scalar_values[statement.loop_var] = operation.induction_variable
+                index = operation.induction_variable
+                if rebase:
+                    index = self.bindings.arith.addi(index, self.scalar.emit(statement.min))
+                self.scalar_values[statement.loop_var] = index
+                self.loop_counters[statement.loop_var] = (operation.induction_variable, int(statement.min), int(statement.extent))
                 for (name, identifier), initial, cb in zip(carried_bindings, carried, state_cbs, strict=True):
                     value = self.bindings.ttl.cb_wait(initial.type, cb)
                     getattr(self, name)[identifier] = self.bindings.ttl.attach_cb(initial.type, value, cb)
@@ -250,6 +350,7 @@ class TTLStatementEmitterMixin:
                     self.bindings.ttl.store(value, reserved)
                     self.bindings.ttl.cb_pop(cb)
                     self.bindings.ttl.cb_push(cb)
+                    republished[identifier] = value.type
                 for (name, identifier), cb in zip(carried_bindings, state_cbs, strict=True):
                     value = getattr(self, name)[identifier]
                     reserved = self.bindings.ttl.cb_reserve(value.type, cb)
@@ -262,6 +363,13 @@ class TTLStatementEmitterMixin:
                 self.scalar_values.pop(statement.loop_var, None)
             else:
                 self.scalar_values[statement.loop_var] = previous_scalar
+        # The loop-local wait cannot dominate a use after the loop. Acquire
+        # the republished generation in the parent scope, where Device IR
+        # still owns the final read and release.
+        for identifier, tensor_type in republished.items():
+            cb = self.cbs[identifier]
+            value = self.bindings.ttl.cb_wait(tensor_type, cb)
+            self.values[identifier] = self.bindings.ttl.attach_cb(tensor_type, value, cb)
         for (name, identifier), initial, cb in zip(carried_bindings, carried, state_cbs, strict=True):
             # Also handles zero-trip loops: the initializer remains queued.
             value = self.bindings.ttl.cb_wait(initial.type, cb)

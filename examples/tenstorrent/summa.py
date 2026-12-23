@@ -28,7 +28,6 @@ from tilelang.tenstorrent import language as T
 
 
 _DFB_TILE = 32
-_MAX_MVP_ACCUMULATOR_TILES = 4
 
 
 def make_summa(
@@ -52,6 +51,7 @@ def make_summa(
     With dm_schedule="row_col", NCRISC owns the row broadcast and BRISC
     owns the column broadcast and the output writeback.
     Set gemm_accumulation="dst" to require a single DST section across K.
+    The default schedule can subblock each panel and accumulate in L1.
     """
 
     for name, value in (
@@ -70,15 +70,8 @@ def make_summa(
             raise ValueError(f"{name} must be a positive integer")
         if block % _DFB_TILE:
             raise ValueError(f"{name} must be a multiple of {_DFB_TILE}; tail blocks are not supported")
-    accumulator_tiles = (block_m // _DFB_TILE) * (block_n // _DFB_TILE)
     if gemm_accumulation not in ("default", "dst"):
         raise ValueError("tt.gemm_accumulation must be default or dst")
-    if gemm_accumulation == "default" and accumulator_tiles > _MAX_MVP_ACCUMULATOR_TILES:
-        raise ValueError(
-            "SUMMA MVP supports at most "
-            f"{_MAX_MVP_ACCUMULATOR_TILES} accumulator tiles, got "
-            f"{accumulator_tiles} from block_m={block_m}, block_n={block_n}"
-        )
 
     output_dtype = input_dtype if output_dtype is None else output_dtype
     dtype_config = (input_dtype, accum_dtype, output_dtype)
@@ -127,14 +120,24 @@ def make_summa(
                 if core_x == 0:
                     T.copy(A[row_begin : row_begin + block_m, k_begin : k_begin + block_k], a_panel)
                 if core_n > 1:
-                    T.comm.broadcast(src=a_panel, dst=a_panel, src_core=(0, core_y), dst_cores=T.comm.CoreRange(begin=(0, core_y), end=(core_n, core_y + 1)))
+                    T.comm.broadcast(
+                        src=a_panel,
+                        dst=a_panel,
+                        src_core=(0, core_y),
+                        dst_cores=T.comm.CoreRange(begin=(0, core_y), end=(core_n, core_y + 1)),
+                    )
 
                 # B: the topmost Core loads and broadcasts along its complete
                 # column, including the source as a logical consumer.
                 if core_y == 0:
                     T.copy(B[k_begin : k_begin + block_k, col_begin : col_begin + block_n], b_panel)
                 if core_m > 1:
-                    T.comm.broadcast(src=b_panel, dst=b_panel, src_core=(core_x, 0), dst_cores=T.comm.CoreRange(begin=(core_x, 0), end=(core_x + 1, core_m)))
+                    T.comm.broadcast(
+                        src=b_panel,
+                        dst=b_panel,
+                        src_core=(core_x, 0),
+                        dst_cores=T.comm.CoreRange(begin=(core_x, 0), end=(core_x + 1, core_m)),
+                    )
 
                 T.gemm(a_panel, b_panel, c_local, clear_accum=False)
 
@@ -154,13 +157,25 @@ def make_summa_2x2(
 ):
     """Return the 2x2 configuration with singleton collective destinations."""
 
-    return make_summa(core_m=2, core_n=2, k_stages=2, block_m=block_m, block_n=block_n, block_k=block_k, input_dtype=input_dtype, accum_dtype=accum_dtype)
+    return make_summa(
+        core_m=2, core_n=2, k_stages=2, block_m=block_m, block_n=block_n, block_k=block_k, input_dtype=input_dtype, accum_dtype=accum_dtype
+    )
 
 
 def make_summa_atom_2x2():
     """Return the all-BF16 128^3 collective-transfer configuration."""
 
-    return make_summa(core_m=2, core_n=2, k_stages=2, block_m=64, block_n=64, block_k=64, input_dtype="bfloat16", accum_dtype="bfloat16", output_dtype="bfloat16")
+    return make_summa(
+        core_m=2,
+        core_n=2,
+        k_stages=2,
+        block_m=64,
+        block_n=64,
+        block_k=64,
+        input_dtype="bfloat16",
+        accum_dtype="bfloat16",
+        output_dtype="bfloat16",
+    )
 
 
 if __name__ == "__main__":

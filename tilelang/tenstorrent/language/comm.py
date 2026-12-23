@@ -216,8 +216,11 @@ def _validate_payload(value: object, operation: str) -> tirx.Buffer:
     if len(value.shape) != 2:
         raise ValueError(f"{operation} requires a rank-2 payload buffer")
     for extent in value.shape:
-        if not isinstance(extent, tirx.IntImm) or extent.value <= 0 or extent.value % 32:
-            raise ValueError(f"{operation} requires positive static payload extents divisible by the 32x32 tile shape")
+        # The physical tile is resolved from kernel and buffer annotations in Lower.
+        if not isinstance(extent, tirx.IntImm) or extent.value <= 0:
+            raise ValueError(f"{operation} requires positive static payload extents")
+    if value.shape[1].value % 16:
+        raise ValueError(f"{operation} requires positive static payload extents with width divisible by 16")
     return value
 
 

@@ -12,10 +12,11 @@ from tilelang.tenstorrent import device_ir as D
 from tilelang.tenstorrent import language as T
 from tilelang.tenstorrent.pipeline import TenstorrentPassPipelineBody
 from tilelang.tenstorrent.transform import VerifyTenstorrentDeviceIR
-from tvm import ir, tirx
+from tvm import ir
 
 from testing.python.tenstorrent.semantics.test_tilelang_tenstorrent_phase4_semantics import cast
 from testing.python.tenstorrent._support.reference import _calls
+from testing.python.tenstorrent.workloads import get_workload
 
 
 def execute_accumulators(mod, inputs, *, inject_intermediate_bf16_pack=False):
@@ -151,3 +152,21 @@ def test_fp32_inputs_accumulator_and_output_execute_all_k_slices():
     outputs, final_values = execute_accumulators(mod, [a, b, np.zeros((32, 32), np.float32)])
     assert len(final_values) == 1
     np.testing.assert_array_equal(outputs[-1], a @ b)
+
+
+@pytest.mark.parametrize("arch", get_workload("matmul_k_accumulation.default").architectures)
+def test_pipelined_full_k_rounds_only_at_materialization(arch):
+    mod = lower(get_workload("matmul_k_accumulation.default").build(), arch)
+    # One exact BF16 product per K block. Rounding 513 to 512 at the second
+    # update loses the unit that survives cancellation in the third block.
+    a = np.zeros((32, 128), np.float32)
+    b = np.zeros((128, 32), np.float32)
+    a[:, ::32] = [512, 1, -512, 3 / 512]
+    b[::32, :] = 1
+    inputs = [a, b, np.zeros((32, 32), np.float32)]
+
+    outputs, (full_sum,) = execute_accumulators(mod, inputs)
+    np.testing.assert_array_equal(full_sum, 1 + 3 / 512)
+    np.testing.assert_array_equal(outputs[-1], 1 + 1 / 128)
+    defective, _ = execute_accumulators(mod, inputs, inject_intermediate_bf16_pack=True)
+    np.testing.assert_array_equal(defective[-1], 3 / 512)

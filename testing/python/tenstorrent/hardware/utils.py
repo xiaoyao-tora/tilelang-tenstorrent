@@ -6,6 +6,8 @@ import os
 import tilelang
 import torch
 
+from testing.python.tenstorrent.hardware.report import check_close, record_kernel
+
 
 _TORCH_DTYPES = {
     "bfloat16": torch.bfloat16,
@@ -57,22 +59,25 @@ def from_device(ttnn, tensor) -> torch.Tensor:
 
 
 def compile_kernel(program, arch: str):
-    return tilelang.compile(
+    kernel = tilelang.compile(
         program,
         target={"kind": "tenstorrent", "arch": arch},
         target_host="c",
         execution_backend="ttnn",
     )
+    record_kernel(kernel)
+    return kernel
 
 
-def assert_close(actual, expected, dtype: str, *, reduction: bool = False):
+def assert_close(actual, expected, dtype: str, *, reduction: bool = False, seed=None):
     if dtype == "bfloat16":
         rtol, atol = (0.03, 2.0) if reduction else (0.02, 0.08)
     else:
         rtol, atol = (0.005, 0.05) if reduction else (0.001, 0.005)
-    torch.testing.assert_close(
+    check_close(
         actual.float(),
         expected.float(),
+        seed=seed,
         rtol=rtol,
         atol=atol,
     )

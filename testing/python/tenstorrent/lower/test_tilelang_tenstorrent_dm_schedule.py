@@ -1,10 +1,12 @@
 """SUMMA communication placement and same-slot loopback ordering."""
 
+import importlib.util
+
 import pytest
 
 from examples.tenstorrent.summa import make_summa
 from tilelang import tvm
-from tilelang.tenstorrent import language as T, lower_tenstorrent_ir, transform
+from tilelang.tenstorrent import codegen, language as T, lower_tenstorrent_ir, transform
 from tvm import ir, tirx
 
 
@@ -40,6 +42,35 @@ def test_summa_dm_placement(arch, schedule):
 def test_invalid_dm_schedule():
     with pytest.raises(ValueError, match="tt.dm_schedule"):
         lower(dm_schedule="column")
+
+
+@pytest.mark.parametrize("slot", ["ncrisc", "brisc"])
+@pytest.mark.parametrize("accumulation", ["default", "dst"])
+@pytest.mark.parametrize("marker", [None, 0])
+def test_row_col_send_requires_unpublished_load(slot, accumulation, marker):
+    mod = lower(dm_schedule="row_col", accum_dtype="bfloat16", gemm_accumulation=accumulation)
+    symbol = f"main_{slot}"
+    func = mod[symbol]
+
+    def break_forwarding(call):
+        if "tt.forward_reserved" not in call.annotations:
+            return None
+        assert call.op.name == "tl.tt.dfb_copy_wait"
+        attrs = dict(call.annotations)
+        if marker is None:
+            del attrs["tt.forward_reserved"]
+        else:
+            attrs["tt.forward_reserved"] = tirx.IntImm("int32", marker)
+        return tirx.Call(call.dtype, call.op, call.args, attrs, call.span)
+
+    body = tirx.stmt_functor.ir_transform(func.body, None, break_forwarding, ["tirx.Call"])
+    assert not body.same_as(func.body)
+    mod.update_func(mod.get_global_var(symbol), func.with_body(body))
+    with pytest.raises(ValueError, match=r"tt\.forward_reserved"):
+        transform.VerifyTenstorrentDeviceIR()(mod)
+    if importlib.util.find_spec("ttl") is not None:
+        with pytest.raises(ValueError, match=r"tt\.forward_reserved"):
+            codegen.build_ttl_without_compile(mod, func.attrs["target"])
 
 
 def test_row_col_inout_needs_ordered_tensor_access():

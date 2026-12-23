@@ -6,20 +6,82 @@ TT-Lang or TTNN. Selecting Tenstorrent device code generation lazily loads the
 pinned compiler bindings and checks `build_info()["ttlang"]`.
 
 The production input is current `tt.ir_stage="device"` IR returned by the
-fixed Tenstorrent Lower pipeline. Codegen trusts that Pass 13 already verified
-the Device contract. It does not repeat `VerifyTenstorrentDeviceIR` and does
-not perform a whole-module mapping preflight. Type, resource, statement and
-expression emitters report unsupported mappings while constructing a temporary
-TTL module.
+fixed Tenstorrent Lower pipeline. The default path trusts the Device verifier
+in Pass 13. Explicit DST GEMM repeats `VerifyTenstorrentDeviceIR`.
+Automatic streaming GEMM rechecks the same TRISC reduction, input
+lifetimes and output ownership before choosing the accumulator location.
+Emitters check individual mappings while constructing a temporary TTL module.
 
 The emitter consumes the three shared TRISC/NCRISC/BRISC functions in
 `tt.kernel_order`. It creates typed Tensor layouts, logical DFB bindings,
 explicit DFB lifecycle operations, SCF control flow, compute SSA values and
 PipeNet record regions. Resource aliases and inline kinded references are
-resolved from the current Device body; descriptor families are typed lookup
-data and do not create a second operation stream. Dynamic family-row DFB
-selection requires the pinned TT-Lang resource-selection API and fails at the
-operand emitter when that API cannot preserve direct `ttl.bind_cb` provenance.
+resolved from the current Device body. The emitter uses descriptor families
+for typed lookup.
+
+For serial and pipelined loops with a negative lower bound, the emitter
+counts from zero and restores the original index inside the loop. This keeps
+the generated unsigned loop counter in range. The scalar analyzer uses the
+original loop bounds to prove tile alignment before converting each Tensor
+slice offset to a page index. An unproven offset stops TTL generation.
+Integer index comparisons use the low 32 bits and the operand signedness.
+For example, `uint32(k - 1) < 2` selects the false arm when `k = 0`.
+For 64-bit operands the emitter requires a proof that the comparison fits
+the corresponding signed or unsigned 32-bit device range.
+
+Device pipeline loops retain `tt.pipeline_stages` and
+`tt.pipeline_wait_policy`. For N iterations and S stages, the delayed
+NCRISC schedule reads D-1 iterations ahead, where D is the smaller of N
+and S. It primes the input CBs, issues independent reads and older output
+writes before fencing them, then drains the remaining outputs. Each read
+completes before publication and each write completes before release.
+Each DM slot has at most one pending copy per DFB. For direct movement the
+producer completes the read and publishes the block before a separate DM
+slot can issue the write. A later reserve needs an advanced write pointer. Repeated writes to the same Tensor stay ordered.
+Conservative, single-stage and one-direction transfers keep one loop.
+This scheduling test establishes issue order only. Device overlap and
+throughput still need measurement.
+
+For loop-carried compute values, TileLang emits a private two-block CB
+marked `ttl.compiler_allocated` before the pinned TT-Lang synchronization
+pass. The old block stays live until the updated value is stored. The
+loop publishes that value and the parent waits for the final result.
+TT-Lang inserts the final pop and assigns physical indices. User DFBs
+keep their declared capacity and explicit synchronization. A one-block
+recurrence stages its update separately and writes it back to the same
+FIFO after the last read. For an updated block also read inside a loop,
+the parent must acquire the republished generation before using it.
+
+For a Core-affine DFB ID, the emitter guards each reachable static binding
+over the verified Core domain. Each branch contains a complete load, receive
+or gather-copy transaction. The CB operands trace directly to `ttl.bind_cb`
+and the branch yields no handle. Other dynamic DFB uses remain unsupported.
+
+For point-to-point nets with multiple records, a send selects the body record
+at its source and a receive selects it at its destination. Only copy and wait
+run inside each matching PipeNet callback. The enclosing Device guards and
+loops own the reservation, publication and occurrence count. Multicast keeps
+its complete destination range.
+
+For a direct send from a Tensor load, `tt.forward_reserved=1` on
+`dfb_copy_wait` keeps the current CB write slot reserved until the outgoing
+transfer completes. Sending an already published block requires a local
+`dfb_wait` so TT-Lang selects the read pointer.
+
+Before creating Pipe attributes, the emitter counts static schedule events
+per launch coordinate across all PipeNets. A send contributes one event
+and each receiver contributes a post and a wait, including a sender that
+receives its own multicast. The pinned TT-Lang limit is 4096 events per
+coordinate. A rectangular range needs one callback per direction and its
+enclosing loop does not multiply the count. Static record count, serialized
+module size and build time are separate measurements.
+
+AllGather stores each rank into a view of the reserved output before releasing
+that input. Larger contributions use rectangular subblocks of at most four
+tiles so the pinned compiler can trace each destination offset to the original
+reservation. The final rank publishes the output once. AllReduce uses the
+local contribution at rank zero, folds the remaining ranks in order and
+broadcasts the result. A singleton publishes the local copy directly.
 
 On a single row of cores, a broadcast schedule can select PipeNet x by
 `core_x()` when each network has exactly one record from core x to the
@@ -37,9 +99,9 @@ requiring dynamic DFB selection in the data-movement kernels still fail
 with the resource diagnostic described above.
 
 All-gather can copy each received shard directly to a tensor slice.
-Assembly into a shared DFB via `tl.tt.dfb_gather_copy` is unsupported.
-Codegen rejects it because a generic `tensor.insert_slice` result would
-lose the DFB association required by `ttl.store`.
+For shared DFB assembly, `tl.tt.dfb_gather_copy` stores into
+`tensor.extract_slice` views of the reserved buffer. This preserves the
+DFB association required by `ttl.store`.
 
 A shared GEMM with `clear_accum=False` reads the previous output from the
 fourth DFB operand and adds it to the matrix product. An overwrite has
@@ -53,9 +115,10 @@ digest. Normal compilation passes this object directly to the TT-Lang adapter.
 TTL text is available through `inspect_source()` for debugging only; the
 production handoff does not serialize and parse the module.
 
-On the default Wormhole B0 path, the adapter runs the checks and rewrites in
+On Wormhole B0, including kernels with verified DST GEMMs, the adapter runs
+the checks and rewrites in
 [`ttkernel_passes.py`](../ttkernel_passes.py) after TT-Lang schedules TTKernel
-operations and before EmitC lowering. Before enabling FP32 transpose unpack,
+operations and before affine lowering. Before enabling FP32 transpose unpack,
 the adapter checks every use of the physical input CB in the compute kernel.
 A GEMM or FPU operation can write the transpose input. Reading that same CB
 through SrcA/B conflicts with `UnpackToDestFp32` and stops compilation.
@@ -74,7 +137,8 @@ When a compute stage pushes an FP32 CB and the next `init_sfpu` consumes it
 to produce BF16, the pack pass inserts `ttkernel.pack_reconfig_data_format`
 for the BF16 output CB immediately before the initialization. This orders the
 format change after pending FP32 writes. The pass only matches transitions
-within a single block separated by CB wait, pop and reserve operations.
+within a single block. Between the push and initialization it allows CB
+waits, pops, reservations and a Packer L1 reset.
 
 The TileLang TT-Lang adapter verifies the received module and drives the pinned
 `ttl-to-ttkernel-pipeline` with the verifier enabled. It then uses the pinned
@@ -83,14 +147,25 @@ resolve physical DFB and PipeNet runtime metadata, and return the existing
 `CompiledTTNNKernel`. The adapter checks the complete helper surface before
 mutating the module, so a TT-Lang ABI mismatch fails before compilation.
 
+On both architectures the final EmitC pass keeps one unconditional
+`compute_kernel_hw_startup<SrcOrder::Reverse>` at compute kernel entry.
+The pinned TT-Lang lowering emits a startup for every long matmul init,
+including calls in nested loops. Repeating hardware setup after compute
+starts violates TT-Metal's initialization contract. Each subblock keeps
+its own shape-specific matmul init. On a loop backedge, a guarded path or a
+change of physical operands, the pass restores the input and packer
+configuration at the original site before that init. The pass operates on
+MLIR calls before C++ translation.
+
 Explicit `tt.gemm_accumulation="dst"` takes precedence on Wormhole B0 and
 Blackhole. The adapter records physical CB bindings before TTKernel
 conversion and verifies the K loops, operands, DST precision and final
 pack after affine lowering. This supports multiple serial K stages and
 FP32 accumulation with BF16 storage. A failed check stops compilation.
 
-With the default strategy, `matmul_full_fp32=required` reaches initial TTL
-only for a single all-FP32 fragment on Wormhole B0, on one or more cores.
+The default strategy can use verified DST and Packer L1 plans on both
+targets. If no plan matches, Wormhole B0 also supports an all-FP32 fragment
+on one or more cores.
 The adapter rejects split K updates by requiring exactly one static
 `ttkernel.matmul_block` covering the full local K tile count. It also
 checks that the resolved compute kernels use 32-bit DST.
@@ -102,6 +177,23 @@ missing outputs, serializes calls that share mutable runtime-resource lifetime,
 and delegates Program construction and execution to
 `CompiledTTNNKernel -> ttnn.generic_op`.
 
+The in-process TileLang cache looks up the frontend IR, target, pass
+configuration, flags, generator and dependency builds before lowering.
+The device program hash also covers the verified Device contract, grid,
+Tensor ABI, precision and resolved public compiler options. The pinned
+wheel exposes the compiler's Metal revision. Installed TTNN and Metal
+libraries have separate content digests. Temporary C++ sources are
+checked before reuse and launch. A damaged cache entry is rebuilt on the
+next compile. An existing handle detects changed sources and raises.
+
+TTNN cache clearing drops in-memory references only. A shutdown hook
+runs after user code and before native binding teardown. All adapters
+sharing one runtime cache serialize dispatch on its lock. TileLang waits
+for outstanding owned Pipe resources before retiring them. This can add
+synchronization cost. Calls without hidden resources remain asynchronous.
+An attempted compiler pipeline consumes its mutable TTL module even on
+failure. Start a new compilation from the original program to retry.
+
 Frontend construction, Device Lower, initial TTL verification, TT-Lang
 compile-only, TTNN runtime execution, hardware numerics and performance remain
 separate validation levels.
@@ -109,3 +201,235 @@ separate validation levels.
 The [hardware suite](../../../testing/python/tenstorrent/hardware/README.md#recorded-hardware-results)
 records 13 passing cases on Wormhole B0 through the TTNN adapter, including the
 opt-in 2x2 BF16 SUMMA case.
+
+## Numerical primitives
+
+The TTNN adapter checks and allocates BF16, FP32, INT32, UINT32 and UINT16
+tensors. Integer tile operations are same-type add, subtract, multiply and
+broadcast. A scalar constant or a cast involving an integer tensor is outside
+that subset.
+
+In a `T.Tiles` expression, `T.gt(x, y)`, `T.lt`, `T.eq` and `T.ne` return 1
+or 0 in the common BF16 or FP32 input dtype. Lower retains the predicate and
+a typed Select. TTL emission recognizes exactly those masks. General Select,
+Boolean tensor storage and integer comparisons are unsupported.
+The verifier substitutes scalar core coordinates without simplifying
+tile-dependent arithmetic or predicates. In particular, self-comparisons
+and `x - x` retain their input, including when it contains NaNs.
+
+Use `T.neg`, `T.relu`, `T.sigmoid`, `T.recip`, `T.tan`, `T.asin`, `T.acos`,
+`T.atan`, `T.sign`, `T.gelu`, `T.silu`, `T.hardsigmoid`, `T.expm1`, `T.square`,
+`T.softsign`, `T.signbit`, `T.frac` and `T.trunc` for the corresponding
+TT-Lang primitives. They preserve the floating tile dtype. The CPU reference
+checks the logical operations. Numerical tolerances on silicon depend on the
+underlying TT-Metal implementation.
+
+UINT8 supports Tensor to shared DFB to Tensor transfer. The writer consumes
+the loaded DFB directly. Compute passthrough and UINT8 arithmetic are rejected.
+A same-format BFP4_B or BFP8_B transfer also bypasses compute when a
+single export is the only consumer of the loaded shared buffer. Other
+readers still require an independent export snapshot. For arithmetic,
+a BFP input keeps its logical BF16 interpretation unless the expression
+explicitly uses `T.cast(x, "float32")`, which unpacks directly to FP32.
+Shared BF16 inputs widen before a shared FP32 GEMM, including accumulation
+into an existing FP32 tile. A shared product alone makes no full-K DST claim.
+
+Pass `compile_flags=["--tt-math-fidelity=HiFi4"]` to the TTNN backend or
+`math_fidelity="HiFi4"` to `compile_ttl_module`. The pinned TT-Lang runtime
+validates LoFi, HiFi2, HiFi3 and HiFi4. Each explicit choice participates in
+the program hash. Omitting it preserves the TT-Lang default.
+
+## Physical tiles
+
+Inside a Tenstorrent PrimFunc, place `T.annotate_tile_shape((16, 32))`
+before `T.Kernel` to select a uniform physical tile. The default is 32×32.
+A shared allocation can omit `tt.tile_shape` or declare the same pair.
+For independent layouts, use `T.annotate_tile_shape({A: (8, 32), C: (8, 32)})`.
+Unlisted Tensor parameters and shared buffers then default to 32×32. Give
+matching shared allocations `annotations={"tt.tile_shape": (8, 32)}`.
+Each transfer must preserve physical tile shape. Elementwise operands
+and their output must agree. Point transfers, broadcasts and collectives
+require matching physical tiles at both endpoints. The payload must span
+whole tiles. Gather and reduction temporaries inherit the source tile grid.
+
+The physical shape determines the Tensor grid, DFB block size, page offsets
+and TTNN ABI. For example, a 32×64 BF16 buffer with 16×32 tiles has two
+rows and two columns of tiles, each of 1024 bytes.
+
+With the default 32×32 tile, a rank-one copy has an implicit row and one
+page index along the width. A slice `A[32:96]` starts at page 1 and spans
+two pages. Leading batch axes of higher-rank Tensors have tile extent 1.
+
+| Use | Physical dimensions |
+| --- | --- |
+| Dense rank-2 Tensor transfers through shared storage | Heights 1, 2, 4, 8, 16 or 32 and widths 16 or 32 |
+| Shared elementwise operations and fills | 16×16, 16×32, 32×16, 32×32 or heights 1, 2, 4, 8 with width 32 |
+| Shared BF16 and FP32 casts and transpose | 16×16, 32×32, 16×32 or 32×16. A direct BF16 to FP32 cast also supports 8×32 |
+| Shared GEMM | H×32 by 32×32 for all supported H, plus the combinations below |
+| Shared sum/max, with or without keepdims | Both axes for 16×16, 16×32, 32×16 and 32×32. Axis 1 for 8×32, including BF16 input and FP32 output |
+| BF16/FP32 inter-core communication | Same physical shapes as shared elementwise operations |
+| BFP arithmetic, fragments and accumulator GEMM | 32×32 |
+
+A shared GEMM also supports 16×32 by 32×16, 32×32 by 32×16 and
+32×16 by 16×32. With `transpose_B=True`, use H×32 by 32×32 or
+16×32 by 16×32. Each output tile has the left M and effective right N
+dimensions. The physical and logical K dimensions must both agree.
+For example, `T.annotate_tile_shape({A: (16, 32), B: (32, 16), C: (16, 16)})`
+and matching shared allocations express a 16×16 result per tile.
+
+Keepdims reduction uses `T.reduce(a, c, "sum", 1, True)` with
+logical result shape (M, 1), or axis 0 with shape (1, N). The result and
+its Tensor export preserve the input tile shape. Only the first column or
+row is logically visible. For a BF16 input and FP32 result, the reduction
+consumes FP32 tiles. At heights of 16 or more the conversion uses the
+compute typecast. For 8×32 tiles the data movement kernel places each
+BF16 bit pattern in the high 16 bits of an FP32 element and clears the low
+bits. This conversion also handles a direct shared BF16 to FP32 copy.
+It preserves signed zeros, infinities and NaN payloads before arithmetic.
+
+A shared vector result keeps the public Tensor and Device IR shape (L,).
+In a vector reduction, TTL represents its layout as (1, L) with a leading
+zero page index. Reducing axis 0 already yields a row, including for 16×32
+and 32×16 tiles. Axis 1 leaves the values in column zero. Square tiles
+use `ttl.transpose` to move that column to row zero. For 8×32, 16×32 and
+32×16 tiles, a data movement kernel copies only the first column into
+the output row. A 40×96 input with 8×32 tiles reduces to five vertical
+pages and exports two horizontal pages. The vector length remains 40.
+Copy-only vector kernels continue to use one page index.
+
+For a rectangular transpose, both logical matrices must be tile-aligned.
+For example, transposing 64×96 with 16×32 tiles changes the grid from 4×3
+to 6×2. To exchange physical dimensions too, select 16×32 for the input
+and 32×16 for the output and match the two shared allocations. This gives
+a 3×4 output grid. Ordinary copies still require identical tile shapes.
+
+[Device formation](../../../src/tenstorrent/transform/form_device_program.cc)
+schedules [block repacking](repack.py) on BRISC in the same transaction
+graph as computation and communication. Each operation follows its static
+core guard and loop. A transfer can consume the result after publication.
+A loop-carried result returns through the TRISC feedback buffer. The Device
+verifier checks the producer, consumer, shape, multiplicity and ordering.
+
+A direct rectangular transpose uses the input and output CBs. For example,
+the 64×96 FP32 transpose above uses two 24 KiB blocks in a single iteration.
+A row reduction writes its column block before BRISC fills the vector
+output. A source shared with TRISC can require a separate snapshot to
+preserve one reader per FIFO. All of these CBs participate in storage
+planning. Scalar L1 traffic still has a device latency cost.
+
+The pinned TT-Lang raw indexing assumes two 16×16 faces per face row.
+On both targets the adapter [rewrites marked TTKernel offsets](../ttkernel_passes.py)
+before EmitC using the actual tile height and number of 16-column strips
+per block row. Widening preserves coordinates. Transpose exchanges them.
+Compilation stops if the marked loop count changes.
+
+Use aligned full tiles for non-default geometries except for the last
+page of a vector reduction result.
+Short 16-wide tiles, UINT8 and smaller BFP tiles require direct movement.
+BFP payload accounting includes the mantissas and one exponent byte per
+16 elements, with the exponent section rounded up to 16 bytes per tile.
+
+DRAM reads into a compact circular buffer also require a physical page size
+divisible by 32 bytes on Wormhole B0 or 64 bytes on Blackhole. This keeps the
+low address bits of each DRAM source and L1 destination equal. For example,
+2×16 UINT8 pages work on Wormhole B0, while 4×16 UINT8 pages work on both.
+TTL emission rejects unsupported strides even when the logical payload fits
+in L1. This restriction applies to reads from DRAM, including BFP storage.
+
+To transfer smaller pages, set `T.annotate_memory_space({A: "l1"})`
+and upload A with `memory_config=ttnn.L1_MEMORY_CONFIG`. Unlisted Tensors
+stay in DRAM. L1 reads and all writes require 16-byte alignment on both
+targets. This supports e.g. 1×16 UINT8 input windows and 8×32 BFP8_B
+pages (272 bytes). A 1×16 BFP4_B page (24 bytes) still fails alignment.
+The adapter checks the input memory space and uses each output's own
+memory configuration. The caller must provide sufficient device L1.
+
+Pass `tile=ttnn.Tile((16, 32))` when uploading the inputs in this example.
+The adapter checks the physical dimensions and face order of inputs and
+outputs, including preallocated outputs and default 32×32 tiles. TTNN must
+expose the tile with both `transpose_of_faces` and `transpose_within_face`
+set to false. A transposed physical layout needs a separate conversion.
+Automatic allocation uses `ttnn.empty` for default tiles. For non-default
+tiles, TTNN 0.77.0 provides `ttnn.allocate_tensor_on_device(spec, device)`.
+The adapter passes a `ttnn.TensorSpec` with the logical shape, physical tile,
+storage dtype and DRAM or L1 buffer type. Both routes allocate uninitialized
+device storage. A preallocated output keeps its identity and skips allocation.
+
+## Partial boundary pages
+
+For rank-2 BF16 and FP32 shared computations with native 32×32 tiles,
+the Tensor ABI keeps logical extents and the DFB uses a ceiling-divided
+grid. For example, adding two 33×45 inputs writes four complete pages
+to a TTNN Tensor with padded shape 64×64. TTNN exposes the 33×45 logical
+result. The adapter checks the padded stride. A partial transfer must
+end at the logical Tensor boundary so an export cannot overwrite a
+neighboring slice. Page starts must remain tile-aligned.
+
+For sum and max, the reader initializes the unused lanes along the reduced
+axis to zero and negative infinity respectively. For shared GEMM it writes
+zero to the unused K lanes of both operands, accounting for transpose B.
+These stores use the reserved L1 block after the read barrier and before
+publication. They do not mutate the caller's input. Independent output
+lanes in elementwise and GEMM M/N tails need no reader stores.
+
+A computed shared block needs fresh padding at its point of use. For
+example, `exp(0)` contributes one to a sum if the input alone was padded.
+For a partial contracted axis, BRISC copies the active region to a new
+block and overwrites the inactive strip, including any NaNs. TRISC
+consumes the returned block for that operand. The original remains
+available to other consumers. This also handles a single input used for
+both sum and max with conflicting padding requirements. The first compatible
+use can consume the reader's padding directly and the other gets its own
+copy. When a loop produces a new block each iteration, the padding copy
+executes in that loop before the corresponding contraction.
+
+The Device verifier checks the intermediate extent against the producer
+of the acquired DFB transaction. Dynamic shapes, fragments with tails,
+packed BFP and inter-core payloads with partial pages remain outside this path.
+Query this subset with `shape_class="static_tail"` in `lower_capability`.
+
+## Full-K FP32 accumulation
+
+A zero-initialized FP32 fragment accepts BF16 input panels with a BF16 or
+FP32 final output. FP32 input panels require FP32 output. A full-K block
+product can transpose the right panel. The product is stored from DST to an
+FP32 circular buffer before an optional conversion to BF16. A uniform
+serial or pipelined K loop can instead keep its accumulator in DST across
+updates and pack the final result directly to its output format. This path
+requires two input waits, one update and two releases on each iteration.
+The adapter verifies each physical CB against its own storage type.
+
+These plans require native 32×32 tiles. Each DST section holds at most
+four FP32 output tiles. When both full K panels are available, codegen
+splits the output into consecutive row-major rectangles. A 96×96 block
+uses three sections of three slots each. Each section completes K and
+packs to its own range of the same reserved output CB. Consumers see one
+push after the last section. An [explicit 3×3 grid](../../../testing/python/tenstorrent/codegen/test_tilelang_tenstorrent_mixed_precision_codegen.py)
+can also assign a distinct 32×32 result to each core for a 96×96 product.
+
+For a uniform K loop exceeding four FP32 or eight BF16 tiles, the default
+strategy subblocks each panel and reserves one L1 block across all stages.
+With matching input and accumulator types, `ttl.store` uses `accumulate`.
+For BF16 inputs with FP32 accumulation, explicit `ttl.tile_matmul_block`
+sections and `ttl.l1_acc_loop` keep panel casts out of the packer.
+Each stage writes every absolute output address once. The first stage
+overwrites the block. Following stages add their products in the packer.
+Publication and disabling accumulation precede any final conversion.
+A BF16 output with FP32 accumulation requires a private FP32 block.
+The explicit L1 budget includes this block. Compressed BFP input panels
+with BF16 accumulation retain the generic matmul path.
+
+The [streaming tests](../../../testing/python/tenstorrent/codegen/test_streaming_l1_gemm.py)
+check physical CBs, loop bounds, panel indices, pack addresses, mode changes
+and final narrowing. TT-Lang must enable DST maximization and block matmul
+and leave subblock synchronization disabled. A serial loop over multiple
+output blocks on one core remains outside this proof.
+
+The [host replay](../../../testing/python/tenstorrent/codegen/test_streaming_replay.py)
+compiles the generated TRISC C++ body with a C++17 trace header.
+The host executes the emitted loops and branches. A NumPy model then
+applies the recorded tile addresses, physical CB bindings, DST operations,
+L1 mode changes and BF16 rounding to ordered input panels. The tests
+compare with a dense matrix product and inject faults in precision,
+addresses and accumulation. This check excludes DMA execution, hardware
+math fidelity, inter-thread synchronization and performance.

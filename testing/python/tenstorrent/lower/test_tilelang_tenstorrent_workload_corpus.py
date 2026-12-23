@@ -28,7 +28,7 @@ def test_workload_registry_covers_every_local_kernel_module():
         if case.source_module.startswith("testing.python.tenstorrent.workloads.")
     }
     assert registered_local_modules == local_modules
-    assert len(ALL_WORKLOADS) == 21
+    assert len(ALL_WORKLOADS) == 22
     assert len({case.source_module for case in ALL_WORKLOADS}) == 20
 
 
