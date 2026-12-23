@@ -1,0 +1,41 @@
+/*!
+ * \file tenstorrent/transform/tensor_layout_utils.h
+ * \brief Shared logical tile geometry, independent of physical allocation.
+ */
+#ifndef TVM_TL_TENSTORRENT_TRANSFORM_TENSOR_LAYOUT_UTILS_H_
+#define TVM_TL_TENSTORRENT_TRANSFORM_TENSOR_LAYOUT_UTILS_H_
+
+#include <string>
+
+#include "../ir/device_ir.h"
+
+namespace tvm {
+namespace tl {
+namespace tenstorrent {
+
+/*! \brief Singleton coverage requires an existing compute-value contract.
+ * Materializing such a value preserves its logical shape; padding is not made
+ * available to arbitrary consumers. Ordinary Tensor/DFB resources use whole
+ * tiles.
+ */
+enum class TileCoveragePolicy { kWholeTiles, kSingletonAxes };
+
+/*! \brief Derive tile counts, preserving batch axes and logical validity. */
+ffi::Array<PrimExpr>
+InferTenstorrentTileGrid(const ffi::Array<PrimExpr> &shape,
+                         const ffi::Array<PrimExpr> &tile_shape,
+                         TileCoveragePolicy policy, const std::string &label);
+
+/*! \brief Validate and complete metadata without changing Buffer identity.
+ * storage_policy is only relaxed by formation for explicit compute-value
+ * materialization. Frontend fragments select singleton coverage by kind.
+ */
+TTBufferMetadata InferTenstorrentBufferLayout(
+    const TTBufferMetadata &metadata,
+    TileCoveragePolicy storage_policy = TileCoveragePolicy::kWholeTiles);
+
+} // namespace tenstorrent
+} // namespace tl
+} // namespace tvm
+
+#endif // TVM_TL_TENSTORRENT_TRANSFORM_TENSOR_LAYOUT_UTILS_H_

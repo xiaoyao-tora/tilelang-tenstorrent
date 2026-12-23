@@ -11,7 +11,7 @@ encoding describes the organization of elements into pages. Interleaved versus
 sharded distribution describes how those pages are assigned to memory banks.
 Compact logical Buffer strides do not perform a row-major-to-tiled conversion.
 
-`TTBufferMetadata.memory_layout` describes **Tensor bank distribution**:
+The `TTBufferMetadata.memory_layout` field describes Tensor bank distribution.
 
 | Metadata kind | `memory_layout` after inference | `layout_origin` | Geometry and storage |
 | --- | --- | --- | --- |
@@ -31,8 +31,9 @@ Current TileLang Tensor ABI formation supports DRAM interleaved tensors only.
 
 ## Supported constraints and failure behavior
 
-The basic path supports BF16/FP32, static positive shapes, compact logical
-row-major strides and `(32, 32)` tiles. General tail padding, storage views,
+The basic path requires static positive shapes, compact logical row-major
+strides and `(32, 32)` tiles. It preserves the physical BFP storage format
+separately from the logical element type. General tail padding, storage views,
 Tensor sharding and single-bank Tensor ABI mappings remain unsupported.
 Singleton fragment reduction axes retain their existing compute geometry rules.
 
@@ -54,17 +55,55 @@ compatible copy addressing, independent Device verification and TTL mapping.
 Setting a different string alone does not implement this capability. General
 row-major/tiled ABI conversion is likewise a separate extension.
 
-## Non-interleaved use case
+## Shared frontend and internal-resource geometry
 
-A bandwidth-bound matrix multiplication can width-shard its weight matrix
-across DRAM banks and assign each reader a corresponding bank/shard. The
-reader then streams its own partition rather than visiting every bank.
-Tenstorrent documents this approach for small-height activations and wide
-weight matrices to reduce NoC congestion. This is a motivation for future
-support, not a capability implemented by this pass.
+`transform/tensor_layout_utils.h/.cc` owns the basic geometry rules. Pass 10
+completes frontend metadata through `InferTenstorrentBufferLayout`. Formation
+uses the same function for transport buffers, collective temporaries, compute
+materialization and accumulator output storage. All local metadata has an empty
+Tensor distribution and `layout_origin="unset"`.
 
-See the official [tensor and memory layout report](https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/tensor_layouts/tensor_layouts.md)
-and [DRAM bandwidth report](https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/Saturating_DRAM_bandwidth/Saturating_DRAM_bandwidth.md).
+Whole-tile storage and singleton compute coverage are explicit policies.
+Formation may select singleton coverage when materializing an existing compute
+value; that preserves its logical shape and does not define padding values or
+permit arbitrary partial stores. Existing consumer checks remain mandatory.
+For example, FlashAttention's `(32, 1)` reduction result and `(32, 32)` row-state
+DFB both cover one tile, but have different logical domains.
 
-Regression tests are in
-`testing/python/tenstorrent/lower/test_tilelang_tenstorrent_tensor_layout.py`.
+Batch axes retain element counts: `(2, 8, 1024, 64)` becomes `(2, 8, 32, 2)`
+tiles. An existing inconsistent grid is rejected rather than overwritten.
+Grid rounding avoids addition overflow, explicit compact strides use checked
+integer products, and missing metadata and invalid DFB capacity are diagnosed.
+The Device verifier recomputes geometry from final descriptors, including
+compute-value tile shapes; it does not trust a frontend inference marker.
+
+## TT-Lang type and slice mapping
+
+`tilelang/tenstorrent/ttl_codegen/layout.py` validates the basic already-tiled
+DRAM ABI when the emitter constructs TT-Lang types.
+Its layout distribution grid follows the pinned frontend convention: launch
+`(x, y)` maps to MLIR `(y, x)`. This is distinct from the Tensor's tile grid.
+
+For a static slice `Q[1, 7, 96:128, 0:64]`, the full Tensor tile indices are
+`[1, 7, 3, 0]` and the rank-reduced slice shape is `[1, 2]` tiles. Scalar-selected
+batch/head axes remain in address linearization. The slice planner checks static bounds,
+alignment and the unit-transaction block shape. For symbolic starts, Lower
+proves alignment and the emitter converts the indices to tile units using
+the enclosing Core and loop bindings.
+
+Ordinary copy/store operations do not perform implicit retile or dtype
+conversion. Explicit casts and accumulator materialization retain their own
+numerical contracts, including BF16 storage with FP32 accumulation in the two
+priority examples. `transpose_B=True` changes GEMM interpretation, not the K
+panel's storage geometry.
+
+Pure mapping tests run without TT hardware. An optional test builds and verifies
+an actual rank-reduced TTL slice using the revision-checked compiler bindings.
+A skip means those bindings were unavailable, not that TTL compilation passed.
+Full generated TTL compilation and hardware execution remain separate checks.
+
+## Regression coverage
+
+- `testing/python/tenstorrent/lower/test_tilelang_tenstorrent_tensor_layout.py`
+- `testing/python/tenstorrent/lower/test_tilelang_tenstorrent_layout_examples.py`
+- `testing/python/tenstorrent/codegen/test_tilelang_tenstorrent_layout_mapping.py`

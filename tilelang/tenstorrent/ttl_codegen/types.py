@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 
+from .layout import plan_tensor_layout, tile_dtype
+
+
 class TTLTypeConverter:
     def __init__(self, bindings, context) -> None:
         self.bindings = bindings
@@ -19,22 +22,12 @@ class TTLTypeConverter:
         return result
 
     def tile_type(self, dtype, tile_shape):
-        data_types = {
-            "bfloat16": self.bindings.ttcore.DataType.BFloat16,
-            "float32": self.bindings.ttcore.DataType.Float32,
-            "int32": self.bindings.ttcore.DataType.Int32,
-            "uint32": self.bindings.ttcore.DataType.UInt32,
-            "uint16": self.bindings.ttcore.DataType.UInt16,
-        }
-        dtype_name = str(dtype)
-        if dtype_name not in data_types:
-            raise NotImplementedError(f"TTL tile dtype {dtype_name!r} is not supported")
         height, width = self.static_shape(tile_shape, "tile shape")
         return self.bindings.ttcore.ir.TileType.get(
             self.context,
             height,
             width,
-            int(data_types[dtype_name]),
+            int(tile_dtype(self.bindings, dtype)),
         )
 
     def storage_tile_type(self, descriptor):
@@ -73,7 +66,7 @@ class TTLTypeConverter:
             int(descriptor.block_count),
         )
 
-    def tensor_type(self, descriptor):
+    def tensor_type(self, descriptor, launch_grid):
         memory_space = str(descriptor.memory_space)
         buffer_types = {
             "dram": self.bindings.ttl.BufferType.DRAM,
@@ -92,7 +85,9 @@ class TTLTypeConverter:
             raise NotImplementedError(f"TTL Tensor memory layout {memory_layout!r} is not supported")
         tile_type = self.storage_tile_type(descriptor)
         logical_shape = self.static_shape(descriptor.shape, "Tensor shape")
-        if descriptor.shard_spec is None:
+        if descriptor.shard_spec is None and memory_space == "dram" and memory_layout == "interleaved" and len(logical_shape) >= 2:
+            grid = list(plan_tensor_layout(descriptor, launch_grid).distribution_grid)
+        elif descriptor.shard_spec is None:
             grid = [1, 1]
         else:
             domain = descriptor.shard_spec.core_domain

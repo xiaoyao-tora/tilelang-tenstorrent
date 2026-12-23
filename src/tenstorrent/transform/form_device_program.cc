@@ -17,6 +17,7 @@
 #include "device_statement_compaction.h"
 #include "device_table_compaction.h"
 #include "dtype_support.h"
+#include "tensor_layout_utils.h"
 #include "verify_device_ir.h"
 
 #include <tvm/arith/analyzer.h>
@@ -1984,17 +1985,15 @@ private:
         decl_buffer(buffer->shape, buffer->dtype,
                     buffer->name + "_materialized_" + std::to_string(site_id),
                     "shared", std::nullopt, span);
-    ffi::Array<PrimExpr> grid;
-    for (const PrimExpr &extent : buffer->shape)
-      grid.push_back(Integer((RequirePositiveStaticInteger(
-                                  extent, "compute materialization extent") +
-                              31) /
-                             32));
-    TTBufferMetadata metadata(
-        "compute.materialization." + std::to_string(id), storage,
-        "logical_dfb_candidate", std::nullopt, {Integer(32), Integer(32)}, grid,
-        "interleaved", std::nullopt, Integer(1), std::nullopt, std::nullopt,
-        "inferred", "inferred", "inferred", "inferred", span);
+    // The storage retains the compute value's logical domain, including
+    // singleton reduction axes. Consumers still validate that domain.
+    TTBufferMetadata metadata = InferTenstorrentBufferLayout(
+        TTBufferMetadata("compute.materialization." + std::to_string(id),
+                         storage, "logical_dfb_candidate", std::nullopt, {}, {},
+                         "", std::nullopt, Integer(1), std::nullopt,
+                         std::nullopt, "unset", "inferred", "unset", "unset",
+                         span),
+        TileCoveragePolicy::kSingletonAxes);
     resources_.push_back({metadata, "trisc", "", backing});
     resources_.back().storage_identity = storage_identity;
     resources_.back().generation = generations_[buffer->data]++;
@@ -2576,12 +2575,13 @@ private:
                       "shared", std::nullopt, call->span);
       ICHECK(!storage->data.same_as(buffer->data));
       const auto &fragment = RequireMetadata(metadata_, buffer, "accumulator");
-      TTBufferMetadata output_metadata(
-          fragment->buffer_id + materialized_id, storage,
-          "logical_dfb_candidate", std::nullopt, fragment->tile_shape,
-          fragment->tile_grid_shape, "interleaved", std::nullopt, Integer(1),
-          std::nullopt, std::nullopt, "inferred", "inferred", "inferred",
-          "inferred", call->span);
+      TTBufferMetadata output_metadata =
+          InferTenstorrentBufferLayout(TTBufferMetadata(
+              fragment->buffer_id + materialized_id, storage,
+              "logical_dfb_candidate", std::nullopt, fragment->tile_shape,
+              fragment->tile_grid_shape, "", std::nullopt, Integer(1),
+              std::nullopt, std::nullopt, "inferred", "inferred", "unset",
+              "unset", call->span));
       int64_t tensor = metadata->global_arg_index.value()->value;
       output_id = resources_.size();
       resources_.push_back(
@@ -2847,18 +2847,12 @@ private:
             std::to_string(occurrence) + "_" + std::to_string(source_rank) +
             "_" + std::to_string(generated_collective_buffers_++),
         "shared", std::nullopt, span);
-    ffi::Array<PrimExpr> tile_shape{Integer(32), Integer(32)};
-    ffi::Array<PrimExpr> tile_grid;
-    for (const PrimExpr &extent : source->shape)
-      tile_grid.push_back(Integer(
-          RequirePositiveStaticInteger(extent, "collective payload extent") /
-          32));
-    TTBufferMetadata metadata(
+    TTBufferMetadata metadata = InferTenstorrentBufferLayout(TTBufferMetadata(
         "collective.temp." + std::to_string(generated_collective_buffers_),
-        storage, "logical_dfb_candidate", std::nullopt, tile_shape, tile_grid,
-        "interleaved", std::nullopt, Integer(1), std::nullopt, std::nullopt,
-        "inferred", "inferred", "unset", "inferred", span,
-        payload_metadata->storage_format);
+        storage, "logical_dfb_candidate", std::nullopt,
+        payload_metadata->tile_shape, payload_metadata->tile_grid_shape, "",
+        std::nullopt, Integer(1), std::nullopt, std::nullopt, "inferred",
+        "inferred", "unset", "unset", span, payload_metadata->storage_format));
     metadata_.emplace(storage, metadata);
     return storage;
   }
@@ -2884,12 +2878,12 @@ private:
                              std::to_string(occurrence);
     Buffer storage = decl_buffer(source->shape, source->dtype, name, "shared",
                                  std::nullopt, span);
-    TTBufferMetadata transport(
+    TTBufferMetadata transport = InferTenstorrentBufferLayout(TTBufferMetadata(
         "transport.temp." + name, storage, "logical_dfb_candidate",
-        std::nullopt, metadata->tile_shape, metadata->tile_grid_shape,
-        "interleaved", std::nullopt, metadata->dfb_block_count, std::nullopt,
-        std::nullopt, "inferred", "inferred", "unset", "inferred", span,
-        metadata->storage_format);
+        std::nullopt, metadata->tile_shape, metadata->tile_grid_shape, "",
+        std::nullopt, metadata->dfb_block_count, std::nullopt, std::nullopt,
+        "inferred", "inferred", "unset", "unset", span,
+        metadata->storage_format));
     metadata_.emplace(storage, transport);
     cache.emplace(key, std::make_pair(storage, transport));
     return storage;

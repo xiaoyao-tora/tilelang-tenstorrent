@@ -7,6 +7,7 @@ from tvm import tirx
 from .attributes import attach_function_attributes
 from .dst import emit_dst_gemm
 from .expression import ExpressionEmitter
+from .layout import plan_tensor_slice
 from .records import RecordResolutionError, build_pipenet_attributes, resolve_row_broadcast_sources
 from .resources import (
     CurrentDFBResolver,
@@ -83,7 +84,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         indices = tuple(map(int, function.attrs["tt.tensor_arg_indices"]))
         operation = self.bindings.func.FuncOp(
             str(function.attrs["global_symbol"]),
-            ([self.type_converter.tensor_type(self.tensors[index]) for index in indices], []),
+            ([self.type_converter.tensor_type(self.tensors[index], self.device_mod.attrs["tt.launch_grid"]) for index in indices], []),
             loc=self.location(function.span),
         )
         attach_function_attributes(
@@ -198,24 +199,14 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         suffix = "" if direction is None else f"<{direction}>"
         return self.bindings.ir.Type.parse(f"!ttl.transfer_handle{suffix}", self.context)
 
-    def _tensor_slice(self, tensor_id: int, dfb_id: int, starts):
+    def _tensor_slice(self, tensor_id: int, dfb_id: int, starts, extents):
         descriptor = self.tensors[tensor_id]
-        tile_shape = tuple(map(int, descriptor.tile_shape))
-        rank = len(descriptor.shape)
-        if len(starts) != rank:
-            raise ValueError("Tensor slice rank does not match Tensor rank")
-        tile_shape = (1,) * (rank - len(tile_shape)) + tile_shape
-        indices = []
-        for start, tile in zip(starts, tile_shape):
-            if isinstance(start, tirx.IntImm):
-                if int(start) % tile:
-                    raise NotImplementedError("TTL Tensor copies require tile-aligned starts")
-                indices.append(self.scalar.index_constant(int(start) // tile))
-            else:
-                indices.append(self.bindings.arith.floordivsi(self.scalar.emit(start), self.scalar.index_constant(tile)))
-        tensor_type = self.type_converter.tensor_type(descriptor)
+        block = self.groups[dfb_id].block_shape_in_tiles
+        offsets = plan_tensor_slice(descriptor.shape, descriptor.tile_shape, starts, extents, block)
+        indices = [self.scalar.index_constant(i) if isinstance(i, int) else self.scalar.emit(i) for i in offsets]
+        tensor_type = self.bindings.ir.RankedTensorType(self.tensor_arguments[tensor_id].type)
         view_type = self.bindings.ir.RankedTensorType.get(
-            self.type_converter.static_shape(self.groups[dfb_id].block_shape_in_tiles, "DFB block shape"),
+            self.type_converter.static_shape(block, "DFB block shape"),
             tensor_type.element_type,
             tensor_type.encoding,
         )
@@ -274,22 +265,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             dfb_id = self.dfb_id(dfb_operand)
             starts = list(call.annotations["tt.starts"])
             extents = list(call.annotations["tt.extents"])
-            expected_extents = [
-                block * tile
-                for block, tile in zip(
-                    map(int, self.groups[dfb_id].block_shape_in_tiles),
-                    map(int, self.groups[dfb_id].tile_shape),
-                )
-            ]
-            try:
-                actual_extents = list(map(int, extents))
-            except (TypeError, ValueError) as error:
-                raise NotImplementedError("TTL Tensor copies require static transfer extents") from error
-            if len(actual_extents) > len(expected_extents):
-                expected_extents = [1] * (len(actual_extents) - len(expected_extents)) + expected_extents
-            if actual_extents != expected_extents:
-                raise RuntimeError(f"verified Tensor copy extent {actual_extents} does not match DFB block extent {expected_extents}")
-            view = self._tensor_slice(tensor_id, dfb_id, starts)
+            view = self._tensor_slice(tensor_id, dfb_id, starts, extents)
             handle_type = self._transfer_handle_type("read" if read else "write")
             self.pending_copies[dfb_id] = (
                 ttl.copy(handle_type, view, self.cbs[dfb_id]) if read else ttl.copy(handle_type, self.cbs[dfb_id], view)

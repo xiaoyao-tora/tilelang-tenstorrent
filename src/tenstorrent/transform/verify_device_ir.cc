@@ -13,6 +13,7 @@
 #include "device_table_compaction.h"
 #include "dtype_support.h"
 #include "infer_compute_requirements.h"
+#include "tensor_layout_utils.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -1269,21 +1270,18 @@ bool SupportedStorageDType(DataType dtype) {
   return IsSupportedStorageDType(dtype);
 }
 
-void VerifyTileGrid(const ffi::Array<PrimExpr> &shape,
-                    const ffi::Array<PrimExpr> &grid,
-                    const std::string &owner) {
+void VerifyTileGrid(
+    const ffi::Array<PrimExpr> &shape, const ffi::Array<PrimExpr> &grid,
+    const std::string &owner,
+    TileCoveragePolicy policy = TileCoveragePolicy::kSingletonAxes) {
   Check(shape.size() == grid.size() && !shape.empty(),
         owner + " shape/grid rank mismatch");
-  for (size_t i = 0; i < shape.size(); ++i) {
-    int64_t extent = RequireStaticInteger(shape[i], owner + " shape extent");
-    int64_t tile = i + 2 >= shape.size() ? 32 : 1;
-    Check(extent > 0 && (extent == 1 || extent % tile == 0),
-          owner + " unsupported logical extent");
-    int64_t expected = (extent + tile - 1) / tile;
-    Check(RequireStaticInteger(grid[i], owner + " tile-grid extent") ==
-              expected,
+  const auto expected = InferTenstorrentTileGrid(
+      shape, {Integer(32), Integer(32)}, policy, owner);
+  for (size_t axis = 0; axis < grid.size(); ++axis)
+    Check(RequireStaticInteger(grid[axis], owner + " tile-grid extent") ==
+              RequireStaticInteger(expected[axis], owner + " expected extent"),
           owner + " logical shape disagrees with tile-grid metadata");
-  }
 }
 
 bool IsCompatibleLogicalInput(const ffi::Array<PrimExpr> &producer,
@@ -2851,7 +2849,8 @@ void VerifyGeneralProgram(const IRModule &mod, const TensorTable &tensors,
     Check(!tensor->shard_spec.has_value(),
           "Phase 4 sharded Tensor unsupported");
     VerifyTileGrid(tensor->shape, tensor->tile_grid_shape,
-                   "Tensor " + std::to_string(id));
+                   "Tensor " + std::to_string(id),
+                   TileCoveragePolicy::kWholeTiles);
   }
   for (const auto &[id, dfb] : dfbs) {
     Check(SupportedStorageDType(dfb->element_dtype),
@@ -3484,7 +3483,8 @@ void VerifyMulticoreProgram(const IRModule &mod, const TensorTable &tensors,
               tensor->memory_space == "dram" &&
               tensor->memory_layout == "interleaved",
           "Phase 6 requires unaliased interleaved DRAM Tensors");
-    VerifyTileGrid(tensor->shape, tensor->tile_grid_shape, "Phase 6 Tensor");
+    VerifyTileGrid(tensor->shape, tensor->tile_grid_shape, "Phase 6 Tensor",
+                   TileCoveragePolicy::kWholeTiles);
     if (!tensor->strides.empty()) {
       arith::Analyzer analyzer;
       PrimExpr stride = Integer(1);
@@ -4416,6 +4416,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                                        value->buffer->shape) &&
                 value->compute_tile_shape.size() == 2,
             "invalid compute-local value descriptor");
+      Check(RequireStaticInteger(value->compute_tile_shape[0],
+                                 "compute tile rows") == 32 &&
+                RequireStaticInteger(value->compute_tile_shape[1],
+                                     "compute tile columns") == 32,
+            "compute value tile shape must be [32,32]");
+      // Recompute from the final descriptor, independently of frontend
+      // metadata.
+      InferTenstorrentTileGrid(value->logical_shape, value->compute_tile_shape,
+                               TileCoveragePolicy::kSingletonAxes,
+                               "compute value " +
+                                   std::to_string(value->value_id));
       VerifyDomain(value->core_domain, launch_grid,
                    "compute value core domain");
       Check(value->core_domain->end->x == value->core_domain->begin->x + 1 &&
