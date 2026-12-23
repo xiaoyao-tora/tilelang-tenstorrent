@@ -38,10 +38,11 @@ jobs:
           key: pre-commit-${{ runner.os }}-py312-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: Check changed files
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # The PR event's base SHA can lag behind the checked-out merge commit.
+          BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
           python -m pip install 'pre-commit>=4,<5'
-          pre-commit run --from-ref "$BASE_SHA" --to-ref "$GITHUB_SHA" --show-diff-on-failure
+          pre-commit run --from-ref "$BASE_REF" --to-ref "$GITHUB_SHA" --show-diff-on-failure
 
   compiler:
     name: Tenstorrent compiler
