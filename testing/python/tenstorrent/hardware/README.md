@@ -85,7 +85,9 @@ measured errors and any precision warnings separately for each target.
 against a PyTorch reference. They cover row, column and full-grid groups,
 both gather axes, multi-tile contributions and sum, max and min AllReduce.
 The inputs are small finite integers with exactly representable partial sums.
-Each case starts with a NaN-filled output and has a 120-second timeout.
+The standard cases start with NaN-filled outputs. Six more cases use
+automatically allocated outputs with 16×32, 32×16 and 8×32 tiles for two
+rounds of AllGather or AllReduce. Each case has a 120-second timeout.
 Run with pytest-timeout enabled and record timeouts separately from mismatches.
 
 [Loop tests](test_loops.py) compare both outputs of a five-iteration,
@@ -98,9 +100,16 @@ the loop index to an FP32 tile. The serial loop starts at 1 and the
 three-stage pipeline starts at −1. Each stores five separate output tiles.
 Distinct row and column values identify the pages selected by
 `(2 - k) % 3` and `(k - 2) // 3 + 1` before adding `float(k)`.
-All seven cases use exact FP32 integer references, NaN-filled outputs and
-a 120-second timeout. They check completion and values. Transfer overlap
-requires separate measurement.
+Two long-loop cases check every output for 65 iterations starting at −33
+with BF16 or FP32 indices. All nine cases use exact integer references,
+NaN-filled outputs and a 120-second timeout. Transfer overlap requires
+separate measurement.
+
+[Boundary-page tests](test_device_tile_tails.py) use 33×45 inputs padded
+with 19 to detect accidental reads from inactive lanes. Both BF16 and FP32
+cover addition, column sum, row maximum with all-negative inputs, and
+a 33×45 by 45×37 GEMM. The eight cases check the logical output shape and
+all visible values.
 
 [Program cache](test_program_cache.py) checks that new Tensor addresses
 reuse a TT-Metal program and a dtype change creates a new entry. The
@@ -120,7 +129,7 @@ rounding would turn both scores into zero before scaling. Both cases use
 provisional tolerances of 0.02 absolute and 0.03 relative. Record the measured
 errors and row reduction fallback warnings separately for each architecture.
 
-Run the 96 default cases covering TTNN tensor transfers, single-core
+Run the 112 default cases covering TTNN tensor transfers, single-core
 correctness, shared and full-K GEMM, repeated launches, reduction workloads,
 collectives, loops, runtime checks, attention and
 [numeric alignment](#numeric-alignment-checks). The three endurance checks

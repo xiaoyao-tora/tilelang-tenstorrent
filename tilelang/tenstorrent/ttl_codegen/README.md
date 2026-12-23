@@ -319,9 +319,11 @@ The adapter checks the physical dimensions and face order of inputs and
 outputs, including preallocated outputs and default 32×32 tiles. TTNN must
 expose the tile with both `transpose_of_faces` and `transpose_within_face`
 set to false. A transposed physical layout needs a separate conversion.
-TTNN 0.77.0 lacks a tile argument on `empty`, so automatic allocation for
-non-default geometry uploads a zero tensor. Supply a preallocated output
-to avoid this transfer.
+Automatic allocation uses `ttnn.empty` for default tiles. For non-default
+tiles, TTNN 0.77.0 provides `ttnn.allocate_tensor_on_device(spec, device)`.
+The adapter passes a `ttnn.TensorSpec` with the logical shape, physical tile,
+storage dtype and DRAM or L1 buffer type. Both routes allocate uninitialized
+device storage. A preallocated output keeps its identity and skips allocation.
 
 ## Partial boundary pages
 

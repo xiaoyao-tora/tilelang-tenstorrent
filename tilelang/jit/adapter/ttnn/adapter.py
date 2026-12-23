@@ -207,27 +207,21 @@ class TTNNKernelAdapter(BaseKernelAdapter):
     def _allocate_output(self, abi: TensorABI, device):
         if abi.memory_layout != "interleaved":
             raise NotImplementedError("TTNN output allocation currently requires interleaved Tensor layout")
+        ttnn = self._ttnn
+        dtype = self._dtype(abi.dtype, abi.storage_format)
+        config = self._memory_config(abi.memory_space)
         if abi.tile_shape != (32, 32):
-            # TTNN 0.77 empty has no tile parameter. Use the tiled upload
-            # path for implicit outputs. Preallocated outputs avoid this copy.
-            import torch
-
-            dtype = torch.float32 if abi.storage_format else getattr(torch, abi.dtype)
-            return self._ttnn.from_torch(
-                torch.zeros(abi.shape, dtype=dtype),
-                dtype=self._dtype(abi.dtype, abi.storage_format),
-                layout=self._ttnn.TILE_LAYOUT,
-                device=device,
-                tile=self._ttnn.Tile(abi.tile_shape),
-                memory_config=self._memory_config(abi.memory_space),
+            # The shape overload and empty() both choose the default page
+            # layout. The TensorSpec overload preserves the physical tile.
+            spec = ttnn.TensorSpec(
+                ttnn.Shape(abi.shape),
+                dtype,
+                ttnn.TILE_LAYOUT,
+                buffer_type=config.buffer_type,
+                tile=ttnn.Tile(abi.tile_shape),
             )
-        return self._ttnn.empty(
-            abi.shape,
-            dtype=self._dtype(abi.dtype, abi.storage_format),
-            layout=self._ttnn.TILE_LAYOUT,
-            device=device,
-            memory_config=self._memory_config(abi.memory_space),
-        )
+            return ttnn.allocate_tensor_on_device(spec, device)
+        return ttnn.empty(abi.shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
 
     def _prepare_tensors(self, args):
         input_indices = [index for index, abi in enumerate(self.tensor_abi) if abi.effect != "output"]

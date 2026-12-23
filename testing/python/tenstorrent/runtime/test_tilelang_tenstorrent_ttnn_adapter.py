@@ -352,16 +352,25 @@ def test_ttnn_physical_tile_allocation_and_validation(monkeypatch):
     adapter.tensor_abi = tuple(replace(abi, tile_shape=shape) for abi in adapter.tensor_abi)
     device = _Device()
 
-    def upload(value, *, tile, **kwargs):
-        result = ttnn.empty(value.shape, **kwargs)
-        result.get_tile = lambda: tile
+    allocations = []
+
+    def allocate(spec, target):
+        allocations.append(spec)
+        result = _Tensor(spec.shape, spec.dtype, spec.layout, target, _MemoryConfig(spec.buffer_type))
+        result.get_tile = lambda: spec.tile
         return result
 
-    ttnn.from_torch = upload
+    ttnn.Shape = tuple
+    ttnn.TensorSpec = lambda shape, dtype, layout, **kwargs: SimpleNamespace(shape=shape, dtype=dtype, layout=layout, **kwargs)
+    ttnn.allocate_tensor_on_device = allocate
+    ttnn.from_torch = lambda *args, **kwargs: pytest.fail("output allocation uploaded a host tensor")
     tensors = [adapter._allocate_output(abi, device) for abi in adapter.tensor_abi]
+    allocations.clear()
     output = adapter(*tensors[:2])
     assert output.get_tile().tile_shape == shape
+    assert len(allocations) == 1
     assert adapter(*tensors) is tensors[-1]
+    assert len(allocations) == 1
     tensors[-1].get_tile = lambda: ttnn.Tile((32, 32))
     with pytest.raises(ValueError, match="argument 2 tile mismatch"):
         adapter(*tensors)
@@ -430,3 +439,23 @@ def test_boundary_page_requires_compact_padded_grid(monkeypatch, shape, padded):
     with pytest.raises(ValueError, match="padded shape mismatch"):
         adapter(*tensors)
     assert len(compiled.calls) == 1
+
+
+@pytest.mark.parametrize("space", ["dram", "l1"])
+@pytest.mark.parametrize("tile", [(16, 16), (16, 32), (32, 16), (8, 32), (1, 16)])
+@pytest.mark.parametrize("dtype,fmt", [("float32", ""), ("bfloat16", "bfp_bf4"), ("uint8", "")])
+def test_real_ttnn_output_spec(monkeypatch, space, tile, dtype, fmt):
+    ttnn = pytest.importorskip("ttnn")
+    adapter, _, _ = _adapter(monkeypatch)
+    adapter._ttnn = ttnn
+    device = _Device()
+    shape = (2 * tile[0], 2 * tile[1])
+    abi = replace(adapter.tensor_abi[-1], memory_space=space, tile_shape=tile, shape=shape, dtype=dtype, storage_format=fmt)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda spec, target: (spec, target))
+    spec, target = adapter._allocate_output(abi, device)
+    assert target is device
+    assert tuple(spec.shape) == shape
+    assert tuple(spec.tile.tile_shape) == tile
+    assert spec.layout == ttnn.TILE_LAYOUT
+    assert spec.dtype == (ttnn.bfloat4_b if fmt else getattr(ttnn, dtype))
+    assert spec.memory_config == (ttnn.L1_MEMORY_CONFIG if space == "l1" else ttnn.DRAM_MEMORY_CONFIG)
