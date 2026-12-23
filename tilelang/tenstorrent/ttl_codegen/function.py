@@ -25,6 +25,7 @@ from .resources import (
 )
 from .scalar import ScalarEmitter
 from .stmt import TTLStatementEmitterMixin
+from .tails import emit_reader_padding, reader_padding
 from .types import TTLTypeConverter, validate_transfer_alignment
 
 
@@ -63,6 +64,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         except RecordResolutionError as error:
             raise RuntimeError(f"verified Device transport metadata is inconsistent: {error}") from error
         self.dfb_resolver = CurrentDFBResolver(device_mod)
+        self.reader_padding = reader_padding(device_mod, self.groups)
         self.scalar = ScalarEmitter(self)
 
     def emit(self, function, dst_gemm=None):
@@ -286,18 +288,22 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             starts = list(call.annotations["tt.starts"])
             extents = list(call.annotations["tt.extents"])
             view = self._tensor_slice(tensor_id, dfb_id, starts, extents)
+            actual_extents = list(map(int, extents))
             handle_type = self._transfer_handle_type("read" if read else "write")
-            self.pending_copies[dfb_id] = (
+            handle = (
                 ttl.copy(handle_type, view, self.cbs[dfb_id]) if read else ttl.copy(handle_type, self.cbs[dfb_id], view)
             )
+            self.pending_copies[dfb_id] = (handle, actual_extents if read else None)
             return
         if name == "tl.tt.dfb_copy_wait":
             identifier = self.dfb_id(call.args[0])
             try:
-                handle = self.pending_copies.pop(identifier)
+                handle, loaded_shape = self.pending_copies.pop(identifier)
             except KeyError as error:
                 raise RuntimeError(f"DFB stream {identifier} has no pending Tensor copy") from error
             ttl.wait(handle)
+            if loaded_shape is not None and identifier in self.reader_padding:
+                emit_reader_padding(self, identifier, loaded_shape)
             marker = call.annotations.get("tt.forward_reserved")
             if marker is not None:
                 if not isinstance(marker, tirx.IntImm) or int(marker) != 1 or identifier not in self.reserved:

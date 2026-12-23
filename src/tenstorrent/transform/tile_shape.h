@@ -25,6 +25,14 @@ inline bool IsDefaultTile(const PhysicalShape &tile) {
          *tirx::as_const_int(tile[1]) == 32;
 }
 
+// A TTNN tiled Tensor owns the complete boundary page. Native floating
+// tiles can have their inactive lanes initialized on the data movement core.
+inline bool SupportsTileTail(const PhysicalShape &tile, DataType dtype,
+                             size_t rank) {
+  return IsDefaultTile(tile) && (rank == 1 || rank == 2) &&
+         (dtype == DataType::BFloat(16) || dtype == DataType::Float(32));
+}
+
 inline bool SupportsElementwiseTile(const PhysicalShape &tile) {
   return IsPhysicalTile(tile) && (*tirx::as_const_int(tile[0]) >= 16 ||
                                   *tirx::as_const_int(tile[1]) == 32);

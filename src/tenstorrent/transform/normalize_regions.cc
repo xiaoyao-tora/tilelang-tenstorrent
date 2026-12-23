@@ -393,14 +393,17 @@ private:
     if (!IsPhysicalTile(physical))
       ThrowUnsupported("Unsupported Tenstorrent physical tile shape");
     const size_t rank = region->region.size();
+    const bool allow_tail =
+        SupportsTileTail(physical, region->buffer->dtype, rank);
     for (size_t axis = rank > 2 ? rank - 2 : 0; axis < rank; ++axis) {
       const Range &range = region->region[axis];
       PrimExpr tile =
           make_const(range->min.dtype(), TileExtent(physical, rank, axis));
       const PrimExpr &size = region->buffer->shape[axis];
-      // Whole singleton axes represent keepdims results.
+      // Whole singleton axes represent keepdims results. Other partial
+      // pages are safe only at the logical boundary of a supported Tensor.
       bool boundary =
-          is_one(size) &&
+          (allow_tail || is_one(size)) &&
           loop_analyzer_.CanProveEqual(range->min, size - range->extent);
       if (!loop_analyzer_.CanProveEqual(floormod(range->min, tile), 0) ||
           (!boundary &&

@@ -69,7 +69,8 @@ InferTenstorrentTileGrid(const ffi::Array<PrimExpr> &shape,
     int64_t tile = TileExtent(tile_shape, shape.size(), axis);
     bool singleton =
         policy == TileCoveragePolicy::kSingletonAxes && extent == 1;
-    if (!singleton && extent % tile != 0)
+    if (policy != TileCoveragePolicy::kBoundaryPages && !singleton &&
+        extent % tile != 0)
       ThrowUnsupported(label + " shape axis " + std::to_string(axis) + " (" +
                        std::to_string(extent) +
                        ") requires a padding/mask contract");
@@ -80,10 +81,9 @@ InferTenstorrentTileGrid(const ffi::Array<PrimExpr> &shape,
   return grid;
 }
 
-TTBufferMetadata
-InferTenstorrentBufferLayout(const TTBufferMetadata &metadata,
-                             TileCoveragePolicy storage_policy,
-                             const PhysicalShape &physical) {
+TTBufferMetadata InferTenstorrentBufferLayout(const TTBufferMetadata &metadata,
+                                              TileCoveragePolicy storage_policy,
+                                              const PhysicalShape &physical) {
   if (!metadata.defined() || !metadata->buffer.defined()) {
     ThrowMalformed("'tt.buffer_metadata_table' contains an undefined entry");
   }
@@ -167,10 +167,11 @@ InferTenstorrentBufferLayout(const TTBufferMetadata &metadata,
   }
 
   if (!IsSupportedStorageDType(metadata->buffer->dtype)) {
-    ThrowUnsupported("buffer '" + buffer_id +
-                     "' has an unsupported dtype; Device Lower supports "
-                     "bfloat16, float32, int32, uint32, uint16 and uint8 (movement only): " +
-                     DTypeRejectionReason(metadata->buffer->dtype));
+    ThrowUnsupported(
+        "buffer '" + buffer_id +
+        "' has an unsupported dtype; Device Lower supports "
+        "bfloat16, float32, int32, uint32, uint16 and uint8 (movement only): " +
+        DTypeRejectionReason(metadata->buffer->dtype));
   }
 
   if (kind == "compute_fragment") {
@@ -184,19 +185,21 @@ InferTenstorrentBufferLayout(const TTBufferMetadata &metadata,
   ffi::Array<PrimExpr> tile_shape = metadata->tile_shape;
   ffi::String tile_shape_origin = metadata->tile_shape_origin;
   if (tile_shape.empty()) {
-    tile_shape = physical.empty() ? PhysicalShape{Integer(32), Integer(32)}
-                                  : physical;
+    tile_shape =
+        physical.empty() ? PhysicalShape{Integer(32), Integer(32)} : physical;
     tile_shape_origin = "inferred";
   } else if (!physical.empty() && IsPhysicalTile(tile_shape) &&
              !ffi::StructuralEqual()(tile_shape, physical)) {
     if (!IsDefaultTile(physical))
-      ThrowUnsupported("tt.tile_shape must match the kernel physical tile shape");
+      ThrowUnsupported(
+          "tt.tile_shape must match the kernel physical tile shape");
     ThrowUnsupported("buffer '" + buffer_id +
                      "' does not use the supported 32x32 tile shape");
   }
   if (IsPhysicalTile(tile_shape) && !IsDefaultTile(tile_shape) &&
       (kind == "compute_fragment" ||
-       (rank != 2 && !(rank == 1 && storage_policy == TileCoveragePolicy::kSingletonAxes))))
+       (rank != 2 &&
+        !(rank == 1 && storage_policy != TileCoveragePolicy::kWholeTiles))))
     ThrowUnsupported(
         "non-32x32 physical tiles require rank-2 Tensor and shared buffers");
   TileCoveragePolicy policy = kind == "compute_fragment"

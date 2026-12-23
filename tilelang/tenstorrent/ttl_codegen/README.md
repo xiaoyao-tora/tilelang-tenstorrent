@@ -294,7 +294,7 @@ A 32×48 input transposed with 16×16 tiles changes the grid from 2×3
 to 3×2. Rectangular tiles would also require swapping the physical tile
 dimensions, which this transpose path does not implement.
 
-Operator and dtype constraints still apply. Use aligned full tiles.
+Use aligned full tiles for the non-default geometries above.
 Short 16-wide tiles, UINT8 and smaller BFP tiles require direct movement.
 BFP payload accounting includes the mantissas and one exponent byte per
 16 elements, with the exponent section rounded up to 16 bytes per tile.
@@ -322,6 +322,30 @@ set to false. A transposed physical layout needs a separate conversion.
 TTNN 0.77.0 lacks a tile argument on `empty`, so automatic allocation for
 non-default geometry uploads a zero tensor. Supply a preallocated output
 to avoid this transfer.
+
+## Partial boundary pages
+
+For rank-2 BF16 and FP32 shared computations with native 32×32 tiles,
+the Tensor ABI keeps logical extents and the DFB uses a ceiling-divided
+grid. For example, adding two 33×45 inputs writes four complete pages
+to a TTNN Tensor with padded shape 64×64. TTNN exposes the 33×45 logical
+result. The adapter checks the padded stride. A partial transfer must
+end at the logical Tensor boundary so an export cannot overwrite a
+neighboring slice. Page starts must remain tile-aligned.
+
+For sum and max, the reader initializes the unused lanes along the reduced
+axis to zero and negative infinity respectively. For shared GEMM it writes
+zero to the unused K lanes of both operands, accounting for transpose B.
+These stores use the reserved L1 block after the read barrier and before
+publication. They do not mutate the caller's input. Independent output
+lanes in elementwise and GEMM M/N tails need no reader stores.
+
+Use direct Tensor loads for a partial contracted dimension. An intermediate
+computed block can have arbitrary values in its inactive lanes and needs a
+separate mask before reduction. Incompatible neutral values require separate
+input streams. Dynamic shapes, fragments with tails, packed BFP and
+inter-core payloads with partial pages remain outside this path.
+Query this subset with `shape_class="static_tail"` in `lower_capability`.
 
 ## Full-K FP32 accumulation
 

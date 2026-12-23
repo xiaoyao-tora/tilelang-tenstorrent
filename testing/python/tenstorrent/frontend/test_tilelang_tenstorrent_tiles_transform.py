@@ -359,8 +359,11 @@ def test_capture_preserves_unpadded_broadcast_for_layout_capability():
     (block,) = _blocks(captured)
     assert _effects_by_name(block.reads) == {"A": [64, 256], "B": [1, 256]}
     normalized = tt_transform.NormalizeTenstorrentBufferMetadata()(captured)
-    with pytest.raises(NotImplementedError, match="padding/mask contract"):
-        tt_transform.InferTenstorrentTensorLayout()(normalized)
+    inferred = tt_transform.InferTenstorrentTensorLayout()(normalized)
+    table = inferred["main"].attrs["tt.buffer_metadata_table"]
+    (operand,) = [item for item in table if item.buffer.name == "B"]
+    assert _integers(operand.buffer.shape) == [1, 256]
+    assert _integers(operand.tile_grid_shape) == [1, 8]
 
 
 @pytest.mark.parametrize("kind", ["transpose", "offset", "coordinate", "gather", "recurrence", "unknown_call"])

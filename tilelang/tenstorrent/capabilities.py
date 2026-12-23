@@ -203,8 +203,19 @@ def lower_capability(
             return reject("Short 16-wide tiles support only pure data movement")
     if operation == "elementwise" and rank != 2:
         return reject("Tenstorrent elementwise requires a rank-2 T.Tiles domain")
-    if shape_class != "static_tile_aligned":
-        return reject("Device Lower requires positive static tile-aligned shapes; padding/masks are not implemented")
+    if shape_class == "static_tail":
+        if (
+            rank != 2
+            or operation not in ("copy", "elementwise", "reduce", "gemm")
+            or input_dtype not in FLOAT_DTYPES
+            or output_dtype not in FLOAT_DTYPES
+            or any(pair != (32, 32) for pair in (tile, rhs, out))
+            or (input_value_kind, output_value_kind) != ("shared", "shared")
+            or (operation == "reduce" and reduction_kind not in ("sum", "max"))
+        ):
+            return reject("Static tails require native rank-2 shared floating operations and 32x32 tiles")
+    elif shape_class != "static_tile_aligned":
+        return reject("Device Lower requires positive static tile-aligned shapes; use static_tail for supported padding/masks")
     if memory_layout != "interleaved" or sharded or not compact or aliased:
         return reject("Device Lower requires compact interleaved storage without sharding or cross-Buffer aliases")
     if materialization != "exact_dtype":

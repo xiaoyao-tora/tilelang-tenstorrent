@@ -148,6 +148,14 @@ class TTNNKernelAdapter(BaseKernelAdapter):
         actual_tile = tuple(map(int, tile.tile_shape))
         if actual_tile != abi.tile_shape:
             raise ValueError(f"Tenstorrent argument {index} tile mismatch: expected {abi.tile_shape}, got {actual_tile}")
+        # Whole-page DMA uses a compact grid. A different padded stride
+        # would move the second tile row, even for matching logical shapes.
+        if len(abi.shape) in (1, 2) and any(d % t for d, t in zip(reversed(abi.shape), reversed(actual_tile))):
+            logical = (1, *abi.shape) if len(abi.shape) == 1 else abi.shape
+            expected = tuple((d + t - 1) // t * t for d, t in zip(logical, actual_tile, strict=True))
+            padded = tuple(map(int, getattr(tensor, "padded_shape", ())))
+            if padded != expected:
+                raise ValueError(f"Tenstorrent argument {index} padded shape mismatch: expected {expected}, got {padded}")
         # TensorABI and generated CB descriptors use the default face order,
         # even for a square tile whose dimensions survive a transpose.
         for flag in ("transpose_of_faces", "transpose_within_face"):

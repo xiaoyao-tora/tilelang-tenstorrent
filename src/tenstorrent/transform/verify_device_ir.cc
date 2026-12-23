@@ -1364,8 +1364,15 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
               output->tile_shape),
           "dfb_compute tile shape mismatch");
   auto shape = ComputeShape(call, "tt.logical_domain");
+  auto coverage = [&](const DFBDescriptor &dfb) {
+    if (allow_stream_inplace && dfb->storage_format.empty() &&
+        SupportsTileTail(dfb->tile_shape, dfb->element_dtype,
+                         dfb->block_shape_in_tiles.size()))
+      return TileCoveragePolicy::kBoundaryPages;
+    return TileCoveragePolicy::kSingletonAxes;
+  };
   VerifyTileGrid(shape, output->block_shape_in_tiles, "dfb_compute output",
-                 output->tile_shape);
+                 output->tile_shape, coverage(output));
   ffi::String kind = ComputeString(call, "tt.compute_kind");
   for (const auto &operand : operands) {
     Check(kind == "gemm" ||
@@ -1404,7 +1411,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   for (size_t i = 0; i < input_shapes.size(); ++i) {
     auto input_shape = input_shapes[i];
     VerifyTileGrid(input_shape, operands[i + 1]->block_shape_in_tiles,
-                   "dfb_compute input", operands[i + 1]->tile_shape);
+                   "dfb_compute input", operands[i + 1]->tile_shape,
+                   coverage(operands[i + 1]));
     shape_by_input.emplace(operands[i + 1]->dfb_id, input_shape);
     if (!maps_value.has_value())
       continue;
@@ -1683,6 +1691,14 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
                 ffi::StructuralEqual()(a[n - (ta ? 1 : 2)], c[n - 2]) &&
                 ffi::StructuralEqual()(b[n - (tb ? 2 : 1)], c[n - 1]),
             "GEMM M/N/K tile-grid mismatch");
+      // Different logical dimensions can round to the same physical grid.
+      if (n == 2) {
+        const auto &lhs = input_shapes[0], &rhs = input_shapes[1];
+        Check(ffi::StructuralEqual()(lhs[ta ? 0 : 1], rhs[tb ? 1 : 0]) &&
+                  ffi::StructuralEqual()(lhs[ta ? 1 : 0], shape[0]) &&
+                  ffi::StructuralEqual()(rhs[tb ? 0 : 1], shape[1]),
+              "GEMM logical M/N/K mismatch");
+      }
       for (size_t i = 0; i + 2 < n; ++i)
         Check(ffi::StructuralEqual()(a[i], b[i]) &&
                   ffi::StructuralEqual()(a[i], c[i]),
@@ -4417,7 +4433,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
       VerifyDFBTable(dfbs, tensor_table, launch_grid, true, false);
   for (const auto &[id, tensor] : tensor_table) {
     VerifyTileGrid(tensor->shape, tensor->tile_grid_shape, "Tensor",
-                   tensor->tile_shape);
+                   tensor->tile_shape,
+                   tensor->storage_format.empty() &&
+                       SupportsTileTail(tensor->tile_shape, tensor->dtype,
+                                        tensor->shape.size())
+                       ? TileCoveragePolicy::kBoundaryPages
+                       : TileCoveragePolicy::kSingletonAxes);
   }
   for (const auto &[id, dfb] : dfb_table)
     Check(IsPhysicalTile(dfb->tile_shape), "invalid DFB physical tile shape");
@@ -4661,6 +4682,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   struct InputShapeUse {
     LocalKey key;
     ffi::Array<PrimExpr> shape;
+    bool needs_neutral_padding;
   };
   std::vector<InputShapeUse> input_shape_uses;
   std::map<LocalKey, int64_t> producer_events;
@@ -5132,6 +5154,26 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
         for (size_t axis = 0; axis < tensor->shape.size(); ++axis) {
           const PrimExpr &start = starts[axis];
           const PrimExpr &extent = extents[axis];
+          const int64_t page =
+              TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
+          const int64_t size = RequireStaticInteger(tensor->shape[axis],
+                                                    "Tensor dimension");
+          if (axis >= leading && IsDefaultTile(tensor->tile_shape) &&
+              (size % page || (as_const_int(extent) &&
+                               *as_const_int(extent) % page))) {
+            // A partial page may touch padding only at the physical edge.
+            // Never let a store overwrite adjacent logical Tensor elements.
+            const auto *offset = as_const_int(start);
+            const auto *length = as_const_int(extent);
+            Check(offset && length && *length > 0 && *offset % page == 0 &&
+                      (*length % page == 0 || *offset == size - *length) &&
+                      1 + (*length - 1) / page ==
+                          RequireStaticInteger(
+                              dfb->block_shape_in_tiles[axis - leading],
+                              "DFB tile count"),
+                  "partial tile transfer must cover whole pages up to the "
+                  "Tensor boundary");
+          }
           if (!IsDefaultTile(tensor->tile_shape) && axis >= leading) {
             auto tile =
                 TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
@@ -5889,9 +5931,22 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                             typed.value().size() == call->args.size() - 1,
                         "dfb_compute input shapes must cover every input "
                         "operand");
-                  for (size_t index = 1; index < call->args.size(); ++index)
-                    input_shape_uses.push_back({consumer_key(id(call, index)),
-                                                typed.value()[index - 1]});
+                  auto kind = ComputeString(call, "tt.compute_kind");
+                  for (size_t index = 1; index < call->args.size(); ++index) {
+                    const auto &shape = typed.value()[index - 1];
+                    const auto &tile = dfb_table.at(id(call, index))->tile_shape;
+                    int64_t axis = -1;
+                    if (kind == "reduce" && index == 1)
+                      axis = ComputeInteger(call, "tt.reduce_axis");
+                    if (kind == "gemm" && index <= 2)
+                      axis = index == 1 ? !ComputeInteger(call, "tt.transpose_a")
+                                        : ComputeInteger(call, "tt.transpose_b");
+                    bool tail = shape.size() == 2 && axis >= 0 && axis < 2 &&
+                                RequireStaticInteger(shape[axis], "input extent") %
+                                    TileExtent(tile, 2, axis) != 0;
+                    input_shape_uses.push_back(
+                        {consumer_key(id(call, index)), shape, tail});
+                  }
                 }
               } else if (call->op.same_as(compute_value()) ||
                          call->op.same_as(compute_value_gemm())) {
@@ -6377,6 +6432,10 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
         "cross-slot Device transaction dependency cycle");
   for (const InputShapeUse &use : input_shape_uses) {
     auto loaded = tensor_load_shapes.find(use.key);
+    if (use.needs_neutral_padding && loaded == tensor_load_shapes.end())
+      TVM_FFI_THROW(NotImplementedError)
+          << "A partial reduction or GEMM K axis requires a direct Tensor "
+             "load so the reader can initialize padding";
     if (loaded != tensor_load_shapes.end()) {
       Check(
           IsCompatibleLogicalInput(loaded->second, use.shape),

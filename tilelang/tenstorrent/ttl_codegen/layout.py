@@ -45,7 +45,8 @@ def plan_tensor_layout(tensor, launch_grid) -> TensorLayoutPlan:
         raise ValueError("Tensor and launch extents must be positive")
     if len(tile) != 2 or tile[0] not in (1, 2, 4, 8, 16, 32) or tile[1] not in (16, 32):
         raise NotImplementedError("Unsupported physical Tensor tile shape")
-    if any(extent != 1 and extent % tile_size for extent, tile_size in zip(shape[-2:], tile)):
+    tail = len(shape) == 2 and tile == (32, 32) and not str(tensor.storage_format) and str(tensor.dtype) in ("float32", "bfloat16")
+    if not tail and any(extent != 1 and extent % tile_size for extent, tile_size in zip(shape[-2:], tile)):
         raise NotImplementedError("TTL basic Tensor ABI requires whole tiles without tail padding")
     expected = shape[:-2] + tuple(1 + (extent - 1) // tile_size for extent, tile_size in zip(shape[-2:], tile))
     if grid != expected:
@@ -78,8 +79,8 @@ def plan_tensor_slice(shape, tile_shape, offsets, extents, block_shape, *, tile_
     for offset, extent, size, scale in zip(offsets, extents, shape, scales):
         if extent <= 0 or extent > int(size):
             raise ValueError("Tensor slice is outside the logical domain")
-        if extent % scale and int(size) != 1:
-            raise NotImplementedError("Tensor slice requires tile-aligned extents")
+        if extent % scale and (not isinstance(offset, (int, tirx.IntImm)) or int(offset) + extent != int(size)):
+            raise NotImplementedError("Partial tile transfers must end at the Tensor boundary")
         if isinstance(offset, (int, tirx.IntImm)):
             if int(offset) < 0 or int(offset) + extent > int(size):
                 raise ValueError("Tensor slice is outside the logical domain")

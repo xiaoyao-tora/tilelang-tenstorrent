@@ -37,9 +37,9 @@ accumulation compatibility are checked during lowering.
 
 `T.alloc_shared(..., annotations=...)` attaches metadata to Buffer data identity.
 The supported Tenstorrent keys are `tt.dfb_block_count` (an integer in `[1, 32]`)
-and `tt.tile_shape` (`(32, 32)`). Explicit Tenstorrent metadata requires positive
-static shared storage with tile-aligned final axes. Leading batch axes are
-untiled. `tt.tensor_backed` is not supported.
+and `tt.tile_shape` (default `(32, 32)`). Shared storage requires positive
+static extents. See [physical tiles and boundary pages](../../tilelang/tenstorrent/ttl_codegen/README.md#physical-tiles)
+for per-operation alignment rules. Leading batch axes are untiled. `tt.tensor_backed` is not supported.
 
 Allocation metadata is recorded under `tl.alloc_buffer_annotations` and retained
 by the common `LowerOpaqueBlock` pass. Buffers with identical names retain

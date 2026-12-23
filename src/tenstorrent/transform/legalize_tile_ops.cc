@@ -128,7 +128,7 @@ void ValidateElementwiseExpression(const Buffer &output,
 void ValidateRegion(const BufferRegion &region, const std::string &owner,
                     bool allow_fragment = false, bool require_full = true,
                     const PhysicalShape &physical = {Integer(32), Integer(32)},
-                    bool keepdims = false) {
+                    bool keepdims = false, bool allow_tail = false) {
   const Buffer &buffer = region->buffer;
   Require(buffer.scope() == "shared" || buffer.scope() == "shared.dyn" ||
               (allow_fragment && buffer.scope() == "local.fragment"),
@@ -160,6 +160,8 @@ void ValidateRegion(const BufferRegion &region, const std::string &owner,
         extent && extent->value > 0 &&
             (extent->value % TileExtent(physical, buffer->shape.size(), axis) ==
                  0 ||
+             (allow_tail && buffer.scope() != "local.fragment" &&
+              SupportsTileTail(physical, buffer->dtype, buffer->shape.size())) ||
              ((keepdims ||
                (allow_fragment && buffer.scope() == "local.fragment")) &&
               extent->value == 1)),
@@ -849,13 +851,13 @@ Stmt MakeCompute(const BufferRegion &output,
     ValidateDType(output->buffer->dtype);
   else
     ValidateRegion(output, "compute output", true, true, physical,
-                   kind->value == "reduce");
+                   kind->value == "reduce", true);
   ffi::Array<PrimExpr> arguments{output->ToPrimExpr()};
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
   for (const BufferRegion &input : inputs) {
     ValidateRegion(input, "compute input", true, false,
                    input_tiles.empty() ? physical : input_tiles[input_shapes.size()],
-                   kind->value == "elementwise" || kind->value == "typecast");
+                   kind->value == "elementwise" || kind->value == "typecast", true);
     arguments.push_back(input->ToPrimExpr());
     ffi::Array<PrimExpr> shape;
     for (const Range &range : input->region)
@@ -1132,11 +1134,11 @@ private:
                     gemm->b_.scope() != "local.fragment",
                 "subtile GEMM requires shared buffers");
       Require(gemm->m_ > 0 && gemm->n_ > 0 && gemm->k_ > 0 &&
-                  gemm->m_ % TileExtent(c, 2, 0) == 0 &&
-                  gemm->n_ % TileExtent(c, 2, 1) == 0 &&
-                  gemm->k_ % TileExtent(a, 2, 1) == 0,
-              "GEMM M/N/K must be positive multiples of the physical tile "
-              "dimensions");
+                  ((IsDefaultTile(a) && IsDefaultTile(b) && IsDefaultTile(c)) ||
+                   (gemm->m_ % TileExtent(c, 2, 0) == 0 &&
+                    gemm->n_ % TileExtent(c, 2, 1) == 0 &&
+                    gemm->k_ % TileExtent(a, 2, 1) == 0)),
+              "GEMM M/N/K must be positive and subtile GEMMs tile-aligned");
       Require((is_zero(gemm->clearAccum_) || is_one(gemm->clearAccum_)) &&
                   gemm->kPack_ == 1 && gemm->wgWait_ == 0 && !gemm->isWgmma_ &&
                   !gemm->isTcgen05_ && !gemm->mbar_.defined() &&

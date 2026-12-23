@@ -415,3 +415,18 @@ def test_ttnn_requires_verifiable_default_tile(monkeypatch):
         with pytest.raises(ValueError, match="Cannot verify physical tile"):
             adapter(tensor, tensor)
     assert compiled.calls == []
+
+
+@pytest.mark.parametrize("shape,padded", [((33, 45), (64, 64)), ((45,), (32, 64))])
+def test_boundary_page_requires_compact_padded_grid(monkeypatch, shape, padded):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    adapter.tensor_abi = tuple(replace(abi, shape=shape) for abi in adapter.tensor_abi)
+    device = _Device()
+    tensors = [adapter._allocate_output(abi, device) for abi in adapter.tensor_abi]
+    for tensor in tensors:
+        tensor.padded_shape = padded
+    assert adapter(*tensors) is tensors[-1]
+    tensors[-1].padded_shape = (*padded[:-1], 96)
+    with pytest.raises(ValueError, match="padded shape mismatch"):
+        adapter(*tensors)
+    assert len(compiled.calls) == 1

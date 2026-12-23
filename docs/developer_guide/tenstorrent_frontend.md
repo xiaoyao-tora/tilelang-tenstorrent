@@ -17,10 +17,12 @@ dialect retain their existing behavior.
 
 Allocation annotations describe storage, independently of compute metadata.
 `tt.dfb_block_count` must be an integer in `[1, 32]`, and `tt.tile_shape`
-currently requires `(32, 32)`. Explicit metadata requires positive static,
-tile-aligned shared storage. Metadata normalization follows Buffer identity
-across SBlock allocations and statement-level allocations produced by
-`LowerOpaqueBlock`; buffer names are not identities.
+defaults to `(32, 32)`. Use positive static extents. The [physical tile
+table](../../tilelang/tenstorrent/ttl_codegen/README.md#physical-tiles)
+lists supported subtile shapes. Native BF16 and FP32 shared operations can
+also use [partial boundary pages](../../tilelang/tenstorrent/ttl_codegen/README.md#partial-boundary-pages).
+Metadata normalization follows Buffer identity across SBlock allocations
+and statement-level allocations produced by `LowerOpaqueBlock`.
 
 ## GEMM numerical requirements
 
