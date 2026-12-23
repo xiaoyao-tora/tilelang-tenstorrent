@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from testing.python.tenstorrent._support.numeric import compile_numeric, physical_program, physical_transpose
+from tilelang.tenstorrent import language as T
 from tilelang.tenstorrent.capabilities import lower_capability
 
 pytestmark = pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
@@ -30,12 +31,50 @@ def test_repeated_integer_operand(arch, tile, dtype):
 
 
 @pytest.mark.parametrize(
-    "tile,dtype,fmt", [((1, 16), "uint8", ""), ((8, 16), "float32", ""), ((8, 32), "bfloat16", "bfp_bf8"), ((4, 16), "bfloat16", "bfp_bf4")]
+    "tile,dtype,fmt",
+    [((4, 16), "uint8", ""), ((8, 16), "float32", ""), ((32, 32), "bfloat16", "bfp_bf8"), ((32, 32), "bfloat16", "bfp_bf4")],
 )
 def test_transfer(arch, tile, dtype, fmt):
     artifact, adapter = compile_numeric(physical_program(tile, dtype, copy=True, fmt=fmt), arch)
     assert all(abi.tile_shape == tile for abi in adapter.tensor_abi)
     assert "ttl.store " not in str(artifact)
+
+
+def test_overlapping_dram_windows_require_aligned_pages(arch):
+    @T.prim_func
+    def main(A: T.Tensor((2, 48), "uint8"), C: T.Tensor((4, 32), "uint8")):
+        T.annotate_tile_shape((1, 16))
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((2, 32), "uint8")
+            for k in T.serial(2):
+                T.copy(A[:, k * 16 : k * 16 + 32], a)
+                T.copy(a, C[k * 2 : k * 2 + 2, :])
+
+    # DRAM page 1 lands at CB offsets 16 and 0 in consecutive iterations.
+    with pytest.raises(NotImplementedError, match="DRAM read.*16-byte"):
+        compile_numeric(main, arch)
+
+
+@pytest.mark.parametrize(
+    "tile,dtype,fmt,page",
+    [
+        ((2, 16), "uint8", "", 32),
+        ((1, 16), "bfloat16", "", 32),
+        ((8, 32), "bfloat16", "bfp_bf8", 272),
+        ((4, 16), "bfloat16", "bfp_bf4", 48),
+        ((16, 32), "bfloat16", "bfp_bf8", 544),
+        ((16, 32), "bfloat16", "bfp_bf4", 288),
+    ],
+)
+def test_dram_read_stride(arch, tile, dtype, fmt, page):
+    alignment = 32 if arch == "wormhole_b0" else 64
+    program = physical_program(tile, dtype, copy=True, fmt=fmt)
+    if page % alignment:
+        with pytest.raises(NotImplementedError, match=f"DRAM read.*{page}-byte.*{alignment} bytes"):
+            compile_numeric(program, arch)
+    else:
+        _, adapter = compile_numeric(program, arch)
+        assert adapter.tensor_abi[0].tile_shape == tile
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,29 @@ from __future__ import annotations
 from .layout import plan_tensor_layout, tile_dtype
 
 
+def validate_dram_read(tensor, arch: str) -> None:
+    """Check the compact CB page stride against TT-Metal's NoC read alignment."""
+    if str(tensor.memory_space) != "dram":
+        return
+    # Interleaved DRAM pages are aligned individually. TT-Lang increments the
+    # destination by the payload size, so the low address bits must stay fixed.
+    alignment = {"wormhole_b0": 32, "blackhole": 64}[arch]
+    height, width = map(int, tensor.tile_shape)
+    elements = height * width
+    fmt = str(tensor.storage_format)
+    if fmt:
+        # Match PhysicalCapacityBytes and ttcore::TileType::getSizeBytes.
+        exponent_bytes = ((elements // 16 + 15) // 16) * 16
+        page_bytes = exponent_bytes + {"bfp_bf8": elements, "bfp_bf4": elements // 2}[fmt]
+    else:
+        page_bytes = elements * tensor.dtype.bits // 8
+    if page_bytes % alignment:
+        raise NotImplementedError(
+            f"{arch} DRAM read of Tensor {tensor.global_arg_index} with {height}x{width} {fmt or tensor.dtype} "
+            f"uses a {page_bytes}-byte CB page. Compact reads require a page stride divisible by {alignment} bytes"
+        )
+
+
 class TTLTypeConverter:
     def __init__(self, bindings, context) -> None:
         self.bindings = bindings

@@ -25,7 +25,7 @@ from .resources import (
 )
 from .scalar import ScalarEmitter
 from .stmt import TTLStatementEmitterMixin
-from .types import TTLTypeConverter
+from .types import TTLTypeConverter, validate_dram_read
 
 
 class TTLFunctionEmitter(TTLStatementEmitterMixin):
@@ -261,6 +261,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             read = name == "tl.tt.tensor_to_dfb_nd"
             tensor_operand, dfb_operand = (call.args[0], call.args[1]) if read else (call.args[1], call.args[0])
             tensor_id = self.resource_id(tensor_operand, "tl.tt.tensor_ref")
+            if read:
+                validate_dram_read(self.tensors[tensor_id], str(self.device_mod.attrs["tt.target_arch"]))
             dfb_id = self.dfb_id(dfb_operand)
             starts = list(call.annotations["tt.starts"])
             extents = list(call.annotations["tt.extents"])

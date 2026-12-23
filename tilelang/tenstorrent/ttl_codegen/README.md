@@ -247,6 +247,13 @@ Short 16-wide tiles, UINT8 and smaller BFP tiles require direct movement.
 BFP payload accounting includes the mantissas and one exponent byte per
 16 elements, with the exponent section rounded up to 16 bytes per tile.
 
+DRAM reads into a compact circular buffer also require a physical page size
+divisible by 32 bytes on Wormhole B0 or 64 bytes on Blackhole. This keeps the
+low address bits of each DRAM source and L1 destination equal. For example,
+2×16 UINT8 pages work on Wormhole B0, while 4×16 UINT8 pages work on both.
+TTL emission rejects unsupported strides even when the logical payload fits
+in L1. This restriction applies to reads from DRAM, including BFP storage.
+
 Pass `tile=ttnn.Tile((16, 32))` when uploading the inputs in this example.
 The adapter validates the physical dimensions of inputs and outputs.
 TTNN 0.77.0 lacks a tile argument on `empty`, so automatic allocation for
