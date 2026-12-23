@@ -810,23 +810,18 @@ public:
     });
   }
 
-  void EliminateDeadWrites() {
-    if (compute_value_mode_) {
-      EliminateDeadValueWrites();
-      return;
-    }
-    std::unordered_set<int64_t> live;
-    std::unordered_map<int64_t, std::vector<int64_t>> inputs;
+  // In both formation modes a collective result depends on its local
+  // contribution as well as the DFBs delivered by the transport.
+  void CollectDFBInputs(
+      std::unordered_map<int64_t, std::vector<int64_t>> &inputs) {
     VisitComputeProducers([&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(tenstorrent::dfb_compute())) {
         int64_t output = *as_const_int(call->args[0]);
         for (size_t i = 1; i < call->args.size(); ++i)
           inputs[output].push_back(*as_const_int(call->args[i]));
-      } else if (call->op.same_as(tenstorrent::dfb_local_copy())) {
-        inputs[*as_const_int(call->args[1])].push_back(
-            *as_const_int(call->args[0]));
-      } else if (call->op.same_as(tenstorrent::dfb_gather_copy())) {
+      } else if (call->op.same_as(tenstorrent::dfb_local_copy()) ||
+                 call->op.same_as(tenstorrent::dfb_gather_copy())) {
         inputs[*as_const_int(call->args[1])].push_back(
             *as_const_int(call->args[0]));
       } else if (call->op.same_as(tenstorrent::dfb_collective_reduce())) {
@@ -835,6 +830,16 @@ public:
         inputs[output].push_back(*as_const_int(call->args[1]));
       }
     });
+  }
+
+  void EliminateDeadWrites() {
+    if (compute_value_mode_) {
+      EliminateDeadValueWrites();
+      return;
+    }
+    std::unordered_set<int64_t> live;
+    std::unordered_map<int64_t, std::vector<int64_t>> inputs;
+    CollectDFBInputs(inputs);
     for (const auto &state : accumulators_) {
       if (state.output_id < 0)
         ThrowMalformed("accumulator has no final materialization");
@@ -2497,14 +2502,7 @@ private:
       inputs[seed].push_back(feedback);
     // Compute values are immutable definitions. Retain their predecessor chains
     // and all input lifetimes even when a value only feeds another fragment.
-    VisitComputeProducers([&](const Call &typed) {
-      const CallNode *call = typed.get();
-      if (call->op.same_as(dfb_compute())) {
-        int64_t out = *as_const_int(call->args[0]);
-        for (size_t i = 1; i < call->args.size(); ++i)
-          inputs[out].push_back(*as_const_int(call->args[i]));
-      }
-    });
+    CollectDFBInputs(inputs);
     std::function<void(int64_t)> mark = [&](int64_t id) {
       if (!live.insert(id).second)
         return;
@@ -2524,6 +2522,8 @@ private:
     VisitTensorExports(mark);
     for (const PipeEndpoint &endpoint : endpoints_)
       mark(endpoint.dfb_id);
+    for (int64_t id : observable_resources_)
+      mark(id);
     auto keep = [&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(compute_value()) ||
