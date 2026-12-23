@@ -284,3 +284,58 @@ def normalize_matmul_startup(function, ir):
     if first.block != entry or normalized[0][0] != first or sum(name == startup for _, name in normalized) != 1:
         raise RuntimeError("Expected exactly one unconditional matmul hardware startup at kernel entry")
     function.operation.verify()
+
+
+def lower_repack_layouts(module, bindings, expected):
+    """Resolve raw offsets after TT-Lang assigns the two physical CBs.
+
+    The pinned raw-element lowering assumes two 16x16 faces per face row,
+    overrunning 32x16 and 8x32 pages. Each supported rectangle is a sequence
+    of 16-column strips of the tile's height. Adjacent tiles concatenate
+    those strips. Only replace addresses in the marked data movement loop.
+    """
+    ir, arith = bindings.ir, bindings.arith
+    loops = []
+
+    def visit(op):
+        if op.name == "scf.for" and "tilelang.repack_layout" in op.attributes:
+            loops.append(op)
+        return ir.WalkResult.ADVANCE
+
+    module.operation.walk(visit)
+    if len(loops) != expected:
+        raise RuntimeError("TT-Lang changed the repack loop count")
+    for loop in loops:
+        _lower_repack_layout(loop, ir, arith)
+    module.operation.verify()
+
+
+def _lower_repack_layout(loop, ir, arith):
+    h, width, out_h, out_width, cols, transpose = loop.attributes["tilelang.repack_layout"]
+    outer = loop.regions[0].blocks[0]
+    inner = outer
+    if cols != 1:
+        (nested,) = [op for op in outer.operations if op.operation.name == "scf.for"]
+        inner = nested.body
+    (load,) = [op.operation for op in inner.operations if op.operation.name == "ttkernel.load_from_l1"]
+    (store,) = [op.operation for op in inner.operations if op.operation.name == "ttkernel.store_to_l1"]
+    with ir.InsertionPoint(load), load.location:
+        i32 = ir.IntegerType.get_signless(32)
+
+        def constant(value):
+            return arith.ConstantOp(i32, value).result
+
+        row = arith.index_cast(i32, outer.arguments[0])
+        col = arith.index_cast(i32, inner.arguments[0]) if cols != 1 else constant(0)
+        face = constant(16)
+
+        def offset(i, j, height, span):
+            height = constant(height)
+            base = arith.muli(arith.divui(i, height), constant(span // 16))
+            strip = arith.addi(base, arith.divui(j, face))
+            line = arith.addi(arith.muli(strip, height), arith.remui(i, height))
+            return arith.addi(arith.muli(line, face), arith.remui(j, face))
+
+        load.operands[1] = offset(row, col, h, width)
+        store.operands[2] = offset(col, row, out_h, out_width) if transpose else load.operands[1]
+    del loop.attributes["tilelang.repack_layout"]

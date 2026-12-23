@@ -309,6 +309,7 @@ struct LoopCarriedValuePlan {
 };
 
 struct StructuredSlotScope {
+  size_t resource_begin;
   ffi::Array<Stmt> compute;
   ffi::Array<Stmt> transfer;
   ffi::Array<Stmt> pipe;
@@ -799,6 +800,16 @@ public:
       AddReleases(&pipe_, "brisc");
   }
 
+  // Data movement may also define DFBs. Include those edges in the same
+  // backwards liveness walk as TRISC, before allocating storage or releases.
+  void VisitComputeProducers(const std::function<void(const Call &)> &visit) {
+    VisitDeviceCalls(Body(compute_), visit);
+    VisitDeviceCalls(Body(pipe_), [&](const Call &call) {
+      if (call->op.same_as(dfb_compute()))
+        visit(call);
+    });
+  }
+
   void EliminateDeadWrites() {
     if (compute_value_mode_) {
       EliminateDeadValueWrites();
@@ -806,7 +817,7 @@ public:
     }
     std::unordered_set<int64_t> live;
     std::unordered_map<int64_t, std::vector<int64_t>> inputs;
-    VisitDeviceCalls(Body(compute_), [&](const Call &typed) {
+    VisitComputeProducers([&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(tenstorrent::dfb_compute())) {
         int64_t output = *as_const_int(call->args[0]);
@@ -859,6 +870,7 @@ public:
     };
     compute_ = FilterDeviceCalls(compute_, keep);
     transfer_ = FilterDeviceCalls(transfer_, keep);
+    pipe_ = FilterDeviceCalls(pipe_, keep);
     live_ = std::move(live);
     std::fill(tensor_reads_.begin(), tensor_reads_.end(), false);
     for (const ffi::Array<Stmt> *body : {&transfer_, &pipe_})
@@ -1233,7 +1245,7 @@ private:
     bool previous_materialization = stable_loop_materializations_;
     stable_loop_materializations_ = true;
     ++structured_loop_depth_;
-    statement_scopes_.push_back({});
+    statement_scopes_.push_back({resource_begin, {}, {}, {}});
     for (const LoopCarriedValuePlan &state : loop_states)
       DefineLoopStateInput(state);
     PlanImpl(loop->body);
@@ -1266,21 +1278,27 @@ private:
                          "' changes shape or dtype");
 
       int64_t predecessor = entry;
-      bool needs_feedback = resources_[output].producer == "trisc" &&
-                            resources_[output].consumer == "trisc" &&
-                            is_one(Capacity(resources_[output])) &&
-                            (extent > 1 || ScopeReadsDFB(scope, output));
+      // A repacked result is published on BRISC. Both the seed and the
+      // backedge must still use the same TRISC-owned recurrence FIFO.
+      bool repacked = repack_outputs_.count(output);
+      bool needs_feedback =
+          repacked || (resources_[output].producer == "trisc" &&
+                       resources_[output].consumer == "trisc" &&
+                       is_one(Capacity(resources_[output])) &&
+                       (extent > 1 || ScopeReadsDFB(scope, output)));
       // A prior read (including the result of a preceding loop) already
       // owns an acquisition outside the loop. Give the loop its own seed.
       // Nested one-block recurrences also need separate seeds so each
       // feedback copy can release its input before reusing the output FIFO.
-      if (acquired_entries.count(entry) ||
+      if (repacked || acquired_entries.count(entry) ||
           (needs_feedback && structured_loop_depth_ > 1) ||
           resources_[entry].producer != resources_[output].producer ||
           resources_[entry].consumer != resources_[output].consumer) {
         const ResourceVersion &next = resources_[output];
         ResourceVersion seed{next.metadata, next.producer, next.consumer,
                              std::nullopt};
+        if (repacked)
+          seed.producer = "trisc";
         seed.generation = generations_[next.metadata->buffer->data]++;
         seed.storage_identity = next.storage_identity;
         seed.loop_depth = structured_loop_depth_;
@@ -2368,7 +2386,8 @@ private:
         dfb_sources.insert(value_dfb_sources_[value].begin(),
                            value_dfb_sources_[value].end());
       } else {
-        int64_t id = ReadDFBOperand(input->buffer, call->span);
+        int64_t id = PrepareOperand(
+            call, index, ReadDFBOperand(input->buffer, call->span));
         dfb_inputs.emplace(input->buffer, id);
         dfb_args.push_back(Integer(id));
         dfb_shapes.push_back(input_shape);
@@ -2410,14 +2429,10 @@ private:
         int64_t storage = MakeValueStorage(output->buffer, call->span);
         dfb_roots_[storage] = roots;
         resources_[storage].consumer = "trisc";
-        Reserve(ComputeStatements(), storage, call->span);
         ffi::Array<PrimExpr> operation_args{Integer(storage)};
         for (const PrimExpr &arg : dfb_args)
           operation_args.push_back(arg);
-        ComputeStatements()->push_back(
-            Evaluate(Call(DataType::Void(), dfb_compute(), operation_args,
-                          attrs, call->span),
-                     call->span));
+        AppendCompute(operation_args, attrs, call->span);
         Wait(ComputeStatements(), storage, call->span);
         ffi::Map<ffi::String, ffi::ObjectRef> load_attrs{
             {"tt.compute_kind", StringImm("elementwise")},
@@ -2460,13 +2475,10 @@ private:
       output_id = Write(output->buffer, "trisc");
     }
     dfb_roots_[output_id] = roots;
-    Reserve(ComputeStatements(), output_id, call->span);
     ffi::Array<PrimExpr> args{Integer(output_id)};
     for (const PrimExpr &arg : dfb_args)
       args.push_back(arg);
-    ComputeStatements()->push_back(
-        Evaluate(Call(DataType::Void(), dfb_compute(), args, attrs, call->span),
-                 call->span));
+    AppendCompute(args, attrs, call->span);
   }
 
   void EliminateDeadValueWrites() {
@@ -2476,7 +2488,7 @@ private:
       inputs[seed].push_back(feedback);
     // Compute values are immutable definitions. Retain their predecessor chains
     // and all input lifetimes even when a value only feeds another fragment.
-    VisitDeviceCalls(Body(compute_), [&](const Call &typed) {
+    VisitComputeProducers([&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(dfb_compute())) {
         int64_t out = *as_const_int(call->args[0]);
@@ -2524,15 +2536,234 @@ private:
     };
     compute_ = FilterDeviceCalls(compute_, keep);
     transfer_ = FilterDeviceCalls(transfer_, keep);
+    pipe_ = FilterDeviceCalls(pipe_, keep);
     live_ = std::move(live);
   }
 
+  // A BRISC transform is a regular producer in the Device transaction
+  // graph. Preserve its source order with respect to peer sends, loops and
+  // guarded work. Never let two different consumer slots pop the same FIFO.
+  bool SingleReader(const Buffer &buffer) const {
+    int readers = 0;
+    VisitDeviceCalls(frontend_->body, [&](const Call &op) {
+      if (op->op.same_as(Copy::Get())) {
+        Copy copy = Downcast<Copy>(ParseOperator(op));
+        readers += copy->src->data.same_as(buffer->data);
+      } else if (op->op.same_as(tile_compute())) {
+        for (size_t i = 1; i < op->args.size(); ++i) {
+          auto input = NormalizeToAccessRegion(op->args[i], kAccessRead);
+          readers += input.region->buffer->data.same_as(buffer->data);
+        }
+      } else {
+        PostOrderVisit(op, [&](const ffi::ObjectRef &node) {
+          if (const auto *load = node.as<BufferLoadNode>())
+            readers += load->buffer->data.same_as(buffer->data);
+        });
+      }
+    });
+    return readers == 1;
+  }
+
+  enum class RepackKind { Snapshot, Pad, Column, Widen };
+
+  int64_t RepackStorage(int64_t like, RepackKind kind, const Span &span) {
+    const auto &src = resources_[like].metadata;
+    auto shape = src->buffer->shape;
+    auto grid = src->tile_grid_shape;
+    bool to_brisc = kind == RepackKind::Snapshot || kind == RepackKind::Column;
+    if (kind == RepackKind::Column) {
+      shape.push_back(Integer(1));
+      grid = {Integer(1 + (RequirePositiveStaticInteger(shape[0], "vector") - 1) /
+                              TileExtent(src->tile_shape, 2, 0)),
+              Integer(1)};
+    }
+    ffi::String name = ResourceIdentity(like) + ".repack." +
+                       std::to_string(repack_count_++);
+    DataType dtype = kind == RepackKind::Widen ? DataType::Float(32)
+                                              : src->buffer->dtype;
+    Buffer storage =
+        decl_buffer(shape, dtype, "tt_repack", "shared", std::nullopt, span);
+    TTBufferMetadata metadata(
+        name, storage, "logical_dfb_candidate", std::nullopt, src->tile_shape,
+        grid, "interleaved", std::nullopt, Integer(1), std::nullopt,
+        std::nullopt, "inferred", "inferred", "unset", "inferred", span);
+    int64_t id = resources_.size();
+    resources_.push_back({metadata, to_brisc ? "trisc" : "brisc",
+                          to_brisc ? "brisc" : "trisc", std::nullopt});
+    dfb_roots_[id] = dfb_roots_[like];
+    return id;
+  }
+
+  int64_t RepackSource(int64_t input, const Span &span) {
+    const Buffer &buffer = resources_[input].metadata->buffer;
+    // An outer generation may be the seed of a recurrence. Keep that
+    // acquisition on TRISC until the loop's backedge is known.
+    bool local = statement_scopes_.empty() ||
+                 static_cast<size_t>(input) >= statement_scopes_.back().resource_begin;
+    if (local && SingleReader(buffer)) {
+      resources_[input].consumer = "brisc";
+      return input;
+    }
+    int64_t snapshot = RepackStorage(input, RepackKind::Snapshot, span);
+    AppendLoopCopy(ComputeStatements(), input, snapshot, span);
+    return snapshot;
+  }
+
+  int64_t PrepareOperand(const Call &call, size_t index, int64_t input) {
+    const auto &attrs = call->annotations;
+    auto kind = Downcast<StringImm>(attrs.at("tt.compute_kind"))->value;
+    auto flag = [&](const char *key) {
+      return RequireStaticInteger(Downcast<PrimExpr>(attrs.at(key)), key);
+    };
+    int64_t axis;
+    ffi::String neutral = "sum";
+    if (kind == "reduce" && index == 1) {
+      axis = flag("tt.reduce_axis");
+      neutral = Downcast<StringImm>(attrs.at("tt.reduce_kind"))->value;
+    } else if (kind == "gemm" && index <= 2) {
+      axis = index == 1 ? !flag("tt.transpose_a") : flag("tt.transpose_b");
+    } else {
+      return input;
+    }
+    const auto src = resources_[input].metadata;
+    const auto &shape = src->buffer->shape;
+    // Short BF16 tiles cannot use the compute typecast. Widen in L1
+    // before doing any arithmetic so the entire reduction runs in FP32.
+    if (kind == "reduce" && TileExtent(src->tile_shape, 2, 0) == 8 &&
+        src->buffer->dtype == DataType::BFloat(16) &&
+        Downcast<StringImm>(attrs.at("tt.compute_dtype"))->value == "float32") {
+      int64_t source = RepackSource(input, call->span);
+      int64_t widened = RepackStorage(input, RepackKind::Widen, call->span);
+      Wait(PipeStatements(), source, call->span);
+      Reserve(PipeStatements(), widened, call->span);
+      ffi::Map<ffi::String, ffi::ObjectRef> cast{
+          {"tt.compute_kind", StringImm("typecast")},
+          {"tt.expression", WidenExpression(source, call->span)},
+          {"tt.input_shapes", ffi::Array<ffi::Array<PrimExpr>>{shape}},
+          {"tt.logical_domain", shape}};
+      PipeStatements()->push_back(Evaluate(
+          Call(DataType::Void(), dfb_compute(),
+               {Integer(widened), Integer(source)}, cast, call->span),
+          call->span));
+      return widened;
+    }
+    if (shape.size() != 2 || axis < 0 || axis > 1 ||
+        !IsDefaultTile(src->tile_shape) || !src->storage_format.empty() ||
+        RequirePositiveStaticInteger(shape[axis], "contracted extent") % 32 == 0)
+      return input;
+    // One neutral strip can be written directly after the Tensor read.
+    // Other consumers must see their own padding, never a modified source.
+    if (tensor_load_args_.count(input)) {
+      auto request = std::make_pair(axis, neutral);
+      if (reader_padding_.emplace(input, request).first->second == request)
+        return input;
+    }
+    int64_t source = RepackSource(input, call->span);
+    int64_t padded = RepackStorage(input, RepackKind::Pad, call->span);
+    AppendLoopCopy(PipeStatements(), source, padded, call->span);
+    return padded;
+  }
+
+  // A direct short BF16 cast uses the same lossless L1 conversion as
+  // a mixed-precision reduction. Leave composed expressions on TRISC.
+  bool PlanDirectRepack(const Call &call, const ffi::String &kind) {
+    if ((kind != "transpose" && kind != "typecast") || call->args.size() != 2)
+      return false;
+    BufferRegion output =
+        NormalizeToAccessRegion(call->args[0], kAccessWrite).region;
+    BufferRegion input =
+        NormalizeToAccessRegion(call->args[1], kAccessRead).region;
+    if (output->buffer.scope() == "local.fragment" ||
+        input->buffer.scope() == "local.fragment" ||
+        output->buffer->shape.size() != 2)
+      return false;
+    const auto &tile =
+        RequireMetadata(metadata_, output->buffer, "compute")->tile_shape;
+    if (kind == "transpose") {
+      if (TileExtent(tile, 2, 0) == TileExtent(tile, 2, 1))
+        return false;
+    } else {
+      auto expr = call->annotations.Get("tt.expression");
+      auto cast = expr.has_value() ? expr.value().as<CastNode>() : nullptr;
+      if (!cast || !cast->value.as<BufferLoadNode>() ||
+          TileExtent(tile, 2, 0) != 8 ||
+          input->buffer->dtype != DataType::BFloat(16) ||
+          output->buffer->dtype != DataType::Float(32) ||
+          !ffi::StructuralEqual()(input->buffer->shape, output->buffer->shape))
+        return false;
+    }
+    FullRegion(input);
+    FullRegion(output);
+    int64_t source = RepackSource(Read(input->buffer, "trisc"), call->span);
+    int64_t result = Write(output->buffer, "brisc");
+    repack_outputs_.insert(result);
+    dfb_roots_[result] = dfb_roots_[source];
+    auto attrs = call->annotations;
+    if (kind == "typecast")
+      attrs.Set("tt.expression", WidenExpression(source, call->span));
+    Wait(PipeStatements(), source, call->span);
+    Reserve(PipeStatements(), result, call->span);
+    PipeStatements()->push_back(Evaluate(
+        Call(DataType::Void(), dfb_compute(), {Integer(result), Integer(source)},
+             attrs, call->span),
+        call->span));
+    return true;
+  }
+
+  static PrimExpr WidenExpression(int64_t source, const Span &span) {
+    return Cast(DataType::Float(32), Call(DataType::BFloat(16), dfb_load(),
+                                         {Integer(source)}, {}, span));
+  }
+
+  void AppendCompute(ffi::Array<PrimExpr> args,
+                     ffi::Map<ffi::String, ffi::ObjectRef> attrs,
+                     const Span &span) {
+    const int64_t output = *as_const_int(args[0]);
+    const auto kind = Downcast<StringImm>(attrs.at("tt.compute_kind"))->value;
+    const auto &metadata = resources_[output].metadata;
+    const auto &tile = metadata->tile_shape;
+    bool vector = kind == "reduce" && metadata->buffer->shape.size() == 1 &&
+                  TileExtent(tile, 2, 0) != TileExtent(tile, 2, 1) &&
+                  is_one(Downcast<PrimExpr>(attrs.at("tt.reduce_axis")));
+    if (!vector) {
+      Reserve(ComputeStatements(), output, span);
+      ComputeStatements()->push_back(Evaluate(
+          Call(DataType::Void(), dfb_compute(), args, attrs, span), span));
+      return;
+    }
+    // A row reduction leaves M values in column zero. Its page count is
+    // ceil(M/H), whereas a length-M Tensor consumes ceil(M/W) pages.
+    int64_t column = RepackStorage(output, RepackKind::Column, span);
+    auto shape = resources_[column].metadata->buffer->shape;
+    auto domain = attrs.at("tt.logical_domain");
+    attrs.Set("tt.logical_domain", shape);
+    args.Set(0, Integer(column));
+    Reserve(ComputeStatements(), column, span);
+    ComputeStatements()->push_back(Evaluate(
+        Call(DataType::Void(), dfb_compute(), args, attrs, span), span));
+    resources_[output].producer = "brisc";
+    repack_outputs_.insert(output);
+    Wait(PipeStatements(), column, span);
+    Reserve(PipeStatements(), output, span);
+    ffi::Map<ffi::String, ffi::ObjectRef> transpose{
+        {"tt.compute_kind", StringImm("transpose")},
+        {"tt.axes", ffi::Array<PrimExpr>{Integer(1), Integer(0)}},
+        {"tt.input_shapes", ffi::Array<ffi::Array<PrimExpr>>{shape}},
+        {"tt.logical_domain", domain}};
+    PipeStatements()->push_back(Evaluate(
+        Call(DataType::Void(), dfb_compute(),
+             {Integer(output), Integer(column)}, transpose, span), span));
+  }
+
   void PlanCompute(const Call &call) {
+    auto kind = call->annotations.Get("tt.compute_kind");
+    if (kind.has_value() &&
+        PlanDirectRepack(call, Downcast<StringImm>(kind.value())->value))
+      return;
     if (compute_value_mode_) {
       PlanValueCompute(call);
       return;
     }
-    auto kind = call->annotations.Get("tt.compute_kind");
     if (kind.has_value()) {
       auto name = Downcast<StringImm>(kind.value())->value;
       if (name == "accumulator_init" || name == "gemm_update" ||
@@ -2552,13 +2783,12 @@ private:
     for (size_t i = 1; i < call->args.size(); ++i) {
       BufferRegion input =
           NormalizeToAccessRegion(call->args[i], kAccessRead).region;
-      int64_t id = Read(input->buffer, "trisc");
+      int64_t id = PrepareOperand(call, i, Read(input->buffer, "trisc"));
       inputs.emplace(input->buffer, id);
       args.push_back(Integer(id));
       Wait(ComputeStatements(), id, call->span);
     }
     int64_t output_id = Write(output->buffer, "trisc");
-    Reserve(ComputeStatements(), output_id, call->span);
     ffi::Array<PrimExpr> device_args{Integer(output_id)};
     for (const PrimExpr &arg : args)
       device_args.push_back(arg);
@@ -2572,10 +2802,7 @@ private:
       annotations.Set("tt.expression",
                       rewriter(Downcast<PrimExpr>(expression.value())));
     }
-    ComputeStatements()->push_back(
-        Evaluate(Call(DataType::Void(), tenstorrent::dfb_compute(), device_args,
-                      annotations, call->span),
-                 call->span));
+    AppendCompute(device_args, annotations, call->span);
   }
 
   void PlanAccumulator(const Call &call, const ffi::String &kind) {
@@ -2795,6 +3022,16 @@ private:
     if (src->kind == "logical_dfb_candidate" && dst->kind == "tensor") {
       int64_t tensor = dst->global_arg_index.value()->value;
       tensor_writes_[tensor] = true;
+      // A BRISC result with no other reader is already an immutable
+      // snapshot. Send it directly to the Tensor writer.
+      auto source_id = current_.find(copy->src->data);
+      if (source_id != current_.end() &&
+          repack_outputs_.count(source_id->second) &&
+          resources_[source_id->second].consumer.empty() &&
+          SingleReader(copy->src)) {
+        ExportTensor(source_id->second, tensor, destination, call->span);
+        return;
+      }
       // Movement-only formats and tiles bypass TRISC. The loaded DFB
       // remains immutable until the writer completes the export.
       if (copy->src->dtype == DataType::UInt(8) ||
@@ -3209,13 +3446,17 @@ private:
           MakeDeviceCall(tenstorrent::dfb_copy_wait(), {Integer(id)}, span));
       return id;
     }
+    if (repack_outputs_.count(current->second) && source.consumer.empty() &&
+        SingleReader(region->buffer))
+      return Read(region->buffer, "brisc");
     if (IsPipeline())
       ThrowUnsupported("pipelined transport payload requires a Tensor-backed "
                        "source panel");
-    // The payload already lives in the slot that produced it, so stage it from
-    // that same slot: a generation may only ever have one consumer slot, and
-    // the local copy stays inside L1 (no DRAM traffic).
-    const ffi::String slot = source.producer;
+    // A BRISC result shared with local computation has a single TRISC
+    // reader. Stage that reader's snapshot for the inter-core send.
+    const ffi::String slot =
+        repack_outputs_.count(current->second) ? ffi::String("trisc")
+                                              : source.producer;
     ffi::Array<Stmt> *body =
         slot == "trisc" ? ComputeStatements() : TransferStatements();
     int64_t input = Read(region->buffer, slot);
@@ -3270,13 +3511,12 @@ private:
         auto current = current_.find(region->buffer->data);
         if (current == current_.end())
           ThrowMalformed("loopback source has no current DFB generation");
-        MoveTensorLoadToPipe(current->second);
+        if (!repack_outputs_.count(current->second))
+          MoveTensorLoadToPipe(current->second);
         id = Read(region->buffer, "brisc");
       } else {
         Buffer transport = MakeTransportBuffer(region->buffer, record[0]->value,
                                                occurrence, call->span);
-        // NCRISC owns every payload move and BRISC owns the inter-core
-        // transfer.
         id = FillTransportPayload(transport, region, record[0]->value,
                                   occurrence, call->span);
       }
@@ -3445,6 +3685,9 @@ private:
   std::map<std::tuple<int64_t, int64_t, bool>, int64_t> occurrences_;
   std::unordered_map<int64_t, int64_t> collective_occurrences_;
   int64_t generated_collective_buffers_{0};
+  int64_t repack_count_{0};
+  std::unordered_set<int64_t> repack_outputs_;
+  std::map<int64_t, std::pair<int64_t, ffi::String>> reader_padding_;
   std::unordered_set<int64_t> observable_resources_;
   bool has_producer_forwarding_{false};
   bool row_col_schedule_;

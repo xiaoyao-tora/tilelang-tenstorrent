@@ -162,8 +162,7 @@ def test_square_subtile_transpose(arch, dtype):
 
 @pytest.mark.parametrize(
     "tile,dtype",
-    [((16, 32), "float32"), ((32, 16), "float32"), ((8, 32), "bfloat16"), ((8, 16), "bfloat16")]
-    + [((16, 16), dtype) for dtype in ("int32", "uint32", "uint16", "uint8")],
+    [((8, 32), "bfloat16"), ((8, 16), "bfloat16")] + [((16, 16), dtype) for dtype in ("int32", "uint32", "uint16", "uint8")],
 )
 def test_unsupported_subtile_transpose_is_rejected(arch, tile, dtype):
     from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
@@ -245,3 +244,114 @@ def test_reject_unaligned_l1_pages(arch):
     program = physical_program((1, 16), fmt="bfp_bf4", copy=True, memory="l1")
     with pytest.raises(NotImplementedError, match="L1 .*24-byte.*16 bytes"):
         compile_numeric(program, arch)
+
+
+@pytest.mark.parametrize("tile", [(16, 32), (32, 16)])
+@pytest.mark.parametrize("swap", [True, False])
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_rectangular_transpose(arch, tile, swap, dtype, tmp_path):
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+    from testing.python.tenstorrent._support.reference import interpret
+    from testing.python.tenstorrent._support.repack import pages, replay_repack
+
+    out = tile[::-1] if swap else tile
+    shape = (tile[0] * 3, tile[1] * 5) if swap else (64, 96)
+    assert lower_capability("transpose", arch=arch, tile_shape=tile, output_tile_shape=out, input_dtype=dtype).device_lower
+    program = physical_transpose(tile, dtype, shape, output_tile=out if swap else None)
+    artifact, adapter = compile_numeric(program, arch)
+    assert [arg.tile_shape for arg in adapter.tensor_abi] == [tile, out]
+    assert "ttl.transpose " not in str(artifact)
+    assert len(adapter.compiled_kernel.cb_configs) == 2  # input and output only
+    x = np.arange(np.prod(shape), dtype="uint16" if dtype == "bfloat16" else "uint32").reshape(shape)
+    replay_repack(adapter, tmp_path, [(pages(x, tile), pages(x.T, out))])
+    device = lower_and_roundtrip(program, arch=arch, symbol="main").restored_tirx
+    data = (x % 127).astype("float32")
+    actual, _ = interpret(device, [data, np.full(shape[::-1], np.nan, "float32")])
+    np.testing.assert_array_equal(actual[-1], data.T)
+
+
+def test_reject_incompatible_transpose_geometry(arch):
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+
+    assert not lower_capability("transpose", arch=arch, tile_shape=(16, 32), output_tile_shape=(16, 16)).device_lower
+    program = physical_transpose((16, 32), "float32", (64, 96), output_tile=(16, 16))
+    with pytest.raises(NotImplementedError, match="matching or swapped"):
+        lower_and_roundtrip(program, arch=arch, symbol="main")
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_repack_loop(arch, tmp_path, pipelined):
+    from testing.python.tenstorrent._support.repack import pages, panel_transpose, replay_repack
+
+    main = panel_transpose(pipelined)
+
+    _, adapter = compile_numeric(main, arch)
+    x = np.arange(128 * 64, dtype="uint32").reshape(128, 64)
+    tile = (16, 32)
+    replay_repack(adapter, tmp_path, [(pages(panel, tile), pages(panel.T, tile)) for panel in np.split(x, 4)])
+
+
+def test_guarded_repack(arch, tmp_path):
+    from testing.python.tenstorrent._support.repack import guarded_transpose, pages, replay_repack
+
+    main = guarded_transpose()
+
+    artifact, adapter = compile_numeric(main, arch)
+    assert "scf.if" in str(artifact)
+    tile = (16, 32)
+    x = np.arange(64 * 64, dtype="uint32").reshape(64, 64)
+    for core, panel in enumerate(np.split(x, 2)):
+        replay_repack(adapter, tmp_path, [(pages(panel, tile), pages(panel.T, tile))], core_x=core)
+
+
+def test_transpose_shares_source(arch):
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+    from testing.python.tenstorrent._support.reference import interpret
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 64), "float32"), B: T.Tensor((32, 64), "float32"), C: T.Tensor((64, 32), "float32")):
+        T.annotate_tile_shape((16, 32))
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 64), "float32")
+            c = T.alloc_shared((64, 32), "float32")
+            T.copy(A, a)
+            T.transpose(a, c)
+            T.copy(a, B)
+            T.copy(c, C)
+
+    compile_numeric(main, arch)
+    device = lower_and_roundtrip(main, arch=arch, symbol="main").restored_tirx
+    x = np.arange(32 * 64, dtype="float32").reshape(32, 64)
+    result, _ = interpret(device, [x, np.zeros_like(x), np.zeros_like(x.T)])
+    np.testing.assert_array_equal(result[1], x)
+    np.testing.assert_array_equal(result[2], x.T)
+
+
+def test_repack_drops_unused_transpose(arch):
+    @T.prim_func
+    def main(A: T.Tensor((32, 64), "float32"), C: T.Tensor((32, 64), "float32")):
+        T.annotate_tile_shape((16, 32))
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 64), "float32")
+            b = T.alloc_shared((64, 32), "float32")
+            T.copy(A, a)
+            T.transpose(a, b)
+            T.copy(a, C)
+
+    artifact, _ = compile_numeric(main, arch)
+    assert "ttl.raw_element_read" not in str(artifact)
+
+
+def test_repack_loop_carried_result(arch):
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+    from testing.python.tenstorrent._support.reference import interpret
+    from testing.python.tenstorrent._support.repack import loop_carried_transpose
+
+    main = loop_carried_transpose()
+
+    artifact, _ = compile_numeric(main, arch)
+    assert str(artifact).count("ttl.raw_element_read") == 2
+    device = lower_and_roundtrip(main, arch=arch, symbol="main").restored_tirx
+    x = np.arange(32 * 64, dtype="float32").reshape(32, 64)
+    result, _ = interpret(device, [x, np.zeros_like(x)])
+    np.testing.assert_array_equal(result[1], 8 * x)

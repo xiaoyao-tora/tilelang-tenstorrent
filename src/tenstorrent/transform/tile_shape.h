@@ -29,7 +29,11 @@ inline bool IsDefaultTile(const PhysicalShape &tile) {
 // tiles can have their inactive lanes initialized on the data movement core.
 inline bool SupportsTileTail(const PhysicalShape &tile, DataType dtype,
                              size_t rank) {
-  return IsDefaultTile(tile) && (rank == 1 || rank == 2) &&
+  // A squeezed row reduction can end in the middle of its output row.
+  bool vector = rank == 1 && IsPhysicalTile(tile) &&
+                *tirx::as_const_int(tile[1]) == 32 &&
+                *tirx::as_const_int(tile[0]) >= 8;
+  return (vector || (IsDefaultTile(tile) && rank == 2)) &&
          (dtype == DataType::BFloat(16) || dtype == DataType::Float(32));
 }
 
@@ -57,19 +61,22 @@ inline bool SupportsMatmulTiles(const PhysicalShape &a, const PhysicalShape &b,
   return !tb && m == 32 && n == 32;
 }
 
-inline bool SupportsReductionTile(const PhysicalShape &tile, int axis,
-                                  bool keepdims) {
-  // A squeezed row reduction transposes the first column into a vector.
-  // With rectangular tiles this would require a different physical layout.
+inline bool SupportsReductionTile(const PhysicalShape &tile, int axis) {
   if (!SupportsElementwiseTile(tile) || (axis != 0 && axis != 1))
     return false;
-  return (keepdims || axis == 0 ||
-          *tirx::as_const_int(tile[0]) == *tirx::as_const_int(tile[1])) &&
-         (*tirx::as_const_int(tile[0]) >= 16 ||
-          (*tirx::as_const_int(tile[0]) == 8 && axis == 1));
+  return *tirx::as_const_int(tile[0]) >= 16 ||
+         (*tirx::as_const_int(tile[0]) == 8 && axis == 1);
 }
 
-// Transpose currently preserves the physical tile shape.
+// The data movement thread can also exchange the two rectangular layouts.
+inline bool SwappedRectangle(const PhysicalShape &src,
+                             const PhysicalShape &dst) {
+  return IsPhysicalTile(src) && IsPhysicalTile(dst) &&
+         *tirx::as_const_int(src[0]) != *tirx::as_const_int(src[1]) &&
+         *tirx::as_const_int(src[0]) == *tirx::as_const_int(dst[1]) &&
+         *tirx::as_const_int(src[1]) == *tirx::as_const_int(dst[0]);
+}
+
 inline bool SupportsTileCompute(const PhysicalShape &tile,
                                 const ffi::String &kind, DataType dtype) {
   if (IsDefaultTile(tile))
@@ -78,7 +85,7 @@ inline bool SupportsTileCompute(const PhysicalShape &tile,
     return false;
   if (kind == "transpose")
     return (dtype == DataType::BFloat(16) || dtype == DataType::Float(32)) &&
-           *tirx::as_const_int(tile[0]) == *tirx::as_const_int(tile[1]);
+           *tirx::as_const_int(tile[0]) >= 16;
   return kind == "gemm" || kind == "reduce" || kind == "copy" ||
          kind == "elementwise" || kind == "fill" || kind == "typecast";
 }

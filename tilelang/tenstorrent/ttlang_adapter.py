@@ -11,7 +11,7 @@ from importlib import metadata as package_metadata
 from pathlib import Path
 
 from .contracts import PrecisionPolicy, destination_width_enabled, validate_matmul_precision
-from .ttkernel_passes import normalize_matmul_startup, run_wormhole_passes
+from .ttkernel_passes import lower_repack_layouts, normalize_matmul_startup, run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
 from .ttl_codegen.dst import DstGemm
@@ -186,6 +186,8 @@ def _compile_prebuilt_module(
     # incorrectly. EmitC translation also accepts the unformed operations.
     lower = f"ttl-to-ttkernel-pipeline{{{option_string}}}"
     emit = "convert-ttkernel-to-emitc,canonicalize"
+    layout_key = "tilelang.repack_layouts"
+    repacks = int(module.operation.attributes[layout_key]) if layout_key in getattr(module.operation, "attributes", {}) else 0
     if dst_gemm is not None:
         # Split the expanded pass list at the last point where ttl.bind_cb
         # still exists. Let the pinned compiler resolve all pass options.
@@ -199,6 +201,10 @@ def _compile_prebuilt_module(
         run(passes[boundary + 1 :])
     else:
         run(lower)
+
+    if repacks:
+        lower_repack_layouts(module, bindings, repacks)
+        run("canonicalize")
 
     # A verified DST region may feed a transpose or a narrowing conversion.
     # Configure their physical CBs before lowering the affine loop structure.

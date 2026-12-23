@@ -26,9 +26,9 @@ def shared_gemm(lhs, rhs, out, *, transpose=False, dtype="bfloat16", output_dtyp
     return main
 
 
-def shared_reduce(tile, axis, *, kind="sum", dtype="bfloat16", output_dtype=None, keepdims=True):
+def shared_reduce(tile, axis, *, kind="sum", dtype="bfloat16", output_dtype=None, keepdims=True, tile_rows=2):
     output_dtype = output_dtype or dtype
-    shape = (tile[0] * 2, tile[1] * 3)
+    shape = (tile[0] * tile_rows, tile[1] * 3)
     result = (shape[0], 1) if axis == 1 else (1, shape[1])
     if not keepdims:
         result = (shape[1 - axis],)

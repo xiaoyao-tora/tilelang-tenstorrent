@@ -54,6 +54,33 @@ def test_reject_mismatched_endpoint_tiles():
 
 
 def test_reject_unaligned_communication_at_lower():
-    program = make_collective("all_reduce", "grid", 1, ny=1, panel=(48, 32))
+    # Whole Tensor transfers allow boundary pages. Keep the invalid region
+    # on the collective itself so the Tensor alignment check cannot mask it.
+    @T.prim_func
+    def main(A: T.Tensor((48, 32), "float32"), C: T.Tensor((48, 32), "float32")):
+        with T.Kernel(2, 1, threads=1) as (x, _y):
+            src = T.alloc_shared((48, 32), "float32")
+            dst = T.alloc_shared((48, 32), "float32")
+            T.copy(A, src)
+            T.comm.all_reduce(src=src, dst=dst, group=T.comm.CoreRange((0, 0), (2, 1)), op="sum")
+            if x == 0:
+                T.copy(dst, C)
+
     with pytest.raises(NotImplementedError, match="communication source.*tile-aligned"):
-        compile_numeric(program, "wormhole_b0")
+        compile_numeric(main, "wormhole_b0")
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_transpose_before_and_after_transfer(arch):
+    from testing.python.tenstorrent._support.repack import transpose_transfer
+
+    main = transpose_transfer()
+
+    _, adapter = compile_numeric(main, arch)
+    brisc = next(
+        text for path, _ in adapter.compiled_kernel.kernel_paths if ".get_read_ptr()), unicast_ep" in (text := Path(path).read_text())
+    )
+    payload = re.search(r"(cb_ctarg_\d+)\.get_read_ptr\(\)\), unicast_ep", brisc)[1]
+    assert brisc.index(payload + ".push_back") < brisc.index(payload + ".wait_front") < brisc.index(".async_write(")
+    assert brisc.index(".async_write_barrier()") < brisc.index(payload + ".pop_front")
+    assert brisc.count(".get_write_ptr()") == 2

@@ -1103,10 +1103,14 @@ private:
         axes.push_back(Integer(mapped));
       }
       Annotations annotations = ComputeAnnotations(transpose->dst, "transpose");
+      const auto &src = Tile(transpose->src);
+      const auto &dst = Tile(transpose->dst);
+      Require(ffi::StructuralEqual()(src, dst) || SwappedRectangle(src, dst),
+              "transpose requires matching or swapped physical tile shapes");
       annotations.Set("tt.axes", axes);
       return MakeCompute(BufferRegion(transpose->dst, transpose->dst_range),
                          {BufferRegion(transpose->src, transpose->src_range)},
-                         annotations, span);
+                         annotations, span, false, {src});
     }
     if (call->op.same_as(Gemm::Get())) {
       Gemm gemm = Downcast<Gemm>(ParseOperator(call));
@@ -1228,9 +1232,8 @@ private:
       const auto &tile = Tile(reduce->src);
       if (!IsDefaultTile(tile))
         Require(reduce->clear && !reduce->type->IsMin() &&
-                    SupportsReductionTile(tile, reduce->dim, keepdims),
-                "subtile reduction requires supported axis and clear sum/max; "
-                "use keepdims for rectangular row reductions");
+                    SupportsReductionTile(tile, reduce->dim),
+                "subtile reduction requires supported axis and clear sum/max");
       Require(ffi::StructuralEqual()(tile, Tile(reduce->dst)),
               "reduction requires matching physical tile shapes");
       Annotations annotations = ComputeAnnotations(reduce->dst, "reduce");

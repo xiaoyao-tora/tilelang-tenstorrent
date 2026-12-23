@@ -96,7 +96,83 @@ def test_reduce_to_vector(arch, tile, axis, kind, dtype):
 
 
 @pytest.mark.parametrize("tile", [(8, 32), (16, 32), (32, 16)])
-def test_reject_squeezed_column_without_transpose(arch, tile):
-    assert not lower_capability("reduce", arch=arch, tile_shape=tile, reduction_axis=1).device_lower
-    with pytest.raises(NotImplementedError, match="use keepdims"):
-        lower_and_roundtrip(shared_reduce(tile, 1, keepdims=False), arch=arch, symbol="main")
+@pytest.mark.parametrize("kind,dtype", [("sum", "float32"), ("max", "bfloat16")])
+def test_rectangular_row_vector(arch, tile, kind, dtype, tmp_path):
+    from testing.python.tenstorrent._support.repack import pages, replay_repack
+
+    assert lower_capability("reduce", arch=arch, tile_shape=tile, reduction_kind=kind, reduction_axis=1).device_lower
+    # Cross two face columns and a page boundary, with a partial final page.
+    tile_rows = 5 if tile == (8, 32) else 3
+    program = shared_reduce(tile, 1, keepdims=False, dtype=dtype, kind=kind, tile_rows=tile_rows)
+    artifact, adapter = compile_numeric(program, arch)
+    assert "ttl.reduce" in str(artifact) and "ttl.transpose " not in str(artifact)
+    h, w = tile
+    length = tile_rows * h
+    assert adapter.tensor_abi[-1].shape == (length,)
+    reduced = np.arange(length * w, dtype="uint16" if dtype == "bfloat16" else "uint32").reshape(length, w)
+    target = np.empty((h, (length + w - 1) // w * w), dtype=reduced.dtype)
+    target.view("uint8").fill(0xA5)
+    target[0, :length] = reduced[:, 0]
+    replay_repack(adapter, tmp_path, [(pages(reduced, tile), pages(target, tile))])
+    x = np.arange(length * 3 * w, dtype="float32").reshape(length, 3 * w) % 19 - 9
+    device = lower_and_roundtrip(program, arch=arch, symbol="main").restored_tirx
+    actual, _ = interpret(device, [x, np.full((length,), np.nan, "float32")])
+    np.testing.assert_array_equal(actual[-1], getattr(np, kind)(x, axis=1))
+
+
+@pytest.mark.parametrize("keepdims", [True, False])
+@pytest.mark.parametrize("kind", ["sum", "max"])
+def test_short_reduction_widens_before_arithmetic(arch, keepdims, kind, tmp_path):
+    from testing.python.tenstorrent._support.repack import pages, replay_repack
+
+    tile = (8, 32)
+    program = shared_reduce(tile, 1, dtype="bfloat16", output_dtype="float32", keepdims=keepdims, kind=kind, tile_rows=5)
+    artifact, adapter = compile_numeric(program, arch)
+    source = str(artifact)
+    assert "ttl.typecast" not in source
+    assert "8x32, f32" in next(line for line in source.splitlines() if "ttl.reduce" in line)
+    # Exercise both signs, infinities, NaNs, subnormals and page boundaries.
+    bits = np.arange(40 * 96, dtype="uint16").reshape(40, 96) * 263
+    bits[0, :8] = [0, 0x8000, 1, 0x7F80, 0xFF80, 0x7FC1, 0xFFFE, 0xFFFF]
+    transfers = [(pages(bits, tile), pages(bits.astype("uint32") << 16, tile))]
+    if not keepdims:
+        cols = np.arange(40 * 32, dtype="uint32").reshape(40, 32)
+        row = np.full((8, 64), 0xA5A5A5A5, dtype="uint32")
+        row[0, :40] = cols[:, 0]
+        transfers.append((pages(cols, tile), pages(row, tile)))
+    replay_repack(adapter, tmp_path, transfers)
+    device = lower_and_roundtrip(program, arch=arch, symbol="main").restored_tirx
+    x = np.zeros((40, 96), dtype="float32")
+    x[:, [0, 32, 64]] = [4096, 1, -4096]
+    expected = getattr(x, kind)(axis=1, keepdims=keepdims)
+    result, _ = interpret(device, [x, np.zeros_like(expected)])
+    np.testing.assert_array_equal(result[-1], expected)
+
+
+@pytest.mark.parametrize("tile", [(16, 32), (32, 16)])
+def test_rectangular_row_vector_widens_before_reduce(arch, tile):
+    artifact, _ = compile_numeric(shared_reduce(tile, 1, dtype="bfloat16", output_dtype="float32", keepdims=False), arch)
+    source = str(artifact)
+    assert source.index("ttl.typecast") < source.index("ttl.reduce")
+    assert "f32" in next(line for line in source.splitlines() if "ttl.raw_element_read" in line)
+
+
+def test_short_widen_all_bf16_patterns(arch, tmp_path):
+    from testing.python.tenstorrent._support.repack import pages, replay_repack
+    from tilelang.tenstorrent import language as T
+
+    @T.prim_func
+    def main(A: T.Tensor((256, 256), "bfloat16"), C: T.Tensor((256, 256), "float32")):
+        T.annotate_tile_shape((8, 32))
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((256, 256), "bfloat16")
+            c = T.alloc_shared((256, 256), "float32")
+            T.copy(A, a)
+            T.copy(a, c)
+            T.copy(c, C)
+
+    _, adapter = compile_numeric(main, arch)
+    assert len(adapter.compiled_kernel.cb_configs) == 2
+    bits = np.arange(65536, dtype="uint16").reshape(256, 256)
+    tile = (8, 32)
+    replay_repack(adapter, tmp_path, [(pages(bits, tile), pages(bits.astype("uint32") << 16, tile))])

@@ -14,6 +14,7 @@ from .expression import ExpressionEmitter
 from .layout import plan_tensor_slice
 from .precision import separate_fp32_consumers
 from .records import RecordResolutionError, build_pipenet_bindings, resolve_row_broadcast_sources
+from .repack import emit_repack
 from .resources import (
     CoreSelector,
     CurrentDFBResolver,
@@ -34,7 +35,11 @@ def _has_vector_reduction(device_mod):
 
     def visit(node):
         nonlocal found
-        if isinstance(node, tirx.Call) and "tt.reduce_axis" in node.annotations:
+        if (
+            isinstance(node, tirx.Call)
+            and "tt.compute_kind" in node.annotations
+            and node.annotations["tt.compute_kind"].value in ("reduce", "transpose")
+        ):
             found |= len(node.annotations.get("tt.logical_domain", ())) == 1
 
     for func in device_mod.functions.values():
@@ -65,6 +70,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             raise RuntimeError(f"verified Device transport metadata is inconsistent: {error}") from error
         self.dfb_resolver = CurrentDFBResolver(device_mod)
         self.reader_padding = reader_padding(device_mod, self.groups)
+        self.repack_layouts = 0
         self.scalar = ScalarEmitter(self)
 
     def emit(self, function, dst_gemm=None):
@@ -312,7 +318,10 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
                 self.reserved.pop(identifier)
             return
         if name == "tl.tt.dfb_compute":
-            self.emit_dfb_compute(call)
+            if self.function.attrs["tt.kernel_slot"] == "brisc":
+                emit_repack(self, call)
+            else:
+                self.emit_dfb_compute(call)
             return
         if name == "tl.tt.compute_value":
             self.emit_compute_value(call)
@@ -425,6 +434,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
                 str(self.groups[output].element_dtype) == "float32"
                 and str(self.groups[self.dfb_id(call.args[1])].element_dtype) == "bfloat16"
             ):
+                if int(self.groups[output].tile_shape[0]) < 16:
+                    raise ValueError("Short BF16 reduction is missing its scheduled BRISC widening")
                 # ttl.reduce requires matching input, scaler and result tiles.
                 # Do not share the default unpack route with SFPU consumers.
                 input_value = self._cast_to_fp32(input_value)
@@ -446,7 +457,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             transpose = vector and axis == 1
             reduced_type = output_type
             if transpose:
-                reduced_type = self.bindings.ir.RankedTensorType.get(list(reversed(output_type.shape)), output_type.element_type)
+                reduced_type = self.bindings.ir.RankedTensorType.get([input_value.type.shape[0], 1], input_value.type.element_type)
             value = self.bindings.ttl.reduce(
                 reduced_type,
                 input_value,
@@ -458,8 +469,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
                 value = self.bindings.ttl.transpose(output_type, value)
         elif kind == "transpose" and len(call.args) == 2:
             value = self.bindings.ttl.transpose(
-                self.type_converter.logical_block_type(self.groups[output]),
-                self.value_for_dfb_operand(call.args[1]),
+                self.type_converter.logical_block_type(self.groups[output]), self.value_for_dfb_operand(call.args[1])
             )
         else:
             raise NotImplementedError(f"TTL compute kind {kind!r} has no complete mapping")

@@ -263,10 +263,10 @@ two pages. Leading batch axes of higher-rank Tensors have tile extent 1.
 | Use | Physical dimensions |
 | --- | --- |
 | Dense rank-2 Tensor transfers through shared storage | Heights 1, 2, 4, 8, 16 or 32 and widths 16 or 32 |
-| Shared elementwise operations, fills and casts | 16×16, 16×32, 32×16, 32×32 or heights 1, 2, 4, 8 with width 32 |
-| Shared BF16 and FP32 transpose | 16×16 or 32×32 |
+| Shared elementwise operations and fills | 16×16, 16×32, 32×16, 32×32 or heights 1, 2, 4, 8 with width 32 |
+| Shared BF16 and FP32 casts and transpose | 16×16, 32×32, 16×32 or 32×16. A direct BF16 to FP32 cast also supports 8×32 |
 | Shared GEMM | H×32 by 32×32 for all supported H, plus the combinations below |
-| Shared keepdims sum/max | Both axes for 16×16, 16×32, 32×16 and 32×32. Axis 1 for 8×32 |
+| Shared sum/max, with or without keepdims | Both axes for 16×16, 16×32, 32×16 and 32×32. Axis 1 for 8×32, including BF16 input and FP32 output |
 | BF16/FP32 inter-core communication | Same physical shapes as shared elementwise operations |
 | BFP arithmetic, fragments and accumulator GEMM | 32×32 |
 
@@ -280,21 +280,51 @@ and matching shared allocations express a 16×16 result per tile.
 Keepdims reduction uses `T.reduce(a, c, "sum", 1, True)` with
 logical result shape (M, 1), or axis 0 with shape (1, N). The result and
 its Tensor export preserve the input tile shape. Only the first column or
-row is logically visible.
+row is logically visible. For a BF16 input and FP32 result, the reduction
+consumes FP32 tiles. At heights of 16 or more the conversion uses the
+compute typecast. For 8×32 tiles the data movement kernel places each
+BF16 bit pattern in the high 16 bits of an FP32 element and clears the low
+bits. This conversion also handles a direct shared BF16 to FP32 copy.
+It preserves signed zeros, infinities and NaN payloads before arithmetic.
 
 A shared vector result keeps the public Tensor and Device IR shape (L,).
 In a vector reduction, TTL represents its layout as (1, L) with a leading
 zero page index. Reducing axis 0 already yields a row, including for 16×32
-and 32×16 tiles. For axis 1, transpose the reduced column into this row
-before publishing the CB. This requires 16×16 or 32×32 physical tiles.
-Use keepdims for rectangular row reductions. Copy-only vector kernels
-continue to use one page index.
+and 32×16 tiles. Axis 1 leaves the values in column zero. Square tiles
+use `ttl.transpose` to move that column to row zero. For 8×32, 16×32 and
+32×16 tiles, a data movement kernel copies only the first column into
+the output row. A 40×96 input with 8×32 tiles reduces to five vertical
+pages and exports two horizontal pages. The vector length remains 40.
+Copy-only vector kernels continue to use one page index.
 
-A 32×48 input transposed with 16×16 tiles changes the grid from 2×3
-to 3×2. Rectangular tiles would also require swapping the physical tile
-dimensions, which this transpose path does not implement.
+For a rectangular transpose, both logical matrices must be tile-aligned.
+For example, transposing 64×96 with 16×32 tiles changes the grid from 4×3
+to 6×2. To exchange physical dimensions too, select 16×32 for the input
+and 32×16 for the output and match the two shared allocations. This gives
+a 3×4 output grid. Ordinary copies still require identical tile shapes.
 
-Use aligned full tiles for the non-default geometries above.
+[Device formation](../../../src/tenstorrent/transform/form_device_program.cc)
+schedules [block repacking](repack.py) on BRISC in the same transaction
+graph as computation and communication. Each operation follows its static
+core guard and loop. A transfer can consume the result after publication.
+A loop-carried result returns through the TRISC feedback buffer. The Device
+verifier checks the producer, consumer, shape, multiplicity and ordering.
+
+A direct rectangular transpose uses the input and output CBs. For example,
+the 64×96 FP32 transpose above uses two 24 KiB blocks in a single iteration.
+A row reduction writes its column block before BRISC fills the vector
+output. A source shared with TRISC can require a separate snapshot to
+preserve one reader per FIFO. All of these CBs participate in storage
+planning. Scalar L1 traffic still has a device latency cost.
+
+The pinned TT-Lang raw indexing assumes two 16×16 faces per face row.
+On both targets the adapter [rewrites marked TTKernel offsets](../ttkernel_passes.py)
+before EmitC using the actual tile height and number of 16-column strips
+per block row. Widening preserves coordinates. Transpose exchanges them.
+Compilation stops if the marked loop count changes.
+
+Use aligned full tiles for non-default geometries except for the last
+page of a vector reduction result.
 Short 16-wide tiles, UINT8 and smaller BFP tiles require direct movement.
 BFP payload accounting includes the mantissas and one exponent byte per
 16 elements, with the exponent section rounded up to 16 bytes per tile.
@@ -342,11 +372,20 @@ These stores use the reserved L1 block after the read barrier and before
 publication. They do not mutate the caller's input. Independent output
 lanes in elementwise and GEMM M/N tails need no reader stores.
 
-Use direct Tensor loads for a partial contracted dimension. An intermediate
-computed block can have arbitrary values in its inactive lanes and needs a
-separate mask before reduction. Incompatible neutral values require separate
-input streams. Dynamic shapes, fragments with tails, packed BFP and
-inter-core payloads with partial pages remain outside this path.
+A computed shared block needs fresh padding at its point of use. For
+example, `exp(0)` contributes one to a sum if the input alone was padded.
+For a partial contracted axis, BRISC copies the active region to a new
+block and overwrites the inactive strip, including any NaNs. TRISC
+consumes the returned block for that operand. The original remains
+available to other consumers. This also handles a single input used for
+both sum and max with conflicting padding requirements. The first compatible
+use can consume the reader's padding directly and the other gets its own
+copy. When a loop produces a new block each iteration, the padding copy
+executes in that loop before the corresponding contraction.
+
+The Device verifier checks the intermediate extent against the producer
+of the acquired DFB transaction. Dynamic shapes, fragments with tails,
+packed BFP and inter-core payloads with partial pages remain outside this path.
 Query this subset with `shape_class="static_tail"` in `lower_capability`.
 
 ## Full-K FP32 accumulation

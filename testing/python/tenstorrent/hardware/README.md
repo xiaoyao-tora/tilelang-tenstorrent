@@ -108,8 +108,10 @@ separate measurement.
 [Boundary-page tests](test_device_tile_tails.py) use 33×45 inputs padded
 with 19 to detect accidental reads from inactive lanes. Both BF16 and FP32
 cover addition, column sum, row maximum with all-negative inputs, and
-a 33×45 by 45×37 GEMM. The eight cases check the logical output shape and
-all visible values.
+a 33×45 by 45×37 GEMM. The tests repeat the reductions and GEMM with
+computed inputs. Summing the exponential of a row of zeros must give 45
+even though the physical row includes 64 lanes. A separate FP32 shared
+softmax uses NaN padding and checks all 33×45 visible outputs.
 
 [Program cache](test_program_cache.py) checks that new Tensor addresses
 reuse a TT-Metal program and a dtype change creates a new entry. The
@@ -129,7 +131,7 @@ rounding would turn both scores into zero before scaling. Both cases use
 provisional tolerances of 0.02 absolute and 0.03 relative. Record the measured
 errors and row reduction fallback warnings separately for each architecture.
 
-Run the 112 default cases covering TTNN tensor transfers, single-core
+Run the 137 default cases covering TTNN tensor transfers, single-core
 correctness, shared and full-K GEMM, repeated launches, reduction workloads,
 collectives, loops, runtime checks, attention and
 [numeric alignment](#numeric-alignment-checks). The three endurance checks
@@ -269,10 +271,18 @@ For timing and regression thresholds use the separate
 with automatic and supplied outputs. It also tests UINT8 copies, same-format
 BFP4_B and BFP8_B transfers, and direct FP32 unpacking against the values
 read back from the quantized input. Small tile tests cover addition with
-four physical shapes and 16×16 transpose of a rectangular matrix in BF16
-and FP32. Shared GEMM combines 16×32, 32×16 and 16×16 tiles with both
+four physical shapes and BF16/FP32 transpose with 16×16, 16×32 and
+32×16 tiles. Both rectangular orientations test preserving and swapping
+the tile dimensions. Shared GEMM combines 16×32, 32×16 and 16×16 tiles with both
 RHS orientations. Reduction tests check the logical row or column and
-one-dimensional output order. The compact copy reads two overlapping
+one-dimensional output order, including 8×32, 16×32 and 32×16 row
+reductions. Two 8×32 mixed-precision tests add three BF16 contributions
+per row, 4096, a small positive integer and −4096. They check that the
+result is FP32 and preserves that integer for both a column and a vector
+output. Five 16×32 layout tests exercise serial and pipelined panels,
+per-core guards, a value fed back over three iterations, and an inter-core
+transfer between two transposes. They use exact FP32 integer references.
+The compact copy reads two overlapping
 UINT8 windows from L1 and writes to DRAM. The full-K GEMM checks cover an
 automatically split 96×96 output and a 160×160 output with transposed RHS.
 They verify cancellation and placement across subblock boundaries.

@@ -1376,6 +1376,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   ffi::String kind = ComputeString(call, "tt.compute_kind");
   for (const auto &operand : operands) {
     Check(kind == "gemm" ||
+              (kind == "transpose" &&
+               SwappedRectangle(operand->tile_shape, output->tile_shape)) ||
               ffi::StructuralEqual()(operand->tile_shape, output->tile_shape),
           "dfb_compute physical tile shape mismatch");
     Check(operand->storage_format.empty() || IsDefaultTile(operand->tile_shape),
@@ -1388,7 +1390,13 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   if (maps_value.has_value())
     Check(maps.size() + 1 == operands.size(),
           "dfb_compute access maps must cover every input operand");
-  Check(SupportsTileCompute(output->tile_shape, kind, output->element_dtype),
+  // The data movement kernel can also rotate the one live column of a
+  // short row-reduction tile into the row of a vector Tensor.
+  bool column_to_vector = kind == "transpose" && shape.size() == 1 &&
+                          output->producer_slot == "brisc" &&
+                          SupportsReductionTile(output->tile_shape, 1);
+  Check(column_to_vector ||
+            SupportsTileCompute(output->tile_shape, kind, output->element_dtype),
         "unsupported compute for physical tile shape");
   auto input_shapes_value = call->annotations.Get("tt.input_shapes");
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
@@ -1599,8 +1607,10 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
     Check(operands.size() == 2, "copy/transpose requires one input");
     Check(operands[1]->element_dtype == output->element_dtype,
           "copy/transpose dtype mismatch");
-    auto expected = operands[1]->block_shape_in_tiles;
     if (kind == "transpose") {
+      // With rectangular tiles the two grids need not be transposes.
+      // Both grids were checked independently against the logical shapes.
+      auto expected = input_shapes[0];
       Check(expected.size() >= 2, "transpose requires rank at least two");
       auto axes_value = call->annotations.Get("tt.axes");
       Check(axes_value.has_value(), "transpose missing tt.axes");
@@ -1616,9 +1626,18 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
       PrimExpr last = expected[expected.size() - 1];
       expected.Set(expected.size() - 1, expected[expected.size() - 2]);
       expected.Set(expected.size() - 2, last);
+      if (column_to_vector) {
+        Check(expected.size() == 2 && is_one(expected[0]),
+              "vector transpose requires a single input column");
+        expected = {expected[1]};
+      }
+      Check(ffi::StructuralEqual()(expected, shape),
+            "transpose input-output logical shape mismatch");
+    } else {
+      Check(ffi::StructuralEqual()(operands[1]->block_shape_in_tiles,
+                                   output->block_shape_in_tiles),
+            "copy/transpose input-output tile-grid mismatch");
     }
-    Check(ffi::StructuralEqual()(expected, output->block_shape_in_tiles),
-          "copy/transpose input-output tile-grid mismatch");
   } else {
     size_t count = kind == "gemm" ? 3 : 2;
     Check(operands.size() == count || operands.size() == count + 1,
@@ -1713,8 +1732,7 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
             "unsupported reduction kind");
       if (!IsDefaultTile(output->tile_shape))
         Check(clear && input.size() == 2 && reduction != "min" &&
-                  SupportsReductionTile(output->tile_shape, axis,
-                                        shape.size() == 2),
+                  SupportsReductionTile(output->tile_shape, axis),
               "unsupported subtile reduction");
       int64_t nan = 0;
       if (auto annotated = call->annotations.Get("tt.nan_propagate"))
@@ -4674,6 +4692,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   std::map<LocalKey, int64_t> reserve_events;
   std::map<LocalKey, int64_t> release_events;
   std::map<LocalKey, ffi::Array<PrimExpr>> tensor_load_shapes;
+  std::map<LocalKey, ffi::Array<PrimExpr>> computed_shapes;
   // Direct DM transfers issue a load and an export per DFB transaction.
   using CopyKey = std::pair<LocalKey, bool>; // transaction, is_load
   std::map<CopyKey, int64_t> copy_issues;
@@ -4682,6 +4701,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   struct InputShapeUse {
     LocalKey key;
     ffi::Array<PrimExpr> shape;
+    bool contracted;
     bool needs_neutral_padding;
   };
   std::vector<InputShapeUse> input_shape_uses;
@@ -5158,7 +5178,11 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
               TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
           const int64_t size = RequireStaticInteger(tensor->shape[axis],
                                                     "Tensor dimension");
-          if (axis >= leading && IsDefaultTile(tensor->tile_shape) &&
+          const bool partial_pages =
+              IsDefaultTile(tensor->tile_shape) ||
+              (tensor->shape.size() == 1 && tensor->storage_format.empty() &&
+               SupportsTileTail(tensor->tile_shape, tensor->dtype, 1));
+          if (axis >= leading && partial_pages &&
               (size % page || (as_const_int(extent) &&
                                *as_const_int(extent) % page))) {
             // A partial page may touch padding only at the physical edge.
@@ -5174,7 +5198,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                   "partial tile transfer must cover whole pages up to the "
                   "Tensor boundary");
           }
-          if (!IsDefaultTile(tensor->tile_shape) && axis >= leading) {
+          if (!partial_pages && axis >= leading) {
             auto tile =
                 TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
             auto count = RequireStaticInteger(
@@ -5920,20 +5944,48 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                   produce(resource, event);
                 }
               } else if (call->op.same_as(dfb_compute())) {
+                if (owner != "trisc") {
+                  auto kind = ComputeString(call, "tt.compute_kind");
+                  auto output = dfb_table.at(id(call, 0));
+                  Check(owner == "brisc" && call->args.size() == 2 &&
+                            output->storage_format.empty() &&
+                            dfb_table.at(id(call, 1))->storage_format.empty() &&
+                            (output->element_dtype == DataType::BFloat(16) ||
+                             output->element_dtype == DataType::Float(32)),
+                        "data movement compute requires a native floating "
+                        "BRISC operation with one input");
+                  if (kind == "typecast") {
+                    auto expr = call->annotations.Get("tt.expression");
+                    auto cast = expr.has_value() ? expr.value().as<CastNode>() : nullptr;
+                    auto value = cast ? cast->value.as<CallNode>() : nullptr;
+                    Check(value && value->op.same_as(dfb_operand()) &&
+                              value->dtype == DataType::BFloat(16) &&
+                              cast->dtype == DataType::Float(32) &&
+                              TileExtent(output->tile_shape, 2, 0) == 8,
+                          "BRISC widening requires a direct short BF16 "
+                          "operand and FP32 output");
+                  } else {
+                    Check((kind == "copy" || kind == "transpose") &&
+                              !call->annotations.count("tt.expression"),
+                          "BRISC repacking requires copy or transpose");
+                  }
+                }
                 produce(id(call, 0), event);
+                computed_shapes.emplace(producer_key(id(call, 0)),
+                                        ComputeShape(call, "tt.logical_domain"));
                 for (size_t index = 1; index < call->args.size(); ++index)
                   use(id(call, index));
                 auto shapes = call->annotations.Get("tt.input_shapes");
                 if (shapes.has_value()) {
-                  auto typed =
-                      shapes.value().as<ffi::Array<ffi::Array<PrimExpr>>>();
-                  Check(typed.has_value() &&
-                            typed.value().size() == call->args.size() - 1,
+                  // Validate nested entries before indexing a contracted
+                  // dimension. An FFI Array can also hold boxed integers.
+                  auto typed = CheckedShapes(shapes.value(), "tt.input_shapes");
+                  Check(typed.size() == call->args.size() - 1,
                         "dfb_compute input shapes must cover every input "
                         "operand");
                   auto kind = ComputeString(call, "tt.compute_kind");
                   for (size_t index = 1; index < call->args.size(); ++index) {
-                    const auto &shape = typed.value()[index - 1];
+                    const auto &shape = typed[index - 1];
                     const auto &tile = dfb_table.at(id(call, index))->tile_shape;
                     int64_t axis = -1;
                     if (kind == "reduce" && index == 1)
@@ -5941,11 +5993,20 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                     if (kind == "gemm" && index <= 2)
                       axis = index == 1 ? !ComputeInteger(call, "tt.transpose_a")
                                         : ComputeInteger(call, "tt.transpose_b");
-                    bool tail = shape.size() == 2 && axis >= 0 && axis < 2 &&
-                                RequireStaticInteger(shape[axis], "input extent") %
-                                    TileExtent(tile, 2, axis) != 0;
-                    input_shape_uses.push_back(
-                        {consumer_key(id(call, index)), shape, tail});
+                    bool contracted = shape.size() == 2 && axis >= 0 && axis < 2;
+                    bool tail =
+                        contracted &&
+                        RequireStaticInteger(shape[axis], "input extent") %
+                                TileExtent(tile, 2, axis) !=
+                            0;
+                    if (owner == "brisc" && kind != "transpose")
+                      Check(shape.size() == 2 &&
+                                ffi::StructuralEqual()(
+                                    ComputeShape(call, "tt.logical_domain"), shape),
+                            "BRISC repacking must preserve the logical shape");
+                    input_shape_uses.push_back({consumer_key(id(call, index)),
+                                                shape, contracted || owner == "brisc",
+                                                tail});
                   }
                 }
               } else if (call->op.same_as(compute_value()) ||
@@ -6432,14 +6493,22 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
         "cross-slot Device transaction dependency cycle");
   for (const InputShapeUse &use : input_shape_uses) {
     auto loaded = tensor_load_shapes.find(use.key);
-    if (use.needs_neutral_padding && loaded == tensor_load_shapes.end())
-      TVM_FFI_THROW(NotImplementedError)
-          << "A partial reduction or GEMM K axis requires a direct Tensor "
-             "load so the reader can initialize padding";
     if (loaded != tensor_load_shapes.end()) {
       Check(
           IsCompatibleLogicalInput(loaded->second, use.shape),
           "dfb_compute input logical shape disagrees with its Tensor producer");
+    } else if (use.contracted) {
+      auto computed = computed_shapes.find(use.key);
+      if (computed != computed_shapes.end()) {
+        // Equal tile counts can hide a changed extent, including an
+        // apparently aligned use that would omit the producer's tail mask.
+        Check(ffi::StructuralEqual()(computed->second, use.shape),
+              "contracted input shape disagrees with its compute producer");
+      } else if (use.needs_neutral_padding) {
+        TVM_FFI_THROW(NotImplementedError)
+            << "A partial reduction or GEMM K axis requires a Tensor load "
+               "or a shared compute producer";
+      }
     }
   }
   Check(actual_symbols == ordered_symbols,

@@ -409,6 +409,8 @@ def interpret_values(mod, tensors):
                 )
                 if kind == "copy":
                     result = current_dfb(args[1])
+                elif kind == "transpose":
+                    result = current_dfb(args[1]).swapaxes(-1, -2).reshape(shape)
                 elif kind == "gemm":
                     result = _shared_gemm(current_dfb, args, attrs)
                 elif kind == "reduce":
@@ -519,8 +521,9 @@ def interpret(mod, inputs, seed=0):
                 source = expression(expr.args[0], maps)
                 axes = {int(axis) for axis in expr.args[1:]}
                 return source[tuple(slice(0, 1) if axis in axes else slice(None) for axis in range(source.ndim))]
-            if expr.op.name == "tirx.exp2":
-                return _round(np.exp2(expression(expr.args[0], maps)), expr.dtype)
+            if expr.op.name in ("tirx.exp", "tirx.exp2"):
+                fn = np.exp if expr.op.name == "tirx.exp" else np.exp2
+                return _round(fn(expression(expr.args[0], maps)), expr.dtype)
             raise AssertionError(expr.op.name)
         binary = {tirx.Add: np.add, tirx.Sub: np.subtract, tirx.Mul: np.multiply, tirx.Div: np.divide, tirx.Max: np.maximum}
         return _round(binary[type(expr)](expression(expr.a, maps), expression(expr.b, maps)), expr.dtype)
@@ -652,7 +655,7 @@ def interpret(mod, inputs, seed=0):
                     else tuple(map(int, attrs["tt.logical_domain"]))
                 )
                 if kind == "transpose":
-                    result = current_dfb(args[1]).swapaxes(-1, -2)
+                    result = current_dfb(args[1]).swapaxes(-1, -2).reshape(domain)
                 elif kind == "gemm":
                     result = _shared_gemm(current_dfb, args, attrs)
                 elif kind == "reduce":

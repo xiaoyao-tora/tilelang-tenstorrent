@@ -119,14 +119,16 @@ def test_packer_l1_cancellation(ttnn_module, tt_device, tt_arch, storage, accum,
 
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
-def test_small_tile_transpose(ttnn_module, tt_device, tt_arch, dtype):
+@pytest.mark.parametrize("tile,swap", [((16, 16), False), ((16, 32), False), ((32, 16), False), ((16, 32), True), ((32, 16), True)])
+def test_small_tile_transpose(ttnn_module, tt_device, tt_arch, dtype, tile, swap):
     ttnn = ttnn_module
-    tile = (16, 16)
-    kernel = compile_kernel(physical_transpose(tile, dtype), tt_arch)
-    x = (torch.arange(32 * 48) % 127).reshape(32, 48).to(getattr(torch, dtype))
+    shape = (32, 48) if tile == (16, 16) else (64, 96)
+    target = tile[::-1] if swap else tile
+    kernel = compile_kernel(physical_transpose(tile, dtype, shape, output_tile=target if swap else None), tt_arch)
+    x = (torch.arange(shape[0] * shape[1]) % 127).reshape(shape).to(getattr(torch, dtype))
     source = ttnn.from_torch(x, dtype=getattr(ttnn, dtype), layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
     result = kernel(source)
-    assert tuple(result.get_tile().tile_shape) == tile
+    assert tuple(result.get_tile().tile_shape) == target
     assert result.dtype == source.dtype
     assert torch.equal(from_device(ttnn, result), x.T)
 
@@ -176,8 +178,9 @@ def test_compact_l1_windows(ttnn_module, tt_device, tt_arch):
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("tile", [(16, 16), (32, 32)])
-@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize(
+    "tile,axis", [((16, 16), 0), ((16, 16), 1), ((32, 32), 0), ((32, 32), 1), ((8, 32), 1), ((16, 32), 1), ((32, 16), 1)]
+)
 def test_reduce_to_vector(ttnn_module, tt_device, tt_arch, tile, axis):
     from testing.python.tenstorrent._support.subtile import shared_reduce
 
@@ -186,6 +189,44 @@ def test_reduce_to_vector(ttnn_module, tt_device, tt_arch, tile, axis):
     source = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
     result = compile_kernel(shared_reduce(tile, axis, dtype="float32", keepdims=False), tt_arch)(source)
     assert torch.equal(from_device(ttnn, result), x.sum(dim=axis))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("keepdims", [True, False])
+def test_short_fp32_reduction(ttnn_module, tt_device, tt_arch, keepdims):
+    from testing.python.tenstorrent._support.subtile import shared_reduce
+
+    ttnn = ttnn_module
+    tile = (8, 32)
+    x = torch.zeros((40, 96), dtype=torch.bfloat16)
+    x[:, 0], x[:, 32], x[:, 64] = 4096, 1 + torch.arange(40) % 3, -4096
+    source = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
+    program = shared_reduce(tile, 1, dtype="bfloat16", output_dtype="float32", keepdims=keepdims, tile_rows=5)
+    result = compile_kernel(program, tt_arch)(source)
+    assert result.dtype == ttnn.float32
+    assert torch.equal(from_device(ttnn, result), x.float().sum(dim=1, keepdim=keepdims))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("case", ["serial", "pipeline", "guard", "feedback", "transfer"])
+def test_scheduled_repack(ttnn_module, tt_device, tt_arch, case):
+    from testing.python.tenstorrent._support.repack import guarded_transpose, loop_carried_transpose, panel_transpose, transpose_transfer
+
+    ttnn = ttnn_module
+    if case in ("serial", "pipeline"):
+        program = panel_transpose(case == "pipeline")
+        rows = 128
+    elif case == "guard":
+        program, rows = guarded_transpose(), 64
+    elif case == "feedback":
+        program, rows = loop_carried_transpose(), 32
+    else:
+        program, rows = transpose_transfer(), 32
+    x = torch.arange(rows * 64, dtype=torch.float32).reshape(rows, 64)
+    expected = 8 * x if case == "feedback" else x if case == "transfer" else x.T
+    source = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile((16, 32)))
+    result = compile_kernel(program, tt_arch)(source)
+    assert torch.equal(from_device(ttnn, result), expected)
 
 
 @pytest.mark.timeout(120)

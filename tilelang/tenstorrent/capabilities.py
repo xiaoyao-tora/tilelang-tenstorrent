@@ -175,14 +175,15 @@ def lower_capability(
     for pair in (tile, rhs, out):
         if len(pair) != 2 or any(type(v) is not int for v in pair) or pair[0] not in (1, 2, 4, 8, 16, 32) or pair[1] not in (16, 32):
             return reject("Unsupported Tenstorrent physical tile shape")
-    if operation != "gemm" and (rhs != tile or out != tile):
-        return reject("Only GEMM accepts different operand tile shapes")
+    swapped = operation == "transpose" and out == tile[::-1]
+    if operation != "gemm" and (rhs != tile or (out != tile and not swapped)):
+        return reject("Different operand tiles require GEMM or a transpose with swapped tile dimensions")
     if any(pair != (32, 32) for pair in (tile, rhs, out)):
         if rank != 2 or (input_value_kind, output_value_kind) != ("shared", "shared"):
             return reject("Non-32x32 physical tiles require rank-2 Tensor and shared buffers")
         if operation == "transpose":
-            if tile != (16, 16):
-                return reject("Transpose requires square 16x16 or 32x32 physical tiles")
+            if tile[0] < 16:
+                return reject("Transpose requires tile dimensions of 16 or 32")
         elif operation == "gemm":
             m, k = tile
             inner, n = reversed(rhs) if transpose_b else rhs
@@ -195,8 +196,6 @@ def lower_capability(
         elif operation == "reduce":
             if reduction_kind == "min" or (tile[0] < 16 and (tile != (8, 32) or reduction_axis != 1)):
                 return reject("Subtile reduction requires supported axis and sum/max")
-            if not keepdims and reduction_axis == 1 and tile[0] != tile[1]:
-                return reject("Rectangular row reductions require keepdims")
         elif operation not in communication and operation not in ("copy", "elementwise", "fill", "typecast"):
             return reject("This operation requires 32x32 physical tiles")
         if tile[0] < 16 and tile[1] == 16 and (operation != "copy" or input_dtype != output_dtype):

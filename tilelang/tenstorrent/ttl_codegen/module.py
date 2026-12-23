@@ -47,6 +47,10 @@ def emit_ttl(device_mod) -> TenstorrentTTLModuleNode:
                 except KeyError as error:
                     raise RuntimeError(f"Device kernel order references missing function {name!r}") from error
                 emitter.emit(function, metadata.dst_gemm)
+        if emitter.repack_layouts:
+            module.operation.attributes["tilelang.repack_layouts"] = ir.IntegerAttr.get(
+                ir.IntegerType.get_signless(32, context), emitter.repack_layouts
+            )
         module.operation.verify()
     return TenstorrentTTLModuleNode(
         context,
