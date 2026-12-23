@@ -361,7 +361,7 @@ def _real_bindings():
 
 
 @pytest.mark.parametrize("consumer", ["gemm", "add"])
-def test_wormhole_fp32_transpose_checks_shared_unpack(consumer):
+def test_wormhole_fp32_transpose_checks_shared_unpack(consumer, monkeypatch):
     _real_bindings()
     from tilelang.tenstorrent import language as T, ttlang_adapter
 
@@ -395,7 +395,19 @@ def test_wormhole_fp32_transpose_checks_shared_unpack(consumer):
         (transpose,) = [op for op in ops if op.name == "ttl.transpose"]
         (add,) = [op for op in ops if op.name == "ttl.add"]
         assert transpose.operands[0].owner.operands[1] != add.operands[0].owner.operands[1]
-    assert ttlang_adapter.compile_ttl_module(artifact).kernel_paths
+
+    from ttl import ttl_api
+
+    generated = []
+
+    def inspect(module, *args, **kwargs):
+        generated.append(ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc"))
+
+    monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
+    ttlang_adapter.compile_ttl_module(artifact)
+    (source,) = generated
+    assert "transpose_wh_tile(" in source
+    assert "add_binary_tile(" in source
 
 
 def test_wormhole_fp32_transpose_checks_physical_cb_reuse(monkeypatch):
