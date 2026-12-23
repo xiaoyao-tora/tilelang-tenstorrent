@@ -39,8 +39,12 @@ def _reconfigure_fp32_to_bf16_pack(module, bindings, fp32_buffers, bf16_buffers)
         if op.name == "ttkernel.cb_push_back":
             pending = op
             return ir.WalkResult.ADVANCE
-        # Only cross CB bookkeeping in the same block. A push publishes
-        # the result but does not fence the packer's configuration registers.
+        # Disabling L1 accumulation and CB bookkeeping do not reconfigure
+        # the packer's data format. The final narrowing still needs a fence.
+        if op.name == "ttkernel.pack_reconfig_l1_acc":
+            flag = op.operands[0].owner
+            if getattr(flag, "name", None) == "arith.constant" and int(flag.attributes["value"]) == 0:
+                return ir.WalkResult.ADVANCE
         if op.name in ("ttkernel.cb_wait_front", "ttkernel.cb_pop_front", "ttkernel.cb_reserve_back"):
             return ir.WalkResult.ADVANCE
         if pending is not None and op.name == "ttkernel.init_sfpu" and pending.block == op.block:

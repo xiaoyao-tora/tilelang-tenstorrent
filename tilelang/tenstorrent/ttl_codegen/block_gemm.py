@@ -30,12 +30,16 @@ class BlockGemm:
         return self.m * self.n
 
     def subblocks(self):
-        """Consecutive output ranges, each fitting double-buffered FP32 DST."""
-        width = min(4, self.n)
-        height = 4 // width
-        for row in range(0, self.m, height):
-            for col in range(0, self.n, width):
-                yield row, col, min(height, self.m - row), min(width, self.n - col)
+        return fp32_subblocks(self.m, self.n)
+
+
+def fp32_subblocks(m, n):
+    """Consecutive output ranges, each fitting double-buffered FP32 DST."""
+    width = min(4, n)
+    height = 4 // width
+    for row in range(0, m, height):
+        for col in range(0, n, width):
+            yield row, col, min(height, m - row), min(width, n - col)
 
 
 @dataclass(frozen=True)
@@ -217,8 +221,6 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
 
 def emit_block_gemm(emitter, a, b):
     """Publish FP32 directly from DST before resuming the ordinary epilogue."""
-    from ttl.dialects.builtin import unrealized_conversion_cast
-
     ordinal = emitter.block_index
     plan = emitter.block_gemms.blocks[ordinal]
     emitter.block_index += 1
@@ -227,11 +229,22 @@ def emit_block_gemm(emitter, a, b):
     lhs, rhs = emitter.value_for_dfb_operand(a), emitter.value_for_dfb_operand(b)
     ttl, ir = emitter.bindings.ttl, emitter.bindings.ir
     typ = ir.RankedTensorType.get([plan.m, plan.n], emitter.type_converter.tile_type("float32", (32, 32)))
-    index = emitter.scalar.index_constant
     cb = emitter.bind_private_cb(typ, block_count=1)
     # TT-Lang renumbers compiler-allocated DFBs before physical CB assignment.
     cb.owner.attributes["tilelang.gemm_result"] = ir.IntegerAttr.get(ir.IndexType.get(), ordinal)
     reserved = ttl.cb_reserve(typ, cb)
+
+    emit_fp32_subblocks(emitter, plan, lhs, rhs, reserved, typ, transpose_rhs=plan.transpose_rhs)
+    ttl.cb_push(cb)
+    return ttl.attach_cb(typ, ttl.cb_wait(typ, cb), cb)
+
+
+def emit_fp32_subblocks(emitter, plan, lhs, rhs, reserved, typ, *, transpose_rhs=False):
+    """Pack a full panel product directly to the reserved FP32 block."""
+    from ttl.dialects.builtin import unrealized_conversion_cast
+
+    ttl, ir = emitter.bindings.ttl, emitter.bindings.ir
+    index = emitter.scalar.index_constant
 
     def panel(value, offsets, shape):
         if list(value.type.shape) == shape:
@@ -240,17 +253,14 @@ def emit_block_gemm(emitter, a, b):
         view = ir.RankedTensorType.get(shape, value.type.element_type)
         return emitter.bindings.tensor.extract_slice(view, value, [], [], [], offsets, shape, [1, 1])
 
-    for row, col, height, width in plan.subblocks():
+    for row, col, height, width in fp32_subblocks(plan.m, plan.n):
         x = panel(lhs, [row, 0], [height, plan.k])
-        y = panel(rhs, [col, 0], [width, plan.k]) if plan.transpose_rhs else panel(rhs, [0, col], [plan.k, width])
+        y = panel(rhs, [col, 0], [width, plan.k]) if transpose_rhs else panel(rhs, [0, col], [plan.k, width])
         section = ttl.dst_section()
         with ir.InsertionPoint(ir.Block.create_at_start(section.body, [])):
-            ttl.tile_matmul_block(lhs.type.element_type, x, y, index(0), transpose_rhs=plan.transpose_rhs)
-            # Pack FP32 only after completing K. Reuse DST from slot zero
-            # while the single reservation spans the full output.
+            ttl.tile_matmul_block(lhs.type.element_type, x, y, index(0), transpose_rhs=transpose_rhs)
+            # Reuse DST from slot zero within a single output reservation.
             tile = unrealized_conversion_cast([typ.element_type], [])
             for slot in range(height * width):
                 ttl.tile_store(tile, reserved, [index(row + slot // width), index(col + slot % width)], index(slot))
             ttl.yield_([])
-    ttl.cb_push(cb)
-    return ttl.attach_cb(typ, ttl.cb_wait(typ, cb), cb)

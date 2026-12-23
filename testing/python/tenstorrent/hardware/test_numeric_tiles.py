@@ -9,6 +9,7 @@ from testing.python.tenstorrent._support.numeric import (
     physical_program,
     physical_transpose,
     serial_gemm,
+    streaming_inputs,
     unpack_program,
 )
 from testing.python.tenstorrent.dtype.test_tilelang_tenstorrent_integer_support import storage_program
@@ -92,6 +93,28 @@ def test_serial_full_k_cancellation(ttnn_module, tt_device, tt_arch, output_dtyp
     result = kernel(*(to_device(ttnn_module, x, tt_device) for x in cancellation_inputs()))
     assert result.dtype == getattr(ttnn_module, output_dtype)
     assert torch.equal(from_device(ttnn_module, result).float(), torch.ones(32, 64))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    "storage,accum,output",
+    [
+        ("bfloat16", "bfloat16", "bfloat16"),
+        ("float32", "float32", "float32"),
+        ("bfloat16", "float32", "bfloat16"),
+        ("bfloat16", "float32", "float32"),
+    ],
+)
+def test_packer_l1_cancellation(ttnn_module, tt_device, tt_arch, storage, accum, output):
+    from testing.python.tenstorrent.hardware.utils import to_device
+
+    kernel = compile_kernel(serial_gemm(output, m=96, n=96, storage=storage, accum=accum), tt_arch)
+    lhs, rhs = streaming_inputs(storage, accum)
+    # A second launch with different signs must overwrite the old L1 payload.
+    for x in (lhs, -lhs):
+        result = kernel(to_device(ttnn_module, x, tt_device), to_device(ttnn_module, rhs, tt_device))
+        assert result.dtype == getattr(ttnn_module, output)
+        assert torch.equal(from_device(ttnn_module, result).float(), x.float() @ rhs.float())
 
 
 @pytest.mark.timeout(120)

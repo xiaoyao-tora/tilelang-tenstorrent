@@ -28,7 +28,6 @@ from tilelang.tenstorrent import language as T
 
 
 _DFB_TILE = 32
-_MAX_MVP_ACCUMULATOR_TILES = 4
 
 
 def make_summa(
@@ -52,6 +51,7 @@ def make_summa(
     With dm_schedule="row_col", NCRISC owns the row broadcast and BRISC
     owns the column broadcast and the output writeback.
     Set gemm_accumulation="dst" to require a single DST section across K.
+    The default schedule can subblock each panel and accumulate in L1.
     """
 
     for name, value in (
@@ -70,15 +70,8 @@ def make_summa(
             raise ValueError(f"{name} must be a positive integer")
         if block % _DFB_TILE:
             raise ValueError(f"{name} must be a multiple of {_DFB_TILE}; tail blocks are not supported")
-    accumulator_tiles = (block_m // _DFB_TILE) * (block_n // _DFB_TILE)
     if gemm_accumulation not in ("default", "dst"):
         raise ValueError("tt.gemm_accumulation must be default or dst")
-    if gemm_accumulation == "default" and accumulator_tiles > _MAX_MVP_ACCUMULATOR_TILES:
-        raise ValueError(
-            "SUMMA MVP supports at most "
-            f"{_MAX_MVP_ACCUMULATOR_TILES} accumulator tiles, got "
-            f"{accumulator_tiles} from block_m={block_m}, block_n={block_n}"
-        )
 
     output_dtype = input_dtype if output_dtype is None else output_dtype
     dtype_config = (input_dtype, accum_dtype, output_dtype)

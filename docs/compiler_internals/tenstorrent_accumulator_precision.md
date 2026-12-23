@@ -83,6 +83,7 @@ Device verifier. It derives typed `tt.compute_requirements` per compute function
 | --- | --- | --- | --- | --- |
 | BF16 | BF16 | BF16 | bits16_required | forbidden |
 | BF16 | FP32 | BF16 | bits32_required | required |
+| BF16 | FP32 | FP32 | bits32_required | required |
 | FP32 | FP32 | FP32 | bits32_required | required |
 
 The final verifier resolves each local ID in the current Core, then independently
@@ -140,11 +141,28 @@ A default-policy FP32 pipeline can select this same lowering after the
 verifier checks its entire TRISC reduction and the input pipeline contracts.
 Selection leaves the original Device module and data movement policy intact.
 
+If a uniform streaming reduction exceeds four FP32 or eight BF16 slots,
+the default policy reserves a single buffer in L1 across K. It can use
+the output CB when its format matches the accumulator. FP32 accumulation
+with BF16 output uses a one-block private FP32 CB and a final conversion.
+`VerifyStreamingGemm` counts that private block in the per-core
+`tt.l1_capacity_bytes` check. The serialized Device storage groups stay
+unchanged. Explicit `"dst"` still requires the entire accumulator to fit.
+
+The pinned compiler lowers `ttl.store` with `accumulate` to Packer L1.
+Mixed BF16 inputs and FP32 accumulation use explicit subblocks inside
+`ttl.l1_acc_loop`. Widening the panels would create other packs in the
+same loop while L1 accumulation is enabled. The TTKernel checker evaluates
+the subblock indices for one stage and verifies K coverage and a unique
+absolute pack per output tile. The packer starts disabled, enables after
+the first complete stage and resets after publication. The final BF16
+conversion reads each FP32 tile once with accumulation disabled.
+
 For a straight-line TRISC body, `analyze_block_gemms` resolves local value
 versions and accumulator IDs from the family columns. A product must start
-at zero, cover every K tile with a single pair of input blocks, and fit
-four FP32 output slots. The emitter creates a separate DST section per
-product. It packs directly to a one-block FP32 CB before resuming the
+at zero and cover every K tile with a single pair of input blocks.
+The emitter creates one DST section per subblock of up to four FP32
+output tiles. It packs directly to a one-block FP32 CB before resuming the
 epilogue or collective. A result ordinal on `ttl.bind_cb` survives
 renumbering of compiler-allocated DFBs.
 
@@ -153,7 +171,7 @@ input panels and physical result bindings, and matches each complete
 transaction. A preceding row reduction may temporarily enable Packer L1
 accumulation. Every path to a GEMM must have it disabled.
 
-When no DST plan matches, Wormhole B0 can verify a single fragment with
+When no verified GEMM plan matches, Wormhole B0 can verify a single fragment with
 FP32 inputs, accumulation and output. The adapter records the local K tile
 count in `full_fp32_k_tiles` and requires exactly one static
 `ttkernel.matmul_block` with that K operand and 32-bit DST. Split K updates

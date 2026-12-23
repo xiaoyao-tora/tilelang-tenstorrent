@@ -112,17 +112,17 @@ def mixed_gemm_program(size=64, output_dtype="bfloat16", transpose=False):
     return main
 
 
-def serial_gemm(output_dtype, stages=3):
+def serial_gemm(output_dtype, stages=3, *, m=32, n=64, panel=32, storage="bfloat16", accum="float32"):
     @T.prim_func
-    def main(A: T.Tensor((32, 32 * stages), "bfloat16"), B: T.Tensor((32 * stages, 64), "bfloat16"), C: T.Tensor((32, 64), output_dtype)):
+    def main(A: T.Tensor((m, panel * stages), storage), B: T.Tensor((panel * stages, n), storage), C: T.Tensor((m, n), output_dtype)):
         with T.Kernel(1, 1, threads=1):
-            a = T.alloc_shared((32, 32), "bfloat16")
-            b = T.alloc_shared((32, 64), "bfloat16")
-            acc = T.alloc_fragment((32, 64), "float32")
+            a = T.alloc_shared((m, panel), storage)
+            b = T.alloc_shared((panel, n), storage)
+            acc = T.alloc_fragment((m, n), accum)
             T.clear(acc)
             for k in T.serial(stages):
-                T.copy(A[:, k * 32 : k * 32 + 32], a)
-                T.copy(B[k * 32 : k * 32 + 32, :], b)
+                T.copy(A[:, k * panel : k * panel + panel], a)
+                T.copy(B[k * panel : k * panel + panel, :], b)
                 T.gemm(a, b, acc, clear_accum=False)
             T.copy(acc, C)
 
@@ -144,6 +144,19 @@ def compile_numeric(program, arch):
     adapter = compile_kernel(program, arch).adapter
     assert adapter.compiled_kernel.kernel_paths
     return artifact, adapter
+
+
+def streaming_inputs(storage="bfloat16", accum="float32"):
+    """Every output tile has a distinct phase and depends on all three stages."""
+    import torch
+
+    dtype = getattr(torch, storage)
+    lhs = torch.zeros((96, 96), dtype=dtype)
+    rhs = torch.ones_like(lhs)
+    large = 4096 if accum == "float32" else 64
+    lhs[:, 0], lhs[:, 32], lhs[:, 64] = large, 1 + torch.arange(96) % 3, -large
+    rhs[32, :] = 1 + torch.arange(96) % 3
+    return lhs, rhs
 
 
 def cancellation_inputs():

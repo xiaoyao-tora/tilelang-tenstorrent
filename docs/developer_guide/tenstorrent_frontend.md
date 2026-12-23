@@ -39,6 +39,7 @@ The fragment contract accepts these input/accumulator/output combinations:
 | --- | --- | --- |
 | BF16 | BF16 | BF16 |
 | BF16 | FP32 | BF16 |
+| BF16 | FP32 | FP32 |
 | FP32 | FP32 | FP32 |
 
 The supported lifetime uses one dominating `T.clear` or `clear_accum=True`,
@@ -48,7 +49,7 @@ Ambiguous aliases, conditional lifetimes, intermediate materialization,
 ordinary overwrites, and unsupported dtype combinations are diagnosed.
 An unrelated FP32 temporary does not create a GEMM precision requirement.
 
-When no verified DST plan matches the default strategy, Wormhole B0
+When no verified GEMM plan matches the default strategy, Wormhole B0
 can also handle one all-FP32 fragment. This requires one static
 `matmul_block` covering each core's full K extent in 32-bit DST.
 
@@ -80,8 +81,9 @@ transposes, Split-K and dynamic shapes.
 
 The default policy also recognizes two cases requiring FP32 accumulation.
 
-* A uniform serial or `T.Pipelined` reduction meeting the conditions above uses the
-  same DST strategy and retains the input FIFO depth and wait policy.
+* A uniform serial or `T.Pipelined` reduction uses DST across K if the
+  output fits. Larger blocks use Packer L1 accumulation. Both schedules
+  retain the input FIFO depth and wait policy.
 * A straight-line, zero-initialized GEMM can feed an epilogue or collective
   if both input blocks cover all K tiles. Each result is packed directly
   from DST into a private FP32 buffer. A program can contain several such
@@ -92,18 +94,26 @@ The loop may start below zero. For example, `T.serial(-1, 1)` with
 requires provably tile-aligned Tensor copy offsets on every iteration.
 An offset such as `k * 32 + 16` requires a cross-tile read and is rejected.
 
-On Wormhole B0 and Blackhole the output block needs
+On Wormhole B0 and Blackhole a fully resident output block needs
 `(block_m // 32) * (block_n // 32)` slots in double-buffered DST.
 Each tile is 32 × 32. BF16 accumulation allows eight output tiles.
 FP32 accumulation allows four, including when the final output is BF16.
 The K panel width determines the inner tile loop and does not consume
 additional output slots.
 
-The Device verifier checks the lifetime and output ownership. TileLang emits
-one TTL DST section per reduction and checks the TTKernel operations before
-EmitC conversion. The check covers destination precision, the full K
-iteration space, per-stage panel synchronization, and packing every output
-slot exactly once. A failed proof stops compilation. A mixed-precision
+With `"dst"`, exceeding that capacity is an error. With `"default"`, a
+larger uniform reduction uses one L1 block across K. For example, a
+96 × 96 output has nine tiles. When BF16 inputs feed FP32 accumulation,
+each stage computes three groups of three. The first stage overwrites
+the nine tiles and later stages add to them. A BF16 output requires
+a separate 36 KiB FP32 block per core (9 × 32 × 32 × 4 bytes) until the
+final conversion. FP32 output can use its own buffer directly. Check
+the total L1 footprint, including both input FIFOs and the output buffer.
+
+The Device verifier checks the lifetime and output ownership. Before EmitC
+conversion TileLang checks destination precision, the full K iteration
+space, panel synchronization, pack addresses and accumulation mode.
+A failed proof stops compilation. A mixed-precision
 attention loop can use separate verified full-K block products when
 each product has independent inputs and an independent result lifetime.
 

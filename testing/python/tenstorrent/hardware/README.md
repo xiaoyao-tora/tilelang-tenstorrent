@@ -120,7 +120,7 @@ rounding would turn both scores into zero before scaling. Both cases use
 provisional tolerances of 0.02 absolute and 0.03 relative. Record the measured
 errors and row reduction fallback warnings separately for each architecture.
 
-Run the 92 default cases covering TTNN tensor transfers, single-core
+Run the 96 default cases covering TTNN tensor transfers, single-core
 correctness, shared and full-K GEMM, repeated launches, reduction workloads,
 collectives, loops, runtime checks, attention and
 [numeric alignment](#numeric-alignment-checks). The three endurance checks
@@ -268,6 +268,8 @@ UINT8 windows from L1 and writes to DRAM. The full-K GEMM checks cover an
 automatically split 96×96 output and a 160×160 output with transposed RHS.
 They verify cancellation and placement across subblock boundaries.
 The serial GEMM tests check for premature rounding. Their outputs must
-contain ones in both BF16 and FP32. These cases use the same
-device gate as the rest of this suite. Offline compilation does not count
+contain ones in both BF16 and FP32. Four Packer L1 tests cover 96×96
+outputs across three streamed K stages. Each launches the same kernel
+twice with opposite signs to check for stale partial sums. They await
+device validation. These cases use the same device gate as the rest of this suite. Offline compilation does not count
 as a hardware result.

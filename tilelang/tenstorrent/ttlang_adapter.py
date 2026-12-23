@@ -14,6 +14,7 @@ from .contracts import PrecisionPolicy, destination_width_enabled, validate_matm
 from .ttkernel_passes import run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
+from .ttl_codegen.dst import DstGemm
 from .ttl_codegen.verify_dst import bind_dst_gemm, verify_dst_gemm
 
 
@@ -148,6 +149,9 @@ def _compile_prebuilt_module(
     else:
         matmul_full_fp32 = "forbidden" not in full_fp32_policies and (required or compiler_options.matmul_full_fp32)
 
+    l1_gemm = isinstance(dst_gemm, DstGemm) and dst_gemm.use_l1
+    if l1_gemm and (not compiler_options.maximize_dst or not compiler_options.use_block_matmul or compiler_options.subblock_sync):
+        raise ValueError("Packer L1 GEMM requires maximize_dst, use_block_matmul and no subblock_sync")
     options = {
         "lower-to-emitc": False,
         "maximize-dst": compiler_options.maximize_dst,
@@ -157,7 +161,7 @@ def _compile_prebuilt_module(
         "combine-pack-tiles": compiler_options.combine_pack_tiles,
         "reduce-full-fp32": compiler_options.reduce_full_fp32,
         "matmul-full-fp32": matmul_full_fp32,
-        "strict-f32-acc": compiler_options.strict_f32_acc,
+        "strict-f32-acc": compiler_options.strict_f32_acc or (l1_gemm and dst_gemm.fp32),
         "compiler-dfbs": compiler_options.compiler_dfbs,
         "pipe-computed-addresses": compiler_options.pipe_computed_addresses,
         "pipe-capacity-sync": compiler_options.pipe_capacity_sync,

@@ -3384,8 +3384,9 @@ CurrentStoragePlan VerifyCurrentStoragePlan(const IRModule &mod,
 void VerifyCurrentL1Budget(
     const IRModule &mod, const DFBTable &dfbs,
     const std::map<int64_t, std::set<CoreKey>> &resource_cores,
-    const CurrentStoragePlan &storage) {
-  std::map<CoreKey, int64_t> payload;
+    const CurrentStoragePlan &storage, std::map<CoreKey, int64_t> payload) {
+  // Private partials count against the per-Core budget, but are not
+  // Device storage groups in the serialized tt.l1_payload_bytes.
   int64_t total_payload = 0;
   for (const auto &[group_id, group] : storage.groups) {
     std::set<CoreKey> cores;
@@ -4316,7 +4317,7 @@ void VerifyGatherSlice(const Call &call, const DFBDescriptor &input,
   }
 }
 
-IRModule VerifyCurrentDeviceModule(IRModule mod) {
+IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   auto diagnostic_expansion =
       mod->GetAttr<Integer>("tt.current_device_table_expansion");
   if (diagnostic_expansion.has_value()) {
@@ -4336,7 +4337,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
             "storage group and DFB storage_format mismatch");
     }
     IRModule parameterized = ParameterizeCurrentDeviceTables(mod);
-    VerifyCurrentDeviceModule(std::move(parameterized));
+    VerifyCurrentDeviceModule(std::move(parameterized), streaming_gemm);
     return mod;
   }
   IRModule parameterized = mod;
@@ -4426,9 +4427,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       mod->GetAttr<ffi::String>(kGemmAccumulationAttr).value_or("default");
   Check(accumulation == "default" || accumulation == "dst",
         "tt.gemm_accumulation must be default or dst");
-  const bool dst = accumulation == "dst";
+  // The Packer L1 path needs the same full-K, ownership and panel lifetime
+  // proof as a DST-resident reduction. Only the residency limit differs.
+  const bool verify_reduction = streaming_gemm || accumulation == "dst";
+  std::map<CoreKey, int64_t> private_partials;
   DstOutputs dst_outputs;
-  if (dst)
+  if (verify_reduction)
     Check(accumulators.has_value() &&
               accumulators.value().size() ==
                   static_cast<size_t>(launch_grid->x * launch_grid->y),
@@ -4448,7 +4452,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
           current_accumulators.emplace(accumulator->accumulator_id, accumulator)
               .second,
           "duplicate accumulator descriptor ID");
-      if (dst) {
+      VerifyDomain(accumulator->core_domain, launch_grid,
+                   "accumulator core domain");
+      if (verify_reduction) {
         const auto &region = accumulator->accumulator_region;
         Check(
             region.defined() && region->buffer.defined() &&
@@ -4476,12 +4482,20 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
         }
         int64_t capacity =
             accumulator->accumulation_dtype == DataType::Float(32) ? 4 : 8;
-        Check(slots <= capacity,
-              "tt.gemm_accumulation=dst requires " + std::to_string(slots) +
-                  " DST tiles, available " + std::to_string(capacity));
+        if (accumulation == "dst") {
+          Check(slots <= capacity,
+                "tt.gemm_accumulation=dst requires " + std::to_string(slots) +
+                    " DST tiles, available " + std::to_string(capacity));
+        } else if (slots > capacity &&
+                   accumulator->accumulation_dtype == DataType::Float(32) &&
+                   accumulator->output_dtype != DataType::Float(32)) {
+          constexpr int64_t tile_bytes = 32 * 32 * 4;
+          Check(slots <= std::numeric_limits<int64_t>::max() / tile_bytes,
+                "FP32 partial buffer size overflows");
+          private_partials[CoreOf(accumulator->core_domain)] =
+              slots * tile_bytes;
+        }
       }
-      VerifyDomain(accumulator->core_domain, launch_grid,
-                   "accumulator core domain");
       Check(
           accumulator->core_domain->end->x ==
                   accumulator->core_domain->begin->x + 1 &&
@@ -5195,7 +5209,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       Check(realize->block->name_hint == "tt_device_core_work",
             "shared slot dispatch must realize tt_device_core_work");
       CoreDomain domain = work_domain(realize->block);
-      if (dst && compute) {
+      if (verify_reduction && compute) {
         const SBlock &block = realize->block;
         Check(!predicate.has_value() && is_one(realize->predicate) &&
                   realize->iter_values.empty() && block->iter_vars.empty() &&
@@ -5824,7 +5838,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 Check(tensor_table.at(tensor)->storage_format ==
                           dfb_table.at(resource)->storage_format,
                       "Tensor transfer storage_format mismatch");
-                if (dst)
+                if (verify_reduction)
                   dst_outputs.Store({x, y}, resource, tensor_table.at(tensor),
                                     call, dfb_table.at(resource),
                                     event_contexts[event].multiplicity);
@@ -5892,7 +5906,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 use(id(call, 0));
                 use(id(call, 1));
                 int64_t transpose_a = id(call, 3), transpose_b = id(call, 4);
-                if (dst)
+                if (verify_reduction)
                   Check(!transpose_a && !transpose_b,
                         "tt.gemm_accumulation=dst does not support transposes");
                 Check((transpose_a == 0 || transpose_a == 1) &&
@@ -5931,7 +5945,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                           current_accumulators.at(accumulator)->full_k_tiles,
                       "materialization must follow all full-K updates");
                 accumulator_state[accumulator] = 2;
-                if (dst)
+                if (verify_reduction)
                   dst_outputs.Materialize({x, y}, id(call, 1));
                 produce(id(call, 1), event);
               } else if (call->op.same_as(dfb_pipe_send())) {
@@ -6088,7 +6102,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       }
     });
   }
-  if (dst)
+  if (verify_reduction)
     dst_outputs.Verify(launch_grid->x * launch_grid->y);
   if (!compute_values.Enabled())
     for (const auto &[id, accumulator] : current_accumulators)
@@ -6464,7 +6478,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
       }
     }
   }
-  VerifyCurrentL1Budget(mod, dfb_table, resource_cores, storage);
+  VerifyCurrentL1Budget(mod, dfb_table, resource_cores, storage,
+                        std::move(private_partials));
   compute_values.Finish();
   for (const auto &[resource, dtype] : value_exports)
     compute_values.Export(resource, dtype);
@@ -6617,6 +6632,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = ffi::reflection;
   refl::GlobalDef().def("tl.tenstorrent.transform.VerifyTenstorrentDeviceIR",
                         VerifyTenstorrentDeviceIR);
+  refl::GlobalDef().def(
+      "tl.tenstorrent.transform.VerifyStreamingGemm", [](IRModule mod) {
+        VerifyCurrentDeviceModule(ExpandDeviceProgram(mod), true);
+      });
 }
 
 } // namespace tenstorrent

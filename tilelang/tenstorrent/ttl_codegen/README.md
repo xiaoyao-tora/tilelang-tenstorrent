@@ -7,9 +7,10 @@ pinned compiler bindings and checks `build_info()["ttlang"]`.
 
 The production input is current `tt.ir_stage="device"` IR returned by the
 fixed Tenstorrent Lower pipeline. The default path trusts the Device verifier
-in Pass 13. The explicit DST GEMM path repeats `VerifyTenstorrentDeviceIR`
-before reconstructing the TRISC reduction. Emitters check individual mappings
-while constructing a temporary TTL module.
+in Pass 13. Explicit DST GEMM repeats `VerifyTenstorrentDeviceIR`.
+Automatic streaming GEMM rechecks the same TRISC reduction, input
+lifetimes and output ownership before choosing the accumulator location.
+Emitters check individual mappings while constructing a temporary TTL module.
 
 The emitter consumes the three shared TRISC/NCRISC/BRISC functions in
 `tt.kernel_order`. It creates typed Tensor layouts, logical DFB bindings,
@@ -136,7 +137,8 @@ When a compute stage pushes an FP32 CB and the next `init_sfpu` consumes it
 to produce BF16, the pack pass inserts `ttkernel.pack_reconfig_data_format`
 for the BF16 output CB immediately before the initialization. This orders the
 format change after pending FP32 writes. The pass only matches transitions
-within a single block separated by CB wait, pop and reserve operations.
+within a single block. Between the push and initialization it allows CB
+waits, pops, reservations and a Packer L1 reset.
 
 The TileLang TT-Lang adapter verifies the received module and drives the pinned
 `ttl-to-ttkernel-pipeline` with the verifier enabled. It then uses the pinned
@@ -151,8 +153,8 @@ conversion and verifies the K loops, operands, DST precision and final
 pack after affine lowering. This supports multiple serial K stages and
 FP32 accumulation with BF16 storage. A failed check stops compilation.
 
-The default strategy can use verified DST plans on both targets. If
-no plan matches, Wormhole B0 also supports a single all-FP32 fragment
+The default strategy can use verified DST and Packer L1 plans on both
+targets. If no plan matches, Wormhole B0 also supports an all-FP32 fragment
 on one or more cores.
 The adapter rejects split K updates by requiring exactly one static
 `ttkernel.matmul_block` covering the full local K tile count. It also
@@ -319,18 +321,28 @@ updates and pack the final result directly to its output format. This path
 requires two input waits, one update and two releases on each iteration.
 The adapter verifies each physical CB against its own storage type.
 
-These plans require native 32×32 tiles and at most four FP32 output tiles
-per live accumulator. When both full K panels are available, codegen
+These plans require native 32×32 tiles. Each DST section holds at most
+four FP32 output tiles. When both full K panels are available, codegen
 splits the output into consecutive row-major rectangles. A 96×96 block
 uses three sections of three slots each. Each section completes K and
 packs to its own range of the same reserved output CB. Consumers see one
-push after the last section. Streamed K updates still require the whole
-accumulator to fit in DST. For a 96×96×96 product, an [explicit 3×3 grid](../../../testing/python/tenstorrent/codegen/test_tilelang_tenstorrent_mixed_precision_codegen.py)
-can assign each core a 32×96 left panel and a 96×32 right panel.
-Each core produces a distinct 32×32 result using one slot and all three
-K tiles in a single block product. This proof does not cover a serial loop
-over output blocks on one core.
+push after the last section. An [explicit 3×3 grid](../../../testing/python/tenstorrent/codegen/test_tilelang_tenstorrent_mixed_precision_codegen.py)
+can also assign a distinct 32×32 result to each core for a 96×96 product.
 
-An intermediate BF16 spill cannot satisfy the full-K requirement.
-The serial regression sums 256, 1 and −256.
-An intermediate BF16 round would lose the unit contribution.
+For a uniform K loop exceeding four FP32 or eight BF16 tiles, the default
+strategy subblocks each panel and reserves one L1 block across all stages.
+With matching input and accumulator types, `ttl.store` uses `accumulate`.
+For BF16 inputs with FP32 accumulation, explicit `ttl.tile_matmul_block`
+sections and `ttl.l1_acc_loop` keep panel casts out of the packer.
+Each stage writes every absolute output address once. The first stage
+overwrites the block. Following stages add their products in the packer.
+Publication and disabling accumulation precede any final conversion.
+A BF16 output with FP32 accumulation requires a private FP32 block.
+The explicit L1 budget includes this block. Compressed BFP input panels
+with BF16 accumulation retain the generic matmul path.
+
+The [streaming tests](../../../testing/python/tenstorrent/codegen/test_streaming_l1_gemm.py)
+check physical CBs, loop bounds, panel indices, pack addresses, mode changes
+and final narrowing. TT-Lang must enable DST maximization and block matmul
+and leave subblock synchronization disabled. A serial loop over multiple
+output blocks on one core remains outside this proof.

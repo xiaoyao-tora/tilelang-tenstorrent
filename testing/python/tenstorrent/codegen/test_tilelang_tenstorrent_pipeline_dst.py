@@ -70,16 +70,33 @@ def test_default_pipeline_only_selects_dst_for_required_fp32():
     assert build_module_metadata(device).dst_gemm is None
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_pipeline_dst_capacity(explicit):
+def test_pipeline_dst_capacity():
     with pytest.raises(ValueError, match="requires 6 DST tiles, available 4"):
-        device, _ = _lower("wormhole_b0", explicit=explicit, width=96)
-        build_module_metadata(device)
+        _lower("wormhole_b0", explicit=True, width=96)
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_pipeline_dst_rechecks_dma_contract(explicit):
-    device, _ = _lower("wormhole_b0", explicit=explicit)
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("depth,blocks,start,policy", [(3, 5, -2, "delayed"), (4, 1, 3, "conservative")])
+def test_pipeline_packer_l1(monkeypatch, arch, depth, blocks, start, policy):
+    api = pytest.importorskip("ttl.ttl_api")
+    device, target = _lower(arch, width=96, depth=depth, blocks=blocks, start=start, policy=policy)
+    artifact = codegen.build_ttl_without_compile(device, target)
+    plan = artifact.metadata.dst_gemm
+    assert plan.private_partial and plan.slots == 6 and plan.stages == blocks
+
+    def inspect(module, *args, **kwargs):
+        cbs = sorted((cb.data_format, cb.num_tiles, cb.block_count) for cb in args[4])
+        assert cbs == [("bfloat16", 2, depth), ("bfloat16", 3, depth), ("bfloat16", 6, 1), ("float32", 6, 1)]
+        cpp = api.ttkernel_to_cpp_by_name(module, "main_trisc")
+        assert cpp.count("pack_reconfig_l1_acc") == 3
+
+    monkeypatch.setattr(api, "_compile_ttnn_kernel", inspect)
+    ttlang_adapter.compile_ttl_module(artifact)
+
+
+@pytest.mark.parametrize("explicit,width", [(False, 64), (True, 64), (False, 96)])
+def test_pipeline_dst_rechecks_dma_contract(explicit, width):
+    device, _ = _lower("wormhole_b0", explicit=explicit, width=width)
     func = device["main_ncrisc"]
 
     def corrupt(loop):
