@@ -229,6 +229,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
     def publish_assembled(self, dfb_id: int) -> None:
         if dfb_id in self.assembled:
             self.store_and_publish(dfb_id, self.assembled[dfb_id])
+            if dfb_id in self.collective_inputs:
+                self.bindings.ttl.cb_pop(self.collective_inputs.pop(dfb_id))
 
     def emit_call(self, call) -> None:
         name = str(call.op.name)
@@ -326,7 +328,17 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         if name == "tl.tt.dfb_local_copy":
             source = self.dfb_id(call.args[0])
             destination = self.dfb_id(call.args[1])
-            self.assembled[destination] = self.values[source]
+            if "tt.communication_pipe_net" not in call.annotations:
+                self.store_and_publish(destination, self.values[source])
+                return
+            # The root of a multi-core reduction must retain its contribution
+            # across release(src), without publishing a partial output.
+            value = self.value_for_dfb_operand(call.args[0])
+            cb = self._allocate_state_cb(value, 1)
+            ttl.store(value, ttl.cb_reserve(value.type, cb))
+            ttl.cb_push(cb)
+            self.collective_inputs[destination] = cb
+            self.assembled[destination] = ttl.attach_cb(value.type, ttl.cb_wait(value.type, cb), cb)
             return
         if name == "tl.tt.dfb_gather_copy":
             # A generic tensor.insert_slice result has no DFB provenance for ttl.store.
@@ -485,7 +497,10 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         right = self.dfb_id(call.args[1])
         output = self.dfb_id(call.args[2])
         lhs = self.assembled.get(left, self.values.get(left))
-        rhs = self.values[right]
+        rhs = self.values.get(right)
+        if lhs is None or rhs is None:
+            missing = left if lhs is None else right
+            raise ResourceResolutionError(f"collective reduction has no active value for DFB stream {missing}")
         if str(self.groups[left].storage_format):
             logical_type = self.type_converter.logical_block_type(self.groups[left])
             if lhs.type != logical_type:
