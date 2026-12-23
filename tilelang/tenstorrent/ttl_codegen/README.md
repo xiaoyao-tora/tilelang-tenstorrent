@@ -41,6 +41,11 @@ Assembly into a shared DFB via `tl.tt.dfb_gather_copy` is unsupported.
 Codegen rejects it because a generic `tensor.insert_slice` result would
 lose the DFB association required by `ttl.store`.
 
+A shared GEMM with `clear_accum=False` reads the previous output from the
+fourth DFB operand and adds it to the matrix product. An overwrite has
+only three operands. The pinned TTL reduction operation has no NaN policy
+flag, so codegen rejects `nan_propagate=True` explicitly.
+
 The result is `TenstorrentTTLModuleNode`, which owns both the MLIR context and
 the initial TTL module. It also carries the target, launch grid, static Tensor
 ABI, hard precision policy, dependency revision and deterministic contract

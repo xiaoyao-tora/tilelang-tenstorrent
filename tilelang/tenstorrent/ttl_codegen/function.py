@@ -382,6 +382,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
                 value = self.bindings.ttl.add(self.value_for_dfb_operand(call.args[3]), value)
         elif kind == "reduce" and len(call.args) == 2:
             reduction = self._annotation_string(call, "tt.reduce_kind")
+            if int(call.annotations.get("tt.nan_propagate", 0)):
+                raise NotImplementedError("TTL reduce cannot represent nan_propagate=true")
             reduce_types = {"sum": 0, "max": 1}
             if reduction not in reduce_types:
                 raise NotImplementedError(f"pinned TT-Lang has no TTL reduce mapping for {reduction!r}")

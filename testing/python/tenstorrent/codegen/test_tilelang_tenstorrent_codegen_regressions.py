@@ -121,3 +121,33 @@ def test_collective_reports_an_unavailable_operand(missing):
     emitter = SimpleNamespace(dfb_id=int, assembled={}, values={1 - missing: object()})
     with pytest.raises(ResourceResolutionError, match=f"no active value for DFB stream {missing}"):
         TTLFunctionEmitter.emit_collective_reduce(emitter, SimpleNamespace(args=[0, 1, 0, "sum"]))
+
+
+@pytest.mark.parametrize("fragment", [False, True])
+@pytest.mark.parametrize("propagate", [False, True])
+def test_nan_propagation_is_not_silently_discarded(_bindings, fragment, propagate):
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), "float32"), C: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 32), "float32")
+            output = T.alloc_shared((32, 32), "float32")
+            T.copy(A, a)
+            if fragment:
+                value = T.alloc_fragment((32, 32), "float32")
+                reduced = T.alloc_fragment((32, 1), "float32")
+                T.copy(a, value)
+                T.reduce_max(value, reduced, dim=1, nan_propagate=propagate)
+            else:
+                reduced = T.alloc_shared((32, 1), "float32")
+                T.reduce_max(a, reduced, dim=1, nan_propagate=propagate)
+            for i, j in T.Tiles(output):
+                output[i, j] = reduced[i, 0]
+            T.copy(output, C)
+
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": main}), TARGET)
+    if propagate:
+        with pytest.raises(NotImplementedError, match="nan_propagate=true"):
+            codegen.build_ttl_without_compile(device, TARGET)
+    else:
+        artifact = codegen.build_ttl_without_compile(device, TARGET)
+        assert "ttl.reduce" in artifact.inspect_source()
