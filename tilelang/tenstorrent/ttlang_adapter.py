@@ -185,7 +185,7 @@ def _compile_prebuilt_module(
     if dst_gemm is not None:
         # Split the expanded pass list at the last point where ttl.bind_cb
         # still exists. Let the pinned compiler resolve all pass options.
-        expanded = str(ttl_api.PassManager.parse(f"builtin.module({lower},lower-affine)", context=module.context))
+        expanded = str(ttl_api.PassManager.parse(f"builtin.module({lower})", context=module.context))
         passes = expanded.removeprefix("builtin.module(").removesuffix(")")
         boundary = passes.find(",convert-ttl-to-ttkernel{")
         if boundary < 0 or "ttl-finalize-dfb-indices" not in passes[:boundary]:
@@ -193,14 +193,20 @@ def _compile_prebuilt_module(
         run(passes[:boundary])
         bound_gemm = bind_dst_gemm(module, dst_gemm)
         run(passes[boundary + 1 :])
+    else:
+        run(lower)
+
+    # A verified DST region may feed a transpose or a narrowing conversion.
+    # Configure their physical CBs before lowering the affine loop structure.
+    if target_arch == "wormhole_b0":
+        run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles)
+
+    if dst_gemm is not None:
+        run("lower-affine")
         verify_dst_gemm(ttl_api, module, bound_gemm)
         run(emit)
-    elif target_arch == "wormhole_b0":
-        run(lower)
-        run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles if required else None)
-        run(f"lower-affine,{emit}")
     else:
-        run(f"{lower},lower-affine,{emit}")
+        run(f"lower-affine,{emit}")
 
     kernel_info = list(ttl_api.get_ttkernel_names(module))
     compute_kernels = [name for name, thread_type in kernel_info if thread_type == "compute"]

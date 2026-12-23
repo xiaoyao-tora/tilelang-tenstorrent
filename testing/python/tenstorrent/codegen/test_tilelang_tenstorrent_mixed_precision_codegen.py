@@ -1,5 +1,8 @@
 """Mixed-precision requests must have a verifiable full-K schedule."""
 
+from pathlib import Path
+import re
+
 import pytest
 
 from tilelang import tvm
@@ -112,6 +115,48 @@ def test_full_k_before_export(arch, size, output_dtype, transpose):
     package = adapter.compiled_kernel
     (compute,) = (cfg for (_, kind), cfg in zip(package.kernel_paths, package.kernel_configs, strict=True) if kind == "compute")
     assert compute.fp32_dest_acc_en
+    if arch == "wormhole_b0" and output_dtype == "bfloat16":
+        (cpp,) = (Path(path).read_text() for path, kind in package.kernel_paths if kind == "compute")
+        # The packer must finish the FP32 result before switching to the
+        # physical BF16 output CB chosen by the allocator.
+        init = re.search(r"init_sfpu\(get_compile_time_arg_val\(\d+\), (get_compile_time_arg_val\(\d+\))\);", cpp)
+        assert init and init.start() < cpp.index("typecast_tile_init")
+        assert cpp[: init.start()].rstrip().endswith(f"pack_reconfig_data_format({init[1]});")
+
+
+@pytest.mark.parametrize("size", [32, 64])
+def test_full_k_wormhole_fp32_transpose_unpack(size):
+    from testing.python.tenstorrent._support.numeric import compile_numeric
+
+    @T.prim_func
+    def main(A: T.Tensor((size, size), "float32"), B: T.Tensor((size, size), "float32"), C: T.Tensor((size, size), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((size, size), "float32")
+            b = T.alloc_shared((size, size), "float32")
+            acc = T.alloc_fragment((size, size), "float32")
+            c = T.alloc_shared((size, size), "float32")
+            d = T.alloc_shared((size, size), "float32")
+            T.copy(A, a)
+            T.copy(B, b)
+            T.clear(acc)
+            T.gemm(a, b, acc)
+            T.copy(acc, c)
+            T.transpose(c, d)
+            T.copy(d, C)
+
+    artifact, adapter = compile_numeric(main, "wormhole_b0")
+    import ttnn
+
+    assert artifact.metadata.dst_gemm.blocks
+    package = adapter.compiled_kernel
+    ((cpp, config),) = (
+        (Path(path).read_text(), cfg)
+        for (path, kind), cfg in zip(package.kernel_paths, package.kernel_configs, strict=True)
+        if kind == "compute"
+    )
+    inputs = re.findall(r"transpose_wh_tile\(get_compile_time_arg_val\((\d+)\)", cpp)
+    assert inputs and config.fp32_dest_acc_en
+    assert all(config.unpack_to_dest_mode[int(cb)] == ttnn.UnpackToDestMode.UnpackToDestFp32 for cb in inputs)
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])

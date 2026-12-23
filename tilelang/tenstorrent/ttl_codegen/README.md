@@ -110,9 +110,10 @@ digest. Normal compilation passes this object directly to the TT-Lang adapter.
 TTL text is available through `inspect_source()` for debugging only; the
 production handoff does not serialize and parse the module.
 
-On the default Wormhole B0 path, the adapter runs the checks and rewrites in
+On Wormhole B0, including kernels with verified DST GEMMs, the adapter runs
+the checks and rewrites in
 [`ttkernel_passes.py`](../ttkernel_passes.py) after TT-Lang schedules TTKernel
-operations and before EmitC lowering. Before enabling FP32 transpose unpack,
+operations and before affine lowering. Before enabling FP32 transpose unpack,
 the adapter checks every use of the physical input CB in the compute kernel.
 A GEMM or FPU operation can write the transpose input. Reading that same CB
 through SrcA/B conflicts with `UnpackToDestFp32` and stops compilation.
