@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from testing.python.tenstorrent.hardware import utils
-from testing.python.tenstorrent.performance import benchmark
+from testing.python.tenstorrent.performance import benchmark, wormhole
 
 
 SAMPLING = {"warmup": 1, "iterations": 3, "repeats": 5}
@@ -117,6 +117,8 @@ def test_never_record_offline_numbers(monkeypatch, tmp_path, key):
     out = tmp_path / "no-device.json"
     with pytest.raises(RuntimeError, match="Hardware benchmarking requires"):
         benchmark.main(["--output", str(out)])
+    with pytest.raises(RuntimeError, match="Hardware benchmarking requires"):
+        wormhole.main()
     assert not out.exists()
 
 
@@ -136,3 +138,33 @@ def test_pipeline_policies_use_equal_physical_resources(monkeypatch, arch):
     assert a["resources"]["physical_dfbs"]
     assert a["resources"] == b["resources"]
     assert a["program_hash"] != b["program_hash"]
+
+
+def test_wormhole_measurement_protocol(runtime, monkeypatch, capsys):
+    import torch
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+    from testing.python.tenstorrent._support.reference import interpret
+
+    # Exercise the actual programs with the CPU Device IR interpreter and a fake clock.
+    def compile_kernel(program, arch):
+        assert arch == "wormhole_b0"
+        device = lower_and_roundtrip(program, symbol="main", arch=arch).device
+
+        def kernel(*args):
+            tensors, _ = interpret(device, [tensor.float().numpy() for tensor in args])
+            return args[-1].copy_(torch.from_numpy(tensors[-1]))
+
+        return kernel
+
+    syncs = []
+    runtime.synchronize_device = syncs.append
+    monkeypatch.setattr(utils, "compile_kernel", compile_kernel)
+    monkeypatch.setattr(wormhole, "_WARMUP_RUNS", 1)
+    monkeypatch.setattr(wormhole, "_TIMED_RUNS", 3)
+    wormhole._run_cases(runtime, object())
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 16
+    assert len(syncs) == 16 * (1 + 3)
+    assert all("p50 0.02 us, p95 0.02 us" in line for line in lines)
+    assert "2457.600000 GB/s" in lines[0]
+    assert "3.276800 TFLOP/s" in lines[4]

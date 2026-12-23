@@ -29,8 +29,7 @@ def _hardware_available() -> bool:
 _DEPENDENCIES_AVAILABLE = _module_available("ttl") and _module_available("ttnn")
 _HARDWARE_AVAILABLE = _hardware_available()
 _TEST_DIR = Path(__file__).resolve().parent
-_HARDWARE_TEST_DIRS = (_TEST_DIR / "hardware", _TEST_DIR / "e_to_e", _TEST_DIR / "e2e")
-collect_ignore = ["e_to_e/log"]
+_HARDWARE_TEST_DIRS = (_TEST_DIR / "hardware", _TEST_DIR / "e2e")
 
 
 def pytest_configure(config):

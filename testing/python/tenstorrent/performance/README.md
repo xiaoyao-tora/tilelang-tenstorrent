@@ -83,3 +83,27 @@ Run `python -m pytest -q testing/python/tenstorrent/performance` to test
 sampling, numerical rejection and comparisons offline. With both compiler
 packages installed, the tests also compile both pipeline policies for
 Wormhole B0 and Blackhole and compare the physical resource metadata.
+
+## Wormhole B0 transpose and GEMM
+
+Run the [Wormhole B0 benchmark](wormhole.py) on an idle device from the
+repository root. It shares the [device inputs and references](../hardware/wormhole_launches.py)
+with the [numerical regressions](../hardware/test_device_wormhole.py).
+
+```bash
+unset TTLANG_COMPILE_ONLY TT_METAL_SIMULATOR
+timeout 15m python -m testing.python.tenstorrent.performance.wormhole
+```
+
+This command prints 16 single-core measurements. FP32 transpose and copy
+use 64×96 and 256×384 matrices. BF16 and FP32 GEMM use M×N×K of 32×32×32
+and 64×64×128. Each size also compares fused and two-stage BF16 epilogues
+with matrix and column bias.
+
+Each case checks its output before warmup and after timing. Ten warmup
+calls precede 100 individually synchronized samples with preallocated
+tiled DRAM outputs. The two-stage measurement includes both launches and
+one final synchronization. The command prints p50 and p95 in microseconds.
+Effective throughput at p50 counts one read and one write for copy and
+transpose, and 2×M×N×K operations for GEMM. These measurements are separate
+from the JSON baseline comparison above.

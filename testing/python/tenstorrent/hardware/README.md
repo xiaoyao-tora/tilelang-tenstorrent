@@ -131,11 +131,20 @@ rounding would turn both scores into zero before scaling. Both cases use
 provisional tolerances of 0.02 absolute and 0.03 relative. Record the measured
 errors and row reduction fallback warnings separately for each architecture.
 
-Run the 137 default cases covering TTNN tensor transfers, single-core
-correctness, shared and full-K GEMM, repeated launches, reduction workloads,
-collectives, loops, runtime checks, attention and
-[numeric alignment](#numeric-alignment-checks). The three endurance checks
-and the 26 and 110 cases in the two SUMMA suites are opt-in.
+The 17 [Wormhole B0 regressions](test_device_wormhole.py) cover exact FP32
+transpose and copy, BF16 and FP32 GEMM, a scaled FP32 fragment across one,
+two or four cores, and fused versus two-stage BF16 bias addition. The
+two-stage reference rounds the product to BF16 before scaling. The
+[offline checks](../codegen/test_wormhole_regressions.py) verify DST width
+and the FP32 buffer that holds the full-K product for the epilogue.
+Run the [timings](../performance/README.md#wormhole-b0-transpose-and-gemm)
+separately. Device results for these regressions are pending.
+
+Pytest collects 296 cases in this directory. The default run includes
+140 general cases and the 17 regressions on Wormhole B0. Other architectures
+skip those 17. The three endurance checks and the 26 and 110 cases in
+the two SUMMA suites are opt-in. The separate [general numerical
+suite](../e2e/README.md) shares the `tenstorrent_hardware` marker.
 
 ```bash
 python -m pytest -v testing/python/tenstorrent/hardware \

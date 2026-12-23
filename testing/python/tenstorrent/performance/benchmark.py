@@ -218,13 +218,17 @@ def _measure_cases(ttnn, device, arch, sampling):
     return cases
 
 
-def run(sampling):
-    if sampling["warmup"] < 1 or sampling["iterations"] < 3 or sampling["repeats"] < 5:
-        raise ValueError("Use at least one warmup, three iterations per round and five repeats")
+def require_hardware():
     if os.environ.get("TTLANG_COMPILE_ONLY") or os.environ.get("TT_METAL_SIMULATOR"):
         raise RuntimeError("Hardware benchmarking requires TTLANG_COMPILE_ONLY and TT_METAL_SIMULATOR to be unset")
     if not any(Path("/dev").glob("tenstorrent*")) and os.environ.get("TTLANG_HAS_DEVICE") != "1":
         raise RuntimeError("No Tenstorrent hardware detected")
+
+
+def run(sampling):
+    if sampling["warmup"] < 1 or sampling["iterations"] < 3 or sampling["repeats"] < 5:
+        raise ValueError("Use at least one warmup, three iterations per round and five repeats")
+    require_hardware()
 
     import tilelang
     import ttnn

@@ -12,12 +12,16 @@ Tenstorrent-specific tests are grouped by compiler and execution boundary:
   and PyTorch. Hardware execution is covered separately.
 - `backend/`: target registration, capabilities, and lazy backend imports.
 - `codegen/`: TTL emission and optional TT-Lang boundary tests.
-- [`e2e/`](e2e/README.md) runs complete kernels through TTNN and checks every
-  output against a PyTorch reference. Each kernel has its own parameterized tests.
-- `hardware/`: gated end-to-end tests that execute compiled kernels through
-  TTNN. The [recorded Wormhole B0 runs](hardware/README.md#recorded-hardware-results)
+- [`e2e/`](e2e/README.md) runs general numerical tests through TTNN. Each
+  kernel uses the common runner to compare every output with PyTorch.
+- [`hardware/`](hardware/README.md) covers device-specific regressions, runtime
+  behavior and workload validation, including the [Wormhole B0 transpose and
+  GEMM regressions](hardware/test_device_wormhole.py).
+  The [recorded Wormhole B0 runs](hardware/README.md#recorded-hardware-results)
   include 26 original SUMMA cases and 110 DST cases. See the hardware README
   for newer cases awaiting device validation.
+- [`performance/`](performance/README.md) provides opt-in device benchmarks
+  and offline tests of their measurement protocols.
 - `workloads/`: the first-class kernel corpus shared by compiler-stage tests.
   Its registry records stable variants, capability tags, required stages, and
   architectures; workload modules contain no pytest assertions or generated IR.
