@@ -125,7 +125,8 @@ void ValidateElementwiseExpression(const Buffer &output,
 }
 
 void ValidateRegion(const BufferRegion &region, const std::string &owner,
-                    bool allow_fragment = false, bool require_full = true) {
+                    bool allow_fragment = false, bool require_full = true,
+                    bool allow_singleton = false) {
   const Buffer &buffer = region->buffer;
   Require(buffer.scope() == "shared" || buffer.scope() == "shared.dyn" ||
               (allow_fragment && buffer.scope() == "local.fragment"),
@@ -155,7 +156,8 @@ void ValidateRegion(const BufferRegion &region, const std::string &owner,
     const auto *extent = buffer->shape[axis].as<IntImmNode>();
     Require(extent && extent->value > 0 &&
                 (axis + 2 < buffer->shape.size() || extent->value % 32 == 0 ||
-                 (allow_fragment && buffer.scope() == "local.fragment" &&
+                 ((allow_singleton ||
+                   (allow_fragment && buffer.scope() == "local.fragment")) &&
                   extent->value == 1)),
             owner + " requires static positive batch dimensions and "
                     "tile-aligned final axes");
@@ -842,15 +844,19 @@ Stmt MakeCompute(const BufferRegion &output,
                  const ffi::Array<BufferRegion> &inputs,
                  Annotations annotations, Span span,
                  bool allow_tensor_output = false) {
+  // Layout inference validates shared singleton storage across all uses.
+  const auto &kind = Downcast<StringImm>(annotations.at("tt.compute_kind"));
   if (allow_tensor_output &&
       (output->buffer.scope() == "global" || output->buffer.scope().empty()))
     ValidateDType(output->buffer->dtype);
   else
-    ValidateRegion(output, "compute output", true);
+    ValidateRegion(output, "compute output", true, true,
+                   kind->value == "reduce");
   ffi::Array<PrimExpr> arguments{output->ToPrimExpr()};
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
   for (const BufferRegion &input : inputs) {
-    ValidateRegion(input, "compute input", true, false);
+    ValidateRegion(input, "compute input", true, false,
+                   kind->value == "elementwise" || kind->value == "typecast");
     arguments.push_back(input->ToPrimExpr());
     ffi::Array<PrimExpr> shape;
     for (const Range &range : input->region)

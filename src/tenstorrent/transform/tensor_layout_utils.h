@@ -27,8 +27,8 @@ InferTenstorrentTileGrid(const ffi::Array<PrimExpr> &shape,
                          TileCoveragePolicy policy, const std::string &label);
 
 /*! \brief Validate and complete metadata without changing Buffer identity.
- * storage_policy is only relaxed by formation for explicit compute-value
- * materialization. Frontend fragments select singleton coverage by kind.
+ * Storage with a proven singleton-axis computation can cover a partial tile.
+ * Frontend fragments select singleton coverage by kind.
  */
 TTBufferMetadata InferTenstorrentBufferLayout(
     const TTBufferMetadata &metadata,

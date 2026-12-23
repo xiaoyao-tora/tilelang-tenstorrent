@@ -35,7 +35,11 @@ The basic path requires static positive shapes, compact logical row-major
 strides and `(32, 32)` tiles. It preserves the physical BFP storage format
 separately from the logical element type. General tail padding, storage views,
 Tensor sharding and single-bank Tensor ABI mappings remain unsupported.
-Singleton fragment reduction axes retain their existing compute geometry rules.
+A rank-two shared buffer can hold a keepdims reduction with a single row
+or column when every consumer broadcasts that same axis. Inference checks
+all uses of the underlying storage. A scalar read or a direct copy from the
+partial tile still requires a padding contract and is rejected. Fragment
+reductions retain their existing compute geometry rules.
 
 An unspecified Tensor distribution becomes `interleaved`. An explicit
 `interleaved` value preserves its origin and source span. An explicitly

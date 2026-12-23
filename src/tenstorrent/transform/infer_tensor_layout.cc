@@ -5,13 +5,18 @@
 
 #include "tensor_layout_utils.h"
 
+#include <unordered_set>
+#include <utility>
+
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/function.h>
 #include <tvm/ir/transform.h>
 #include <tvm/tirx/function.h>
+#include <tvm/tirx/op.h>
+#include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
-#include <utility>
+#include "../op/builtin.h"
 
 namespace tvm {
 namespace tl {
@@ -21,6 +26,89 @@ using namespace tirx;
 
 namespace {
 
+using BufferSet =
+    std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+
+// The reduction writes row zero or column zero of each physical tile. An
+// explicit broadcast on that same axis reads only the defined elements.
+int SingletonAxis(const Buffer &buffer) {
+  if (buffer->shape.size() != 2 ||
+      is_one(buffer->shape[0]) == is_one(buffer->shape[1]))
+    return -1;
+  return is_one(buffer->shape[0]) ? 0 : 1;
+}
+
+// Permit a partial shared tile only if every use of its data is accounted for.
+class ReductionStorage : public StmtExprVisitor {
+public:
+  TileCoveragePolicy Coverage(const TTBufferMetadata &metadata) const {
+    if (metadata.defined() && metadata->buffer.defined() &&
+        metadata->kind == "logical_dfb_candidate" &&
+        reduced_.count(metadata->buffer) &&
+        !other_uses_.count(metadata->buffer->data))
+      return TileCoveragePolicy::kSingletonAxes;
+    return TileCoveragePolicy::kWholeTiles;
+  }
+
+private:
+  void VisitBufferUse(const Buffer &buffer) final {
+    other_uses_.insert(buffer->data);
+  }
+
+  void VisitExpr_(const VarNode *op) final {
+    if (op->dtype.is_handle())
+      other_uses_.insert(ffi::GetRef<Var>(op));
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (in_elementwise_ && op->op.same_as(compute_broadcast()) &&
+        op->args.size() == 2) {
+      auto load = op->args[0].as<BufferLoad>();
+      auto axis = op->args[1].as<IntImm>();
+      if (load && axis && axis.value()->value >= 0 &&
+          axis.value()->value == SingletonAxis(load.value()->buffer))
+        return;
+    }
+    if (!op->op.same_as(tile_compute()) || op->args.empty()) {
+      StmtExprVisitor::VisitExpr_(op);
+      return;
+    }
+
+    auto kind = op->annotations.Get("tt.compute_kind");
+    auto output = op->args[0].as<BufferLoad>();
+    if (kind && output) {
+      const auto &name = Downcast<StringImm>(*kind)->value;
+      if (name == "reduce" && op->args.size() == 2) {
+        auto source = op->args[1].as<BufferLoad>();
+        auto axis = op->annotations.Get("tt.reduce_axis");
+        int singleton = SingletonAxis(output.value()->buffer);
+        if (source && source.value()->buffer->shape.size() == 2 &&
+            singleton >= 0 && axis &&
+            Downcast<IntImm>(*axis)->value == singleton) {
+          reduced_.insert(output.value()->buffer);
+          VisitExpr(op->args[1]);
+          return;
+        }
+      }
+      auto expr = op->annotations.Get("tt.expression");
+      if ((name == "elementwise" || name == "typecast") && expr) {
+        // The operands describe read regions. The legalized expression gives
+        // the access at every actual use, including intra-tile broadcasts.
+        VisitExpr(op->args[0]);
+        in_elementwise_ = true;
+        VisitExpr(Downcast<PrimExpr>(*expr));
+        in_elementwise_ = false;
+        return;
+      }
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  bool in_elementwise_{false};
+  BufferSet reduced_;
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> other_uses_;
+};
+
 PrimFunc InferLayout(PrimFunc func) {
   auto table =
       func->GetAttr<ffi::Array<TTBufferMetadata>>(kBufferMetadataTableAttr);
@@ -29,8 +117,18 @@ PrimFunc InferLayout(PrimFunc func) {
     TVM_FFI_THROW(ValueError)
         << "InferTenstorrentTensorLayout requires tt.buffer_metadata_table";
   ffi::Array<TTBufferMetadata> inferred;
+  ReductionStorage storage;
+  for (const auto &metadata : table.value()) {
+    if (metadata.defined() && metadata->buffer.defined() &&
+        metadata->kind == "logical_dfb_candidate" &&
+        SingletonAxis(metadata->buffer) >= 0) {
+      storage(func->body);
+      break;
+    }
+  }
   for (const TTBufferMetadata &metadata : table.value()) {
-    inferred.push_back(InferTenstorrentBufferLayout(metadata));
+    inferred.push_back(
+        InferTenstorrentBufferLayout(metadata, storage.Coverage(metadata)));
   }
   return WithAttr(std::move(func), kBufferMetadataTableAttr,
                   std::move(inferred));
