@@ -5,6 +5,7 @@
 
 #include "../../op/copy.h"
 #include "../../op/utils.h"
+#include "../ir/device_ir.h"
 #include "../op/builtin.h"
 
 #include <tvm/arith/analyzer.h>
@@ -118,7 +119,7 @@ NormalizedRegion NormalizeRegion(const BufferRegion &region,
       minimum += shape;
       changed = true;
     }
-    if (minimum < 0 || minimum + extent > shape) {
+    if (minimum < 0 || extent > shape || minimum > shape - extent) {
       ThrowMalformed(endpoint + " region is out of bounds for buffer '" +
                      std::string(buffer->name) + "' on axis " +
                      std::to_string(axis));
@@ -200,7 +201,19 @@ void ValidateMatchingExtents(const BufferRegion &source,
 
 class RegionNormalizer : public StmtExprMutator {
 public:
-  Stmt VisitStmt_(const ForNode *op) final {
+  Stmt VisitStmt_(const ForNode *original) final {
+    // Validate exactly the bounds that will appear in the normalized loop.
+    For loop = GetRef<For>(original);
+    PrimExpr minimum = loop_analyzer_.Simplify(VisitExpr(original->min));
+    PrimExpr extent = loop_analyzer_.Simplify(VisitExpr(original->extent));
+    ffi::Optional<PrimExpr> step = original->step;
+    if (step.has_value())
+      step = loop_analyzer_.Simplify(VisitExpr(step.value()));
+    auto *node = loop.CopyOnWrite();
+    node->min = minimum;
+    node->extent = extent;
+    node->step = step;
+    const ForNode *op = loop.get();
     if (op->annotations.count("tt.logical_core_axis")) {
       loop_analyzer_.Bind(op->loop_var,
                           Range::FromMinExtent(op->min, op->extent));
@@ -256,6 +269,7 @@ public:
         op->var.dtype().is_int() &&
         SideEffect(op->value) == CallEffectKind::kPure) {
       aliases_[op->var] = VisitExpr(op->value);
+      all_aliases_[op->var] = aliases_[op->var];
       return Evaluate(Integer(0), op->span);
     }
     return StmtExprMutator::VisitStmt_(op);
@@ -298,6 +312,58 @@ public:
     return StmtExprMutator::VisitStmt_(op);
   }
 
+  // Attribute references outlive lexical traversal. Keep the same rewritten
+  // handles and substitutions used by the body, including after loop exit.
+  ffi::ObjectRef RewriteAttribute(const ffi::ObjectRef &value) {
+    if (auto expr = value.as<PrimExpr>())
+      return VisitExpr(expr.value());
+    if (auto buffer = value.as<Buffer>())
+      return VisitBufferUse(buffer.value());
+    if (auto region = value.as<BufferRegion>()) {
+      return BufferRegion(VisitBufferUse(region.value()->buffer),
+                          region.value()->region.Map([&](const Range &range) {
+                            return Range::FromMinExtent(
+                                VisitExpr(range->min),
+                                VisitExpr(range->extent));
+                          }));
+    }
+    if (auto metadata = value.as<TTBufferMetadata>()) {
+      auto node =
+          ffi::make_object<TTBufferMetadataNode>(*metadata.value().get());
+      node->buffer = VisitBufferUse(node->buffer);
+      return TTBufferMetadata(node);
+    }
+    if (auto topology = value.as<NormalizedTopologyDescriptor>()) {
+      auto node = ffi::make_object<NormalizedTopologyDescriptorNode>(
+          *topology.value().get());
+      node->source_region =
+          Downcast<BufferRegion>(RewriteAttribute(node->source_region));
+      node->destination_region =
+          Downcast<BufferRegion>(RewriteAttribute(node->destination_region));
+      auto rewrite = [&](const PrimExpr &expr) { return VisitExpr(expr); };
+      node->source_coord = node->source_coord.Map(rewrite);
+      node->group_begin = node->group_begin.Map(rewrite);
+      node->group_end = node->group_end.Map(rewrite);
+      node->occurrence_extents = node->occurrence_extents.Map(rewrite);
+      node->parameter = VisitExpr(node->parameter);
+      node->guard = VisitExpr(node->guard);
+      return NormalizedTopologyDescriptor(node);
+    }
+    if (auto array = value.as<ffi::Array<ffi::ObjectRef>>()) {
+      return array.value().Map(
+          [&](const ffi::ObjectRef &item) { return RewriteAttribute(item); });
+    }
+    if (auto map = value.as<ffi::Map<ffi::String, ffi::ObjectRef>>()) {
+      ffi::Map<ffi::String, ffi::ObjectRef> result;
+      for (const auto &item : map.value())
+        result.Set(item.first, RewriteAttribute(item.second));
+      return result;
+    }
+    return value;
+  }
+
+  void BeginAttributes() { aliases_ = all_aliases_; }
+
 private:
   size_t expanded_iterations_{0};
   int pipeline_depth_{0};
@@ -305,6 +371,27 @@ private:
   arith::Analyzer loop_analyzer_;
   std::unordered_map<Var, PrimExpr, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       aliases_;
+  std::unordered_map<Var, PrimExpr, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      all_aliases_;
+
+  void ValidateTensorAlignment(const BufferRegion &region) {
+    if (!IsGlobalBuffer(region->buffer))
+      return;
+    // Match the basic 32x32 Tensor geometry inferred by
+    // InferTenstorrentTensorLayout. Leading batch axes are element coordinates;
+    // local fragment padding is separate.
+    const size_t rank = region->region.size();
+    for (size_t axis = rank > 2 ? rank - 2 : 0; axis < rank; ++axis) {
+      const Range &range = region->region[axis];
+      PrimExpr tile = make_const(range->min.dtype(), 32);
+      if (!loop_analyzer_.CanProveEqual(floormod(range->min, tile), 0) ||
+          !loop_analyzer_.CanProveEqual(floormod(range->extent, tile), 0)) {
+        ThrowUnsupported(
+            "Tensor slice for buffer '" + std::string(region->buffer->name) +
+            "' must be tile-aligned on axis " + std::to_string(axis));
+      }
+    }
+  }
 
   static void ValidatePipeRegion(const Call &call, size_t argument_index,
                                  int access_mask, const std::string &endpoint) {
@@ -396,6 +483,8 @@ private:
         NormalizeRegion(destination, "destination", analyzer);
     ValidateMatchingExtents(normalized_source.region,
                             normalized_destination.region);
+    ValidateTensorAlignment(normalized_source.region);
+    ValidateTensorAlignment(normalized_destination.region);
     ffi::String transfer_kind =
         ClassifyTransfer(source->buffer, destination->buffer);
 
@@ -417,6 +506,13 @@ PrimFunc NormalizeRegions(PrimFunc func) {
     return func;
   }
   func.CopyOnWrite()->body = std::move(body);
+  normalizer.BeginAttributes();
+  for (const char *key : {kBufferMetadataTableAttr, "tt.normalized_topology"}) {
+    if (auto value = func->GetAttr<ffi::ObjectRef>(key)) {
+      func = WithAttr(std::move(func), key,
+                      normalizer.RewriteAttribute(value.value()));
+    }
+  }
   return func;
 }
 

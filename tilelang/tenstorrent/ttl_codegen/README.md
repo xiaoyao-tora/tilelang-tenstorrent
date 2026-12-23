@@ -29,10 +29,22 @@ just its own `ttl.pipenet_foreach_src` region. The `row_col` schedule uses
 the same `pipe_region` helper to restore the enclosing receive region
 after a nested send and its wait.
 
+A standalone `dfb_local_copy` stores and publishes its output before the
+source is released. At the root of a multi-core reduction the local
+contribution goes into a private, one-block circular buffer first. Only
+the completed reduction is published to the output stream. Programs
+requiring dynamic DFB selection in the data-movement kernels still fail
+with the resource diagnostic described above.
+
 All-gather can copy each received shard directly to a tensor slice.
 Assembly into a shared DFB via `tl.tt.dfb_gather_copy` is unsupported.
 Codegen rejects it because a generic `tensor.insert_slice` result would
 lose the DFB association required by `ttl.store`.
+
+A shared GEMM with `clear_accum=False` reads the previous output from the
+fourth DFB operand and adds it to the matrix product. An overwrite has
+only three operands. The pinned TTL reduction operation has no NaN policy
+flag, so codegen rejects `nan_propagate=True` explicitly.
 
 The result is `TenstorrentTTLModuleNode`, which owns both the MLIR context and
 the initial TTL module. It also carries the target, launch grid, static Tensor

@@ -139,3 +139,57 @@ def test_row_padding_copy_remains_explicit(mode):
     padding_blocks = [block for block in blocks if str(block.writes[0].buffer.name) == "padded"]
     assert len(padding_blocks) == (1 if mode == "other_write" else 0)
     transform.VerifyTTComputeBlocks()(result)
+
+
+def shared_reduction_program(axis, width, extra_use=None):
+    shape = (64, width)
+    reduced_shape = (1, width) if axis == 0 else (64, 1)
+
+    @T.prim_func
+    def main(A: T.Tensor(shape, "float32"), C: T.Tensor(shape, "float32")):
+        with T.Kernel(1, 1, threads=1):
+            x = T.alloc_shared(shape, "float32")
+            reduced = T.alloc_shared(reduced_shape, "float32")
+            y = T.alloc_shared(shape, "float32")
+            T.copy(A, x)
+            T.reduce_max(x, reduced, dim=axis)
+            for i, j in T.Tiles(y):
+                if axis == 0:
+                    y[i, j] = x[i, j] * reduced[0, j]
+                else:
+                    y[i, j] = x[i, j] * reduced[i, 0]
+            T.copy(y, C)
+            if extra_use == "tensor_copy":
+                T.copy(reduced, C[:, 0:1])
+            if extra_use == "scalar_broadcast":
+                for i, j in T.Tiles(y):
+                    y[i, j] = x[i, j] * reduced[0, 0]
+                T.copy(y, C)
+
+    return main
+
+
+@pytest.mark.parametrize("axis,width", [(0, 128), (1, 128), (1, 32)])
+def test_shared_reduction_broadcast_layout(axis, width):
+    mod = lower_tenstorrent_ir(tvm.IRModule({"main": shared_reduction_program(axis, width)}), TARGET)
+    grid = (1, width // 32) if axis == 0 else (2, 1)
+    assert any(tuple(map(int, group.block_shape_in_tiles)) == grid for group in mod.attrs["tt.dfb_storage_groups"])
+    axes = []
+
+    def visit(node):
+        if isinstance(node, tirx.Call) and node.op.name == "tl.tt.compute_broadcast":
+            axes.append(tuple(map(int, node.args[1:])))
+
+    for func in mod.functions.values():
+        tirx.stmt_functor.post_order_visit(func.body, visit)
+    assert axes == [(axis,)]
+    x = -np.random.default_rng(47).integers(1, 1024, (64, width)).astype("float32")
+    outputs, _ = interpret(mod, [x, np.zeros_like(x)])
+    np.testing.assert_array_equal(outputs[-1], x * x.max(axis=axis, keepdims=True))
+
+
+@pytest.mark.parametrize("extra_use,message", [("tensor_copy", "tile-aligned"), ("scalar_broadcast", "padding/mask")])
+def test_shared_reduction_rejects_unverified_uses(extra_use, message):
+    mod = tvm.IRModule({"main": shared_reduction_program(1, 128, extra_use)})
+    with pytest.raises(NotImplementedError, match=message):
+        lower_tenstorrent_ir(mod, TARGET)

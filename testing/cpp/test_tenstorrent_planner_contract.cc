@@ -58,7 +58,7 @@ template <typename F> bool Throws(F &&fn) {
 int main() {
   // ── 1. 构造前置条件：缺少 launch grid 必须拒绝 ──────────────────
   PrimFunc no_grid = MakeFrontend(Evaluate(Integer(0)), std::nullopt);
-  ExpectTrue(Throws([&] { GeneralDataflowPlanner p(no_grid, {}); }),
+  ExpectTrue(Throws([&] { GeneralDataflowPlanner p(no_grid, {}, false); }),
              "planner must reject a frontend without launch grid");
 
   // ── 2. 分核特化是纯函数，且只替换自身 loop var ─────────────────
@@ -70,12 +70,12 @@ int main() {
   Stmt original = Evaluate(expr);
   const std::string before = Text(original);
 
-  StaticIterationSubstituter specialize_x(core_x, Integer(3));
+  StaticValueSubstituter specialize_x(core_x, Integer(3));
   Stmt step1 = specialize_x(original);
   ExpectTrue(Text(original) == before,
              "specializing core_x must not mutate the input statement");
 
-  StaticIterationSubstituter specialize_y(core_y, Integer(5));
+  StaticValueSubstituter specialize_y(core_y, Integer(5));
   Stmt step2 = specialize_y(step1);
   ExpectTrue(Text(original) == before,
              "specializing core_y must not mutate the input statement");
@@ -93,8 +93,8 @@ int main() {
   std::vector<std::string> lowered;
   for (int64_t index = 0; index < 4; ++index) {
     int64_t x = index / 2, y = index % 2;
-    StaticIterationSubstituter sx(core_x, Integer(x));
-    StaticIterationSubstituter sy(core_y, Integer(y));
+    StaticValueSubstituter sx(core_x, Integer(x));
+    StaticValueSubstituter sy(core_y, Integer(y));
     lowered.push_back(Text(sy(sx(original))));
   }
   ExpectTrue(lowered[0] != lowered[1] && lowered[1] != lowered[2] &&

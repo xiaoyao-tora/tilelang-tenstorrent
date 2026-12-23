@@ -206,6 +206,9 @@ public:
   DataType dtype;
   ffi::String storage_format;
   ffi::Array<PrimExpr> strides;
+  /*! \brief Basic Tensor ABI requires already-tiled storage; logical strides
+   * do not perform ND-to-tiled conversion. Only trailing axes are tiled.
+   */
   ffi::Array<PrimExpr> tile_shape;
   ffi::Array<PrimExpr> tile_grid_shape;
   ffi::String memory_space;
@@ -401,6 +404,9 @@ public:
   int64_t previous_value_id;
   int64_t accumulator_id;
   ffi::String value_kind;
+  /*! \brief Valid element domain, including singleton reduction axes.
+   * Tile coverage does not make padding elements available to consumers.
+   */
   ffi::Array<PrimExpr> logical_shape;
   ffi::Array<PrimExpr> compute_tile_shape;
   DataType dtype;
@@ -631,6 +637,9 @@ public:
   ffi::Optional<Integer> global_arg_index;
   ffi::Array<PrimExpr> tile_shape;
   ffi::Array<PrimExpr> tile_grid_shape;
+  /*! \brief Tensor bank distribution; empty for Core-local DFBs/fragments.
+   * This field does not describe row-major versus tiled element encoding.
+   */
   ffi::String memory_layout;
   ffi::Optional<ShardSpec> shard_spec;
   ffi::Optional<PrimExpr> dfb_block_count;

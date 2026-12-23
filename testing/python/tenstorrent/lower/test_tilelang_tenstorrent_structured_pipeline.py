@@ -13,14 +13,17 @@ METADATA = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
 
 
 def program(dtype="float16", *, initialize=True, partial=False):
+    # Partial initialization must still satisfy the earlier region alignment contract.
+    rows = 64 if partial else 32
+
     @T.prim_func
-    def main(A: T.Tensor((32, 32), dtype), C: T.Tensor((32, 32), dtype)):
+    def main(A: T.Tensor((rows, 32), dtype), C: T.Tensor((rows, 32), dtype)):
         with T.Kernel(1, 1, threads=1):
-            a = T.alloc_shared((32, 32), dtype, annotations=METADATA)
-            c = T.alloc_shared((32, 32), dtype, annotations=METADATA)
+            a = T.alloc_shared((rows, 32), dtype, annotations=METADATA)
+            c = T.alloc_shared((rows, 32), dtype, annotations=METADATA)
             if initialize:
                 if partial:
-                    T.copy(A[0:16, 0:32], a[0:16, 0:32])
+                    T.copy(A[0:32, 0:32], a[0:32, 0:32])
                 else:
                     T.copy(A, a)
             for i, j in T.Tiles(c):

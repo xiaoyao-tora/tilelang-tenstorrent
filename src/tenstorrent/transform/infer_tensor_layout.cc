@@ -3,18 +3,20 @@
  * \brief Infer the basic 32x32 tiled Tenstorrent frontend layout.
  */
 
-#include "../ir/device_ir.h"
-#include "dtype_support.h"
+#include "tensor_layout_utils.h"
 
-#include <tvm/arith/analyzer.h>
+#include <unordered_set>
+#include <utility>
+
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/function.h>
 #include <tvm/ir/transform.h>
 #include <tvm/tirx/function.h>
+#include <tvm/tirx/op.h>
+#include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
-#include <string>
-#include <utility>
+#include "../op/builtin.h"
 
 namespace tvm {
 namespace tl {
@@ -24,173 +26,109 @@ using namespace tirx;
 
 namespace {
 
-void ThrowMalformed(const std::string &message) {
-  TVM_FFI_THROW(ValueError)
-      << "Malformed Tenstorrent tensor layout: " << message;
+using BufferSet =
+    std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+
+// The reduction writes row zero or column zero of each physical tile. An
+// explicit broadcast on that same axis reads only the defined elements.
+int SingletonAxis(const Buffer &buffer) {
+  if (buffer->shape.size() != 2 ||
+      is_one(buffer->shape[0]) == is_one(buffer->shape[1]))
+    return -1;
+  return is_one(buffer->shape[0]) ? 0 : 1;
 }
 
-void ThrowUnsupported(const std::string &message) {
-  TVM_FFI_THROW(NotImplementedError)
-      << "Unsupported Tenstorrent tensor layout: " << message;
-}
+// Permit a partial shared tile only if every use of its data is accounted for.
+class ReductionStorage : public StmtExprVisitor {
+public:
+  TileCoveragePolicy Coverage(const TTBufferMetadata &metadata) const {
+    if (metadata.defined() && metadata->buffer.defined() &&
+        metadata->kind == "logical_dfb_candidate" &&
+        reduced_.count(metadata->buffer) &&
+        !other_uses_.count(metadata->buffer->data))
+      return TileCoveragePolicy::kSingletonAxes;
+    return TileCoveragePolicy::kWholeTiles;
+  }
 
-int64_t RequireStaticExtent(const PrimExpr &extent,
-                            const std::string &buffer_id, size_t axis) {
-  const auto *integer = extent.as<IntImmNode>();
-  if (integer == nullptr) {
-    ThrowUnsupported("buffer '" + buffer_id + "' shape axis " +
-                     std::to_string(axis) + " is dynamic");
+private:
+  void VisitBufferUse(const Buffer &buffer) final {
+    other_uses_.insert(buffer->data);
   }
-  if (integer->value <= 0) {
-    ThrowMalformed("buffer '" + buffer_id +
-                   "' has a non-positive shape extent");
-  }
-  return integer->value;
-}
 
-bool IsSupportedDType(DataType dtype) {
-  return IsSupportedStorageDType(dtype);
-}
+  void VisitExpr_(const VarNode *op) final {
+    if (op->dtype.is_handle())
+      other_uses_.insert(ffi::GetRef<Var>(op));
+  }
 
-TTBufferMetadata InferOne(const TTBufferMetadata &metadata, bool *changed) {
-  if (!metadata.defined() || !metadata->buffer.defined()) {
-    ThrowMalformed("'tt.buffer_metadata_table' contains an undefined entry");
-  }
-  const std::string buffer_id = metadata->buffer_id;
-  const std::string kind = metadata->kind;
-  if (kind == "scalar_local") {
-    return metadata;
-  }
-  if (kind != "tensor" && kind != "logical_dfb_candidate" &&
-      kind != "compute_fragment") {
-    ThrowMalformed("buffer '" + buffer_id + "' has unknown kind '" + kind +
-                   "'");
-  }
-  if (metadata->shard_spec.has_value()) {
-    ThrowUnsupported("sharded layout for buffer '" + buffer_id +
-                     "' is not implemented in the Phase 1 basic path");
-  }
-  const size_t rank = metadata->buffer->shape.size();
-  if (rank == 0) {
-    ThrowUnsupported("buffer '" + buffer_id +
-                     "' must have at least one logical axis");
-  }
-  arith::Analyzer analyzer;
-  const Buffer &buffer = metadata->buffer;
-  if (metadata->alias_of.has_value() || !buffer->axis_separators.empty() ||
-      !analyzer.CanProveEqual(buffer->elem_offset, 0)) {
-    ThrowUnsupported("buffer '" + buffer_id +
-                     "' uses a storage alias/view; use the same Buffer for "
-                     "supported in-place updates");
-  }
-  if (!buffer->strides.empty()) {
-    if (buffer->strides.size() != rank)
-      ThrowMalformed("buffer '" + buffer_id + "' stride rank mismatch");
-    PrimExpr stride = Integer(1);
-    for (size_t axis = rank; axis-- > 0;) {
-      if (!analyzer.CanProveEqual(buffer->strides[axis], stride))
-        ThrowUnsupported("buffer '" + buffer_id +
-                         "' requires compact row-major strides");
-      stride = stride * buffer->shape[axis];
+  void VisitExpr_(const CallNode *op) final {
+    if (in_elementwise_ && op->op.same_as(compute_broadcast()) &&
+        op->args.size() == 2) {
+      auto load = op->args[0].as<BufferLoad>();
+      auto axis = op->args[1].as<IntImm>();
+      if (load && axis && axis.value()->value >= 0 &&
+          axis.value()->value == SingletonAxis(load.value()->buffer))
+        return;
     }
-  }
-  if (!IsSupportedDType(metadata->buffer->dtype)) {
-    ThrowUnsupported("buffer '" + buffer_id +
-                     "' has an unsupported dtype; Device Lower supports "
-                     "bfloat16, float32, int32, uint32 and uint16: " +
-                     DTypeRejectionReason(metadata->buffer->dtype));
-  }
-
-  if (kind == "compute_fragment") {
-    if (rank != 2 || metadata->dfb_block_count.has_value() ||
-        metadata->tensor_backing.has_value())
-      ThrowUnsupported("compute fragment requires rank-2 geometry without DFB "
-                       "storage metadata");
-    for (size_t axis = 0; axis < rank; ++axis) {
-      int64_t extent =
-          RequireStaticExtent(buffer->shape[axis], buffer_id, axis);
-      if (extent != 1 && extent % 32 != 0)
-        ThrowUnsupported(
-            "compute fragment shape requires a padding/mask contract");
+    if (!op->op.same_as(tile_compute()) || op->args.empty()) {
+      StmtExprVisitor::VisitExpr_(op);
+      return;
     }
-    // Infer compute geometry only; no DFB capacity or backing is synthesized.
-  }
 
-  ffi::Array<PrimExpr> tile_shape = metadata->tile_shape;
-  ffi::String tile_shape_origin = metadata->tile_shape_origin;
-  if (tile_shape.empty()) {
-    tile_shape = {IntImm(DataType::Int(32), 32), IntImm(DataType::Int(32), 32)};
-    tile_shape_origin = "inferred";
-    *changed = true;
-  }
-  if (tile_shape.size() != 2) {
-    ThrowMalformed("buffer '" + buffer_id + "' tile shape must have rank two");
-  }
-  for (size_t axis = 0; axis < 2; ++axis) {
-    const auto *tile_extent = tile_shape[axis].as<IntImmNode>();
-    if (tile_extent == nullptr || tile_extent->value <= 0) {
-      ThrowMalformed("buffer '" + buffer_id +
-                     "' tile extents must be positive static integers");
+    auto kind = op->annotations.Get("tt.compute_kind");
+    auto output = op->args[0].as<BufferLoad>();
+    if (kind && output) {
+      const auto &name = Downcast<StringImm>(*kind)->value;
+      if (name == "reduce" && op->args.size() == 2) {
+        auto source = op->args[1].as<BufferLoad>();
+        auto axis = op->annotations.Get("tt.reduce_axis");
+        int singleton = SingletonAxis(output.value()->buffer);
+        if (source && source.value()->buffer->shape.size() == 2 &&
+            singleton >= 0 && axis &&
+            Downcast<IntImm>(*axis)->value == singleton) {
+          reduced_.insert(output.value()->buffer);
+          VisitExpr(op->args[1]);
+          return;
+        }
+      }
+      auto expr = op->annotations.Get("tt.expression");
+      if ((name == "elementwise" || name == "typecast") && expr) {
+        // The operands describe read regions. The legalized expression gives
+        // the access at every actual use, including intra-tile broadcasts.
+        VisitExpr(op->args[0]);
+        in_elementwise_ = true;
+        VisitExpr(Downcast<PrimExpr>(*expr));
+        in_elementwise_ = false;
+        return;
+      }
     }
-    if (tile_extent->value != 32) {
-      ThrowUnsupported("buffer '" + buffer_id +
-                       "' does not use the supported 32x32 tile shape");
-    }
+    StmtExprVisitor::VisitExpr_(op);
   }
 
-  ffi::Array<PrimExpr> tile_grid_shape;
-  for (size_t axis = 0; axis < rank; ++axis) {
-    int64_t element_extent =
-        RequireStaticExtent(metadata->buffer->shape[axis], buffer_id, axis);
-    // Batch axes are not tiled. A rank-one reduction result occupies logical
-    // row zero of a padded 32xN physical value; the row axis is implicit.
-    const int64_t tile_extent = axis + 2 >= rank ? 32 : 1;
-    // A keepdims reduction carries only its logical singleton row/column;
-    // padding is never made available as a fragment element.
-    bool singleton_fragment = kind == "compute_fragment" && element_extent == 1;
-    if (!singleton_fragment && element_extent % tile_extent != 0) {
-      ThrowUnsupported("buffer '" + buffer_id + "' shape axis " +
-                       std::to_string(axis) + " (" +
-                       std::to_string(element_extent) +
-                       ") requires a padding/mask contract");
-    }
-    tile_grid_shape.push_back(
-        IntImm(metadata->buffer->shape[axis].dtype(),
-               (element_extent + tile_extent - 1) / tile_extent));
-  }
-  *changed = true;
-  ffi::String memory_layout = "interleaved";
-  ffi::String layout_origin = "inferred";
-
-  ffi::Optional<PrimExpr> block_count = metadata->dfb_block_count;
-  ffi::String block_count_origin = metadata->block_count_origin;
-  if (kind == "logical_dfb_candidate" && !block_count.has_value()) {
-    block_count = IntImm(DataType::Int(32), 1);
-    block_count_origin = "inferred";
-    *changed = true;
-  }
-
-  return TTBufferMetadata(
-      metadata->buffer_id, metadata->buffer, metadata->kind,
-      metadata->global_arg_index, std::move(tile_shape),
-      std::move(tile_grid_shape), std::move(memory_layout),
-      metadata->shard_spec, std::move(block_count), metadata->tensor_backing,
-      metadata->alias_of, std::move(tile_shape_origin),
-      std::move(block_count_origin), metadata->tensor_backing_origin,
-      std::move(layout_origin), metadata->source_span, metadata->storage_format);
-}
+  bool in_elementwise_{false};
+  BufferSet reduced_;
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> other_uses_;
+};
 
 PrimFunc InferLayout(PrimFunc func) {
   auto table =
       func->GetAttr<ffi::Array<TTBufferMetadata>>(kBufferMetadataTableAttr);
 
-  bool changed = false;
+  if (!table.has_value())
+    TVM_FFI_THROW(ValueError)
+        << "InferTenstorrentTensorLayout requires tt.buffer_metadata_table";
   ffi::Array<TTBufferMetadata> inferred;
-  for (const TTBufferMetadata &metadata : table.value()) {
-    inferred.push_back(InferOne(metadata, &changed));
+  ReductionStorage storage;
+  for (const auto &metadata : table.value()) {
+    if (metadata.defined() && metadata->buffer.defined() &&
+        metadata->kind == "logical_dfb_candidate" &&
+        SingletonAxis(metadata->buffer) >= 0) {
+      storage(func->body);
+      break;
+    }
   }
-  if (!changed) {
-    return func;
+  for (const TTBufferMetadata &metadata : table.value()) {
+    inferred.push_back(
+        InferTenstorrentBufferLayout(metadata, storage.Coverage(metadata)));
   }
   return WithAttr(std::move(func), kBufferMetadataTableAttr,
                   std::move(inferred));
