@@ -134,7 +134,9 @@ errors and row reduction fallback warnings separately for each architecture.
 The 17 [Wormhole B0 regressions](test_device_wormhole.py) cover exact FP32
 transpose and copy, BF16 and FP32 GEMM, a scaled FP32 fragment across one,
 two or four cores, and fused versus two-stage BF16 bias addition. The
-two-stage reference rounds the product to BF16 before scaling. The
+standalone BF16 GEMM accumulates in FP32 and rounds once to BF16, matching
+the reference. The two-stage epilogue uses this same rounded product before
+scaling. Native BF16 destination selection remains covered separately. The
 [offline checks](../codegen/test_wormhole_regressions.py) verify DST width
 and the FP32 buffer that holds the full-K product for the epilogue.
 Run the [timings](../performance/README.md#wormhole-b0-transpose-and-gemm)

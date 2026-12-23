@@ -41,7 +41,7 @@ def _run_cases(ttnn, device):
         work = 2 * m * n * k / 1000
         for fp32 in (False, True):
             launch = gemm_launch(ttnn, device, m, n, k, fp32=fp32)
-            report(launch, f"{shape} {'FP32' if fp32 else 'BF16'}", work, "TFLOP/s")
+            report(launch, f"{shape} {'FP32' if fp32 else 'BF16 (FP32 accumulation)'}", work, "TFLOP/s")
         for column_bias in (False, True):
             bias = "column" if column_bias else "matrix"
             for launch in epilogue_launches(ttnn, device, m, n, k, column_bias):

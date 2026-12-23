@@ -36,8 +36,18 @@ def test_fp32_whole_block():
 @pytest.mark.parametrize("m, n, k", wh.GEMM_SIZES)
 @pytest.mark.parametrize("fp32", [False, True], ids=["bf16", "fp32"])
 def test_gemm_auto_dst(m, n, k, fp32):
-    program = wh.gemm_fp32_kernel if fp32 else wh.gemm_kernel
-    assert _fp32_dst_enabled(_compile(program(m, n, k))) == fp32
+    program = wh.gemm_fp32_kernel(m, n, k) if fp32 else wh.gemm_kernel(m, n, k, accum_dtype="bfloat16")
+    assert _fp32_dst_enabled(_compile(program)) == fp32
+
+
+@pytest.mark.parametrize("m, n, k", wh.GEMM_SIZES)
+def test_bf16_storage_rounds_after_full_k(m, n, k):
+    artifact, adapter = compile_numeric(wh.gemm_kernel(m, n, k), "wormhole_b0")
+    (block,) = artifact.metadata.dst_gemm.blocks
+    assert block.k == k // wh.TILE and block.storage == "bfloat16"
+    assert _fp32_dst_enabled(adapter.compiled_kernel)
+    source = artifact.inspect_source()
+    assert source.rindex("ttl.tile_store") < source.index("ttl.typecast")
 
 
 @pytest.mark.parametrize("cores, m, n, k", wh.FRAGMENT_CASES)
