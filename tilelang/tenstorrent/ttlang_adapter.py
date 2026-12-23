@@ -11,7 +11,7 @@ from importlib import metadata as package_metadata
 from pathlib import Path
 
 from .contracts import PrecisionPolicy, destination_width_enabled, validate_matmul_precision
-from .ttkernel_passes import run_wormhole_passes
+from .ttkernel_passes import normalize_matmul_startup, run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
 from .ttl_codegen.dst import DstGemm
@@ -214,6 +214,9 @@ def _compile_prebuilt_module(
 
     kernel_info = list(ttl_api.get_ttkernel_names(module))
     compute_kernels = [name for name, thread_type in kernel_info if thread_type == "compute"]
+    for function in module.body.operations:
+        if function.attributes["sym_name"].value in compute_kernels:
+            normalize_matmul_startup(function, bindings.ir)
     for policy in precision_policy:
         destination_width = policy.destination_width
         expected_width = destination_width_enabled(destination_width)

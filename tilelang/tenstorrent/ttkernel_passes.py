@@ -1,4 +1,4 @@
-"""Wormhole checks and rewrites after TT-Lang schedules TTKernel, before EmitC."""
+"""TTKernel and EmitC checks and rewrites for the pinned TT-Lang compiler."""
 
 
 def run_wormhole_passes(module, bindings, *, full_fp32_k_tiles=None):
@@ -197,3 +197,90 @@ def _verify_full_fp32_matmul(module, bindings, expected_k_tiles):
     module.operation.walk(visit)
     if matmul_k_tiles != [expected_k_tiles]:
         raise NotImplementedError(f"TT-Lang could not keep all {expected_k_tiles} K tiles in one FP32 DST matmul")
+
+
+def _compute_calls(function, ir):
+    calls = []
+
+    def visit(op):
+        if op.name == "emitc.call_opaque":
+            calls.append((op, op.attributes["callee"].value))
+        return ir.WalkResult.ADVANCE
+
+    function.operation.walk(visit, ir.WalkOrder.PRE_ORDER)
+    return calls
+
+
+def _reconfigure_matmul(op, ir):
+    # Operand order is the same as startup. Reprogram SrcA/SrcB in reverse
+    # order and refresh the packer's output tile geometry as well as format.
+    with ir.InsertionPoint(op):
+        for name, args, template in (
+            ("reconfig_full_operand", op.operands[:2], op.attributes["template_args"]),
+            ("pack_reconfig_data_format", op.operands[2:], ir.ArrayAttr.get([ir.Attribute.parse('#emitc.opaque<"true">')])),
+        ):
+            ir.Operation.create(
+                "emitc.call_opaque",
+                operands=list(args),
+                attributes={"callee": ir.StringAttr.get(name), "template_args": template},
+                loc=op.location,
+            )
+
+
+def normalize_matmul_startup(function, ir):
+    """Give each matmul kernel a single unconditional TT-Metal hardware startup.
+
+    The pinned TTKernelToEmitC pass expands each long MM init to startup
+    followed by a shape-specific init. Preserve all shape-specific calls.
+    Only contiguous matmul work on the same CBs can reuse the configuration.
+    """
+    calls = _compute_calls(function, ir)
+    startup = "compute_kernel_hw_startup"
+    first = next((op for op, name in calls if name == startup), None)
+    if first is None:
+        return
+    entry = function.body.blocks[0]
+    initial = tuple(first.operands)
+    if any(
+        getattr(v.owner, "name", None) != "emitc.literal"
+        or v.owner.operation.block != entry
+        or "ttkernel.cb_ctarg_idx" not in v.owner.attributes
+        for v in initial
+    ):
+        raise RuntimeError("Matmul startup requires kernel-wide compile-time CB indices")
+    # CB literals dominate the first Compute API call, even for a guarded
+    # transaction or a GEMM inside an outer user loop.
+    anchor = next(view.operation for view in entry.operations if view.operation.name == "emitc.call_opaque" or view.operation.regions)
+    reverse = ir.Attribute.parse('[#emitc.opaque<"SrcOrder::Reverse">]', context=function.context)
+    configured = initial
+    for op, name in calls:
+        if name == startup:
+            if len(op.operands) != 3 or "template_args" not in op.attributes or op.attributes["template_args"] != reverse:
+                raise RuntimeError("Unexpected TT-Lang matmul hardware startup signature")
+            # A loop backedge or branch may reach this point with any format.
+            if op.block != entry or tuple(op.operands) != configured:
+                with function.context:
+                    _reconfigure_matmul(op, ir)
+            configured = tuple(op.operands) if op.block == entry else None
+            if op != first:
+                op.erase()
+        elif name not in (
+            "matmul_init",
+            "matmul_block_init",
+            "matmul_tiles",
+            "matmul_block",
+            "tile_regs_acquire",
+            "tile_regs_commit",
+            "tile_regs_wait",
+            "tile_regs_release",
+            "pack_tile",
+            "pack_tile_block",
+        ):
+            configured = None
+
+    if first != anchor:
+        first.move_before(anchor)
+    normalized = _compute_calls(function, ir)
+    if first.block != entry or normalized[0][0] != first or sum(name == startup for _, name in normalized) != 1:
+        raise RuntimeError("Expected exactly one unconditional matmul hardware startup at kernel entry")
+    function.operation.verify()

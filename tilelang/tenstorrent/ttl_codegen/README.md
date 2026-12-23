@@ -147,6 +147,16 @@ resolve physical DFB and PipeNet runtime metadata, and return the existing
 `CompiledTTNNKernel`. The adapter checks the complete helper surface before
 mutating the module, so a TT-Lang ABI mismatch fails before compilation.
 
+On both architectures the final EmitC pass keeps one unconditional
+`compute_kernel_hw_startup<SrcOrder::Reverse>` at compute kernel entry.
+The pinned TT-Lang lowering emits a startup for every long matmul init,
+including calls in nested loops. Repeating hardware setup after compute
+starts violates TT-Metal's initialization contract. Each subblock keeps
+its own shape-specific matmul init. On a loop backedge, a guarded path or a
+change of physical operands, the pass restores the input and packer
+configuration at the original site before that init. The pass operates on
+MLIR calls before C++ translation.
+
 Explicit `tt.gemm_accumulation="dst"` takes precedence on Wormhole B0 and
 Blackhole. The adapter records physical CB bindings before TTKernel
 conversion and verifies the K loops, operands, DST precision and final

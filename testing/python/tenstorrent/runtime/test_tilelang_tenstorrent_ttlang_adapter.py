@@ -27,6 +27,7 @@ class _Module:
     def __init__(self):
         self.context = _Context()
         self.operation = _Operation()
+        self.body = SimpleNamespace(operations=[])
 
 
 class _PassManager:
