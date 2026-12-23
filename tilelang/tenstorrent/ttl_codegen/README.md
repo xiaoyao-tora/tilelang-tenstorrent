@@ -356,3 +356,12 @@ check physical CBs, loop bounds, panel indices, pack addresses, mode changes
 and final narrowing. TT-Lang must enable DST maximization and block matmul
 and leave subblock synchronization disabled. A serial loop over multiple
 output blocks on one core remains outside this proof.
+
+The [host replay](../../../testing/python/tenstorrent/codegen/test_streaming_replay.py)
+compiles the generated TRISC C++ body with a C++17 trace header.
+The host executes the emitted loops and branches. A NumPy model then
+applies the recorded tile addresses, physical CB bindings, DST operations,
+L1 mode changes and BF16 rounding to ordered input panels. The tests
+compare with a dense matrix product and inject faults in precision,
+addresses and accumulation. This check excludes DMA execution, hardware
+math fidelity, inter-thread synchronization and performance.
