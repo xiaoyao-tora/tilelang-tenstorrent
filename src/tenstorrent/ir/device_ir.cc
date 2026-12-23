@@ -812,19 +812,17 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](int64_t pipe_net_id, int64_t record_index, CoreCoord src_coord,
               CoreCoord dst_begin, CoreCoord dst_end, ffi::String contract,
               ffi::String kind, ffi::String algorithm, PrimExpr parameter,
-              ffi::Array<PrimExpr> group_begin,
-              ffi::Array<PrimExpr> group_end,
+              ffi::Array<PrimExpr> group_begin, ffi::Array<PrimExpr> group_end,
               ffi::Array<PrimExpr> occurrence_extents,
               ffi::String payload_source_name, int64_t payload_dfb_id,
               Span source_span) {
              return PipeDescriptor(
                  pipe_net_id, record_index, std::move(src_coord),
-                 std::move(dst_begin), std::move(dst_end),
-                 std::move(contract), std::move(kind), std::move(algorithm),
-                 std::move(parameter), std::move(group_begin),
-                 std::move(group_end), std::move(occurrence_extents),
-                 std::move(payload_source_name), payload_dfb_id,
-                 std::move(source_span));
+                 std::move(dst_begin), std::move(dst_end), std::move(contract),
+                 std::move(kind), std::move(algorithm), std::move(parameter),
+                 std::move(group_begin), std::move(group_end),
+                 std::move(occurrence_extents), std::move(payload_source_name),
+                 payload_dfb_id, std::move(source_span));
            })
       .def("tl.tenstorrent.PipeTransferDescriptor",
            [](int64_t transfer_id, int64_t pipe_net_id,

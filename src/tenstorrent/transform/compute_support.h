@@ -105,8 +105,7 @@ inline bool IsSupportedDeviceIntegerComputeNode(const PrimExpr &expr) {
       return false;
     const std::string &name = operation->name;
     return name == "tl.tt.dfb_operand" ||
-           name == "tl.tt.compute_value_operand" ||
-           name == "tl.tt.dfb_load" ||
+           name == "tl.tt.compute_value_operand" || name == "tl.tt.dfb_load" ||
            name == "tl.tt.compute_value_load" ||
            name.find("compute_broadcast") != std::string::npos;
   }

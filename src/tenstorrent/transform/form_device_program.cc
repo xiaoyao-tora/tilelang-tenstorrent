@@ -1041,7 +1041,8 @@ public:
           resource.producer, domain, resource.consumer, domain,
           Integer(resource.transaction_count),
           RequireSourceSpan(metadata->source_span, frontend_->span,
-                            "DFB generation"), metadata->storage_format));
+                            "DFB generation"),
+          metadata->storage_format));
     }
     return result;
   }
@@ -1763,8 +1764,8 @@ private:
                            std::to_string(depth));
         const StmtNode *target = stmt.get();
         if (resources_[id].recurrence_release_depth >= 0)
-          owner_depth = std::min(owner_depth,
-                                 resources_[id].recurrence_release_depth);
+          owner_depth =
+              std::min(owner_depth, resources_[id].recurrence_release_depth);
         if (owner_depth < depth) {
           if (owner_depth >= static_cast<int64_t>(loop_stack.size()))
             ThrowMalformed("structured DFB release has no enclosing loop");
@@ -2386,8 +2387,8 @@ private:
         dfb_sources.insert(value_dfb_sources_[value].begin(),
                            value_dfb_sources_[value].end());
       } else {
-        int64_t id = PrepareOperand(
-            call, index, ReadDFBOperand(input->buffer, call->span));
+        int64_t id = PrepareOperand(call, index,
+                                    ReadDFBOperand(input->buffer, call->span));
         dfb_inputs.emplace(input->buffer, id);
         dfb_args.push_back(Integer(id));
         dfb_shapes.push_back(input_shape);
@@ -2573,14 +2574,15 @@ private:
     bool to_brisc = kind == RepackKind::Snapshot || kind == RepackKind::Column;
     if (kind == RepackKind::Column) {
       shape.push_back(Integer(1));
-      grid = {Integer(1 + (RequirePositiveStaticInteger(shape[0], "vector") - 1) /
-                              TileExtent(src->tile_shape, 2, 0)),
-              Integer(1)};
+      grid = {
+          Integer(1 + (RequirePositiveStaticInteger(shape[0], "vector") - 1) /
+                          TileExtent(src->tile_shape, 2, 0)),
+          Integer(1)};
     }
-    ffi::String name = ResourceIdentity(like) + ".repack." +
-                       std::to_string(repack_count_++);
-    DataType dtype = kind == RepackKind::Widen ? DataType::Float(32)
-                                              : src->buffer->dtype;
+    ffi::String name =
+        ResourceIdentity(like) + ".repack." + std::to_string(repack_count_++);
+    DataType dtype =
+        kind == RepackKind::Widen ? DataType::Float(32) : src->buffer->dtype;
     Buffer storage =
         decl_buffer(shape, dtype, "tt_repack", "shared", std::nullopt, span);
     TTBufferMetadata metadata(
@@ -2598,8 +2600,9 @@ private:
     const Buffer &buffer = resources_[input].metadata->buffer;
     // An outer generation may be the seed of a recurrence. Keep that
     // acquisition on TRISC until the loop's backedge is known.
-    bool local = statement_scopes_.empty() ||
-                 static_cast<size_t>(input) >= statement_scopes_.back().resource_begin;
+    bool local =
+        statement_scopes_.empty() ||
+        static_cast<size_t>(input) >= statement_scopes_.back().resource_begin;
     if (local && SingleReader(buffer)) {
       resources_[input].consumer = "brisc";
       return input;
@@ -2641,15 +2644,16 @@ private:
           {"tt.expression", WidenExpression(source, call->span)},
           {"tt.input_shapes", ffi::Array<ffi::Array<PrimExpr>>{shape}},
           {"tt.logical_domain", shape}};
-      PipeStatements()->push_back(Evaluate(
-          Call(DataType::Void(), dfb_compute(),
-               {Integer(widened), Integer(source)}, cast, call->span),
-          call->span));
+      PipeStatements()->push_back(
+          Evaluate(Call(DataType::Void(), dfb_compute(),
+                        {Integer(widened), Integer(source)}, cast, call->span),
+                   call->span));
       return widened;
     }
     if (shape.size() != 2 || axis < 0 || axis > 1 ||
         !IsDefaultTile(src->tile_shape) || !src->storage_format.empty() ||
-        RequirePositiveStaticInteger(shape[axis], "contracted extent") % 32 == 0)
+        RequirePositiveStaticInteger(shape[axis], "contracted extent") % 32 ==
+            0)
       return input;
     // One neutral strip can be written directly after the Tensor read.
     // Other consumers must see their own padding, never a modified source.
@@ -2703,16 +2707,16 @@ private:
       attrs.Set("tt.expression", WidenExpression(source, call->span));
     Wait(PipeStatements(), source, call->span);
     Reserve(PipeStatements(), result, call->span);
-    PipeStatements()->push_back(Evaluate(
-        Call(DataType::Void(), dfb_compute(), {Integer(result), Integer(source)},
-             attrs, call->span),
-        call->span));
+    PipeStatements()->push_back(
+        Evaluate(Call(DataType::Void(), dfb_compute(),
+                      {Integer(result), Integer(source)}, attrs, call->span),
+                 call->span));
     return true;
   }
 
   static PrimExpr WidenExpression(int64_t source, const Span &span) {
     return Cast(DataType::Float(32), Call(DataType::BFloat(16), dfb_load(),
-                                         {Integer(source)}, {}, span));
+                                          {Integer(source)}, {}, span));
   }
 
   void AppendCompute(ffi::Array<PrimExpr> args,
@@ -2750,9 +2754,10 @@ private:
         {"tt.axes", ffi::Array<PrimExpr>{Integer(1), Integer(0)}},
         {"tt.input_shapes", ffi::Array<ffi::Array<PrimExpr>>{shape}},
         {"tt.logical_domain", domain}};
-    PipeStatements()->push_back(Evaluate(
-        Call(DataType::Void(), dfb_compute(),
-             {Integer(output), Integer(column)}, transpose, span), span));
+    PipeStatements()->push_back(
+        Evaluate(Call(DataType::Void(), dfb_compute(),
+                      {Integer(output), Integer(column)}, transpose, span),
+                 span));
   }
 
   void PlanCompute(const Call &call) {
@@ -3454,9 +3459,9 @@ private:
                        "source panel");
     // A BRISC result shared with local computation has a single TRISC
     // reader. Stage that reader's snapshot for the inter-core send.
-    const ffi::String slot =
-        repack_outputs_.count(current->second) ? ffi::String("trisc")
-                                              : source.producer;
+    const ffi::String slot = repack_outputs_.count(current->second)
+                                 ? ffi::String("trisc")
+                                 : source.producer;
     ffi::Array<Stmt> *body =
         slot == "trisc" ? ComputeStatements() : TransferStatements();
     int64_t input = Read(region->buffer, slot);
@@ -3830,8 +3835,7 @@ PrimFunc MakeSlotFunction(const PrimFunc &frontend, const Target &target,
   }
 
   const ffi::String symbol = operation + "_" + slot;
-  LogicalKernel logical_kernel("kernel." + slot, logical_role,
-                               frontend->span);
+  LogicalKernel logical_kernel("kernel." + slot, logical_role, frontend->span);
   ffi::Map<ffi::String, ffi::Any> attrs = {
       {tvm::attr::kGlobalSymbol, symbol},
       {tvm::attr::kCallingConv,
@@ -4964,7 +4968,7 @@ struct LogicalStreamPlan {
 bool SameLogicalStreamContract(const DFBStorageGroupDescriptor &stream,
                                const DFBDescriptor &resource) {
   return stream->element_dtype == resource->element_dtype &&
-        stream->storage_format == resource->storage_format &&
+         stream->storage_format == resource->storage_format &&
          ffi::StructuralEqual()(stream->tile_shape, resource->tile_shape) &&
          ffi::StructuralEqual()(stream->block_shape_in_tiles,
                                 resource->block_shape_in_tiles) &&
@@ -5051,14 +5055,14 @@ void FinalizeLogicalStreamTransactionCounts(
       ThrowMalformed("logical stream has no producer reservation");
     const DFBStorageGroupDescriptor &stream = plan->descriptors[stream_id];
     plan->descriptors.Set(
-        stream_id, DFBStorageGroupDescriptor(
-                       stream->storage_group_id, stream->element_dtype,
-                       stream->tile_shape, stream->block_shape_in_tiles,
-                       stream->block_count, stream->producer_slot,
-                       stream->producer_domain, stream->consumer_slot,
-                       stream->consumer_domain, Integer(maxima[stream_id]),
-                       stream->storage_backing, stream->source_span,
-                       stream->storage_format));
+        stream_id,
+        DFBStorageGroupDescriptor(
+            stream->storage_group_id, stream->element_dtype, stream->tile_shape,
+            stream->block_shape_in_tiles, stream->block_count,
+            stream->producer_slot, stream->producer_domain,
+            stream->consumer_slot, stream->consumer_domain,
+            Integer(maxima[stream_id]), stream->storage_backing,
+            stream->source_span, stream->storage_format));
   }
 }
 
@@ -5290,11 +5294,11 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
         group_end.push_back(bind_y(bind_x(value)));
       planned_communications.emplace(
           entry->site_id,
-          PlannedCommunication{entry->kind, algorithm,
-                               bind_y(bind_x(entry->parameter)),
-                               std::move(group_begin), std::move(group_end),
-                               entry->occurrence_extents,
-                               ffi::String(entry->source_region->buffer->name)});
+          PlannedCommunication{
+              entry->kind, algorithm, bind_y(bind_x(entry->parameter)),
+              std::move(group_begin), std::move(group_end),
+              entry->occurrence_extents,
+              ffi::String(entry->source_region->buffer->name)});
     }
   }
 
@@ -5318,17 +5322,15 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
     pipe_name_sources[pipe_net_id].insert(
         std::string(communication.source_name));
     const auto &r = endpoint.record;
-    pipes.push_back(
-        PipeDescriptor(pipe_net_id, record_index,
-                       CoreCoord(r[3]->value, r[4]->value),
-                       CoreCoord(r[5]->value, r[6]->value),
-                       CoreCoord(r[7]->value, r[8]->value),
-                       r[2]->value ? "collective" : "point_to_point",
-                       communication.kind, communication.algorithm,
-                       communication.parameter, communication.group_begin,
-                       communication.group_end, communication.occurrence_extents,
-                       communication.source_name, endpoint.dfb_id,
-                       endpoint.span));
+    pipes.push_back(PipeDescriptor(
+        pipe_net_id, record_index, CoreCoord(r[3]->value, r[4]->value),
+        CoreCoord(r[5]->value, r[6]->value),
+        CoreCoord(r[7]->value, r[8]->value),
+        r[2]->value ? "collective" : "point_to_point", communication.kind,
+        communication.algorithm, communication.parameter,
+        communication.group_begin, communication.group_end,
+        communication.occurrence_extents, communication.source_name,
+        endpoint.dfb_id, endpoint.span));
   }
   PipeRecordIdentityRemapper remap_record_ids(&materialized_record_ids);
   for (auto &slot_bodies : shared_bodies)
@@ -5390,9 +5392,9 @@ IRModule FormMulticoreProgram(const IRModule &input, const PrimFunc &frontend,
   ffi::Array<PipeDescriptor> stream_pipes;
   for (const PipeDescriptor &pipe : pipes)
     stream_pipes.push_back(PipeDescriptor(
-        pipe->pipe_net_id, pipe->record_index, pipe->src_coord,
-        pipe->dst_begin, pipe->dst_end, pipe->contract, pipe->kind,
-        pipe->algorithm, pipe->parameter, pipe->group_begin, pipe->group_end,
+        pipe->pipe_net_id, pipe->record_index, pipe->src_coord, pipe->dst_begin,
+        pipe->dst_end, pipe->contract, pipe->kind, pipe->algorithm,
+        pipe->parameter, pipe->group_begin, pipe->group_end,
         pipe->occurrence_extents, pipe->payload_source_name,
         stream_id(pipe->payload_dfb_id), pipe->source_span));
   pipes = std::move(stream_pipes);

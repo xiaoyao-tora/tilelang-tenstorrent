@@ -325,8 +325,7 @@ private:
       return;
     }
     auto metadata =
-        annotation.value()
-            .as<ffi::Map<Var, ffi::Map<ffi::String, ffi::Any>>>();
+        annotation.value().as<ffi::Map<Var, ffi::Map<ffi::String, ffi::Any>>>();
     if (!metadata.has_value()) {
       ThrowMalformed(std::string("'") + kAllocBufferAnnotations +
                      "' must be Map<Var, Map<String, Any>>");

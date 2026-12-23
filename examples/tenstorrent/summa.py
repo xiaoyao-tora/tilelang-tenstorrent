@@ -120,14 +120,24 @@ def make_summa(
                 if core_x == 0:
                     T.copy(A[row_begin : row_begin + block_m, k_begin : k_begin + block_k], a_panel)
                 if core_n > 1:
-                    T.comm.broadcast(src=a_panel, dst=a_panel, src_core=(0, core_y), dst_cores=T.comm.CoreRange(begin=(0, core_y), end=(core_n, core_y + 1)))
+                    T.comm.broadcast(
+                        src=a_panel,
+                        dst=a_panel,
+                        src_core=(0, core_y),
+                        dst_cores=T.comm.CoreRange(begin=(0, core_y), end=(core_n, core_y + 1)),
+                    )
 
                 # B: the topmost Core loads and broadcasts along its complete
                 # column, including the source as a logical consumer.
                 if core_y == 0:
                     T.copy(B[k_begin : k_begin + block_k, col_begin : col_begin + block_n], b_panel)
                 if core_m > 1:
-                    T.comm.broadcast(src=b_panel, dst=b_panel, src_core=(core_x, 0), dst_cores=T.comm.CoreRange(begin=(core_x, 0), end=(core_x + 1, core_m)))
+                    T.comm.broadcast(
+                        src=b_panel,
+                        dst=b_panel,
+                        src_core=(core_x, 0),
+                        dst_cores=T.comm.CoreRange(begin=(core_x, 0), end=(core_x + 1, core_m)),
+                    )
 
                 T.gemm(a_panel, b_panel, c_local, clear_accum=False)
 
@@ -147,13 +157,25 @@ def make_summa_2x2(
 ):
     """Return the 2x2 configuration with singleton collective destinations."""
 
-    return make_summa(core_m=2, core_n=2, k_stages=2, block_m=block_m, block_n=block_n, block_k=block_k, input_dtype=input_dtype, accum_dtype=accum_dtype)
+    return make_summa(
+        core_m=2, core_n=2, k_stages=2, block_m=block_m, block_n=block_n, block_k=block_k, input_dtype=input_dtype, accum_dtype=accum_dtype
+    )
 
 
 def make_summa_atom_2x2():
     """Return the all-BF16 128^3 collective-transfer configuration."""
 
-    return make_summa(core_m=2, core_n=2, k_stages=2, block_m=64, block_n=64, block_k=64, input_dtype="bfloat16", accum_dtype="bfloat16", output_dtype="bfloat16")
+    return make_summa(
+        core_m=2,
+        core_n=2,
+        k_stages=2,
+        block_m=64,
+        block_n=64,
+        block_k=64,
+        input_dtype="bfloat16",
+        accum_dtype="bfloat16",
+        output_dtype="bfloat16",
+    )
 
 
 if __name__ == "__main__":

@@ -83,10 +83,10 @@ transposes, Split-K and dynamic shapes.
 
 The default policy also recognizes two cases requiring FP32 accumulation.
 
-* A uniform serial or `T.Pipelined` reduction uses DST across K if the
+- A uniform serial or `T.Pipelined` reduction uses DST across K if the
   output fits. Larger blocks use Packer L1 accumulation. Both schedules
   retain the input FIFO depth and wait policy.
-* A straight-line, zero-initialized GEMM can feed an epilogue or collective
+- A straight-line, zero-initialized GEMM can feed an epilogue or collective
   if both input blocks cover all K tiles. Each result is packed directly
   from DST into a private FP32 buffer. A program can contain several such
   GEMMs, each with its own complete reduction and result lifetime.

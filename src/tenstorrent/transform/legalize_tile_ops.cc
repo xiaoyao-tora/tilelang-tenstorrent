@@ -76,7 +76,8 @@ void Require(bool condition, const std::string &message) {
 }
 
 void ValidateDType(DataType dtype) {
-  Require(IsSupportedStorageDType(dtype), UnsupportedStorageDTypeMessage(dtype));
+  Require(IsSupportedStorageDType(dtype),
+          UnsupportedStorageDTypeMessage(dtype));
 }
 
 // Structured expressions mix a float subset and an integer subset that TT-Lang
@@ -161,7 +162,8 @@ void ValidateRegion(const BufferRegion &region, const std::string &owner,
             (extent->value % TileExtent(physical, buffer->shape.size(), axis) ==
                  0 ||
              (allow_tail && buffer.scope() != "local.fragment" &&
-              SupportsTileTail(physical, buffer->dtype, buffer->shape.size())) ||
+              SupportsTileTail(physical, buffer->dtype,
+                               buffer->shape.size())) ||
              ((keepdims ||
                (allow_fragment && buffer.scope() == "local.fragment")) &&
               extent->value == 1)),
@@ -855,9 +857,10 @@ Stmt MakeCompute(const BufferRegion &output,
   ffi::Array<PrimExpr> arguments{output->ToPrimExpr()};
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
   for (const BufferRegion &input : inputs) {
-    ValidateRegion(input, "compute input", true, false,
-                   input_tiles.empty() ? physical : input_tiles[input_shapes.size()],
-                   kind->value == "elementwise" || kind->value == "typecast", true);
+    ValidateRegion(
+        input, "compute input", true, false,
+        input_tiles.empty() ? physical : input_tiles[input_shapes.size()],
+        kind->value == "elementwise" || kind->value == "typecast", true);
     arguments.push_back(input->ToPrimExpr());
     ffi::Array<PrimExpr> shape;
     for (const Range &range : input->region)

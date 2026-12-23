@@ -500,10 +500,10 @@ void VerifyStorageFormat(const ffi::String &format, DataType dtype,
   if (format.empty())
     return;
   Check(format == "bfp_bf8" || format == "bfp_bf4",
-      label + " has unsupported storage_format `" + std::string(format) +
-          "`");
+        label + " has unsupported storage_format `" + std::string(format) +
+            "`");
   Check(dtype == DataType::BFloat(16),
-      label + " BFP storage_format requires logical bfloat16 dtype");
+        label + " BFP storage_format requires logical bfloat16 dtype");
   Check(IsPhysicalTile(tile_shape),
         label + " unsupported BFP physical tile shape");
 }
@@ -1289,8 +1289,8 @@ void VerifyTileGrid(
   Check(IsPhysicalTile(physical), owner + " invalid physical tile shape");
   Check(shape.size() == grid.size() && !shape.empty(),
         owner + " shape/grid rank mismatch");
-  const auto expected = InferTenstorrentTileGrid(
-      shape, physical, policy, owner);
+  const auto expected =
+      InferTenstorrentTileGrid(shape, physical, policy, owner);
   for (size_t axis = 0; axis < grid.size(); ++axis)
     Check(RequireStaticInteger(grid[axis], owner + " tile-grid extent") ==
               RequireStaticInteger(expected[axis], owner + " expected extent"),
@@ -1395,8 +1395,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   bool column_to_vector = kind == "transpose" && shape.size() == 1 &&
                           output->producer_slot == "brisc" &&
                           SupportsReductionTile(output->tile_shape, 1);
-  Check(column_to_vector ||
-            SupportsTileCompute(output->tile_shape, kind, output->element_dtype),
+  Check(column_to_vector || SupportsTileCompute(output->tile_shape, kind,
+                                                output->element_dtype),
         "unsupported compute for physical tile shape");
   auto input_shapes_value = call->annotations.Get("tt.input_shapes");
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
@@ -1478,7 +1478,8 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
         Check(bound_variable || IsSupportedComputeNode(expr.value()),
               "Device expression contains an unsupported expression node");
         if (IsIntegerDType(expr.value().dtype()))
-          Check(bound_variable || IsSupportedDeviceIntegerComputeNode(expr.value()),
+          Check(bound_variable ||
+                    IsSupportedDeviceIntegerComputeNode(expr.value()),
                 "Device integer expression only supports add, sub, mul and "
                 "broadcast");
         if (const auto *select = object.as<SelectNode>())
@@ -2869,14 +2870,13 @@ void VerifyGeneralProgram(const IRModule &mod, const TensorTable &tensors,
       Check(ffi::StructuralEqual()(dfb->transaction_count_or_loop_relation,
                                    boundary.value()->extent),
             "DFB transaction relation disagrees with structured loop extent");
-      local.emplace(id, DFBDescriptor(dfb->dfb_id, dfb->source_buffer_identity,
-                                      dfb->element_dtype, dfb->tile_shape,
-                                      dfb->block_shape_in_tiles,
-                                      dfb->block_count, dfb->tensor_backing,
-                                      dfb->producer_slot, dfb->producer_domain,
-                                      dfb->consumer_slot, dfb->consumer_domain,
-                                      Integer(1), dfb->source_span,
-                                      dfb->storage_format));
+      local.emplace(
+          id, DFBDescriptor(
+                  dfb->dfb_id, dfb->source_buffer_identity, dfb->element_dtype,
+                  dfb->tile_shape, dfb->block_shape_in_tiles, dfb->block_count,
+                  dfb->tensor_backing, dfb->producer_slot, dfb->producer_domain,
+                  dfb->consumer_slot, dfb->consumer_domain, Integer(1),
+                  dfb->source_span, dfb->storage_format));
     }
     VerifyGeneralProgram(iteration, tensors, local);
     return;
@@ -2925,8 +2925,8 @@ void VerifyGeneralProgram(const IRModule &mod, const TensorTable &tensors,
     Check(!tensor->shard_spec.has_value(),
           "Phase 4 sharded Tensor unsupported");
     VerifyTileGrid(tensor->shape, tensor->tile_grid_shape,
-                   "Tensor " + std::to_string(id),
-                   tensor->tile_shape, TileCoveragePolicy::kWholeTiles);
+                   "Tensor " + std::to_string(id), tensor->tile_shape,
+                   TileCoveragePolicy::kWholeTiles);
   }
   for (const auto &[id, dfb] : dfbs) {
     Check(SupportedStorageDType(dfb->element_dtype),
@@ -3394,8 +3394,8 @@ CurrentStoragePlan VerifyCurrentStoragePlan(const IRModule &mod,
       Check(tensors.count(backing->global_arg_index),
             "storage backing references a missing Tensor");
       Check(group->storage_format ==
-            tensors.at(backing->global_arg_index)->storage_format,
-          "storage backing Tensor storage_format mismatch");
+                tensors.at(backing->global_arg_index)->storage_format,
+            "storage backing Tensor storage_format mismatch");
       int64_t offset = RequireStaticInteger(backing->byte_offset,
                                             "storage backing byte offset");
       int64_t size =
@@ -3426,12 +3426,11 @@ void VerifyCurrentL1Budget(
     std::set<CoreKey> cores;
     Check(dfbs.count(group_id),
           "logical stream descriptor references a missing DFB");
-      Check(group->storage_format == dfbs.at(group_id)->storage_format,
+    Check(group->storage_format == dfbs.at(group_id)->storage_format,
           "storage group and DFB storage_format mismatch");
     auto uses = resource_cores.find(group_id);
     Check(uses != resource_cores.end() && !uses->second.empty(),
-          "current Device stream has no body use: " +
-              std::to_string(group_id));
+          "current Device stream has no body use: " + std::to_string(group_id));
     cores.insert(uses->second.begin(), uses->second.end());
     const std::string label =
         "current Device storage group " + std::to_string(group_id);
@@ -3633,9 +3632,9 @@ void VerifyMulticoreProgram(const IRModule &mod, const TensorTable &tensors,
             destination->producer_slot == "ncrisc",
         "Pipe source requires BRISC affinity or a forwarding NCRISC producer, "
         "and receiver requires NCRISC");
-      Check(source->storage_format == destination->storage_format,
+    Check(source->storage_format == destination->storage_format,
           "Pipe transfer payload storage_format mismatch");
-      Check(source->element_dtype == destination->element_dtype &&
+    Check(source->element_dtype == destination->element_dtype &&
               ffi::StructuralEqual()(source->tile_shape,
                                      destination->tile_shape) &&
               ffi::StructuralEqual()(source->block_shape_in_tiles,
@@ -4357,8 +4356,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   if (diagnostic_expansion.has_value()) {
     Check(diagnostic_expansion.value()->value == 1,
           "invalid current Device diagnostic expansion marker");
-    const auto groups = RequireModuleAttr<ffi::Array<DFBStorageGroupDescriptor>>(
-        mod, kDFBStorageGroupsAttr);
+    const auto groups =
+        RequireModuleAttr<ffi::Array<DFBStorageGroupDescriptor>>(
+            mod, kDFBStorageGroupsAttr);
     for (const DFBDescriptor &dfb :
          RequireModuleAttr<ffi::Array<DFBDescriptor>>(mod, kDFBTableAttr)) {
       Check(dfb.defined() && dfb->dfb_id >= 0 &&
@@ -4453,8 +4453,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
     VerifyTileGrid(tensor->shape, tensor->tile_grid_shape, "Tensor",
                    tensor->tile_shape,
                    tensor->storage_format.empty() &&
-                       SupportsTileTail(tensor->tile_shape, tensor->dtype,
-                                        tensor->shape.size())
+                           SupportsTileTail(tensor->tile_shape, tensor->dtype,
+                                            tensor->shape.size())
                        ? TileCoveragePolicy::kBoundaryPages
                        : TileCoveragePolicy::kSingletonAxes);
   }
@@ -5176,15 +5176,15 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
           const PrimExpr &extent = extents[axis];
           const int64_t page =
               TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
-          const int64_t size = RequireStaticInteger(tensor->shape[axis],
-                                                    "Tensor dimension");
+          const int64_t size =
+              RequireStaticInteger(tensor->shape[axis], "Tensor dimension");
           const bool partial_pages =
               IsDefaultTile(tensor->tile_shape) ||
               (tensor->shape.size() == 1 && tensor->storage_format.empty() &&
                SupportsTileTail(tensor->tile_shape, tensor->dtype, 1));
           if (axis >= leading && partial_pages &&
-              (size % page || (as_const_int(extent) &&
-                               *as_const_int(extent) % page))) {
+              (size % page ||
+               (as_const_int(extent) && *as_const_int(extent) % page))) {
             // A partial page may touch padding only at the physical edge.
             // Never let a store overwrite adjacent logical Tensor elements.
             const auto *offset = as_const_int(start);
@@ -5768,8 +5768,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
             auto kind = call->annotations.Get("tt.communication_local_kind");
             Check(site.has_value() && occurrence.has_value() &&
                       site.value().as<IntImmNode>() &&
-                      occurrence.value().as<IntImmNode>() &&
-                      kind.has_value() && kind.value().as<StringImm>(),
+                      occurrence.value().as<IntImmNode>() && kind.has_value() &&
+                      kind.value().as<StringImm>(),
                   "local communication operation has no semantic identity");
             Check(Downcast<Integer>(occurrence.value())->value >= 0,
                   "local communication operation has a negative occurrence");
@@ -5956,7 +5956,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                         "BRISC operation with one input");
                   if (kind == "typecast") {
                     auto expr = call->annotations.Get("tt.expression");
-                    auto cast = expr.has_value() ? expr.value().as<CastNode>() : nullptr;
+                    auto cast = expr.has_value() ? expr.value().as<CastNode>()
+                                                 : nullptr;
                     auto value = cast ? cast->value.as<CallNode>() : nullptr;
                     Check(value && value->op.same_as(dfb_operand()) &&
                               value->dtype == DataType::BFloat(16) &&
@@ -5971,8 +5972,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                   }
                 }
                 produce(id(call, 0), event);
-                computed_shapes.emplace(producer_key(id(call, 0)),
-                                        ComputeShape(call, "tt.logical_domain"));
+                computed_shapes.emplace(
+                    producer_key(id(call, 0)),
+                    ComputeShape(call, "tt.logical_domain"));
                 for (size_t index = 1; index < call->args.size(); ++index)
                   use(id(call, index));
                 auto shapes = call->annotations.Get("tt.input_shapes");
@@ -5986,14 +5988,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                   auto kind = ComputeString(call, "tt.compute_kind");
                   for (size_t index = 1; index < call->args.size(); ++index) {
                     const auto &shape = typed[index - 1];
-                    const auto &tile = dfb_table.at(id(call, index))->tile_shape;
+                    const auto &tile =
+                        dfb_table.at(id(call, index))->tile_shape;
                     int64_t axis = -1;
                     if (kind == "reduce" && index == 1)
                       axis = ComputeInteger(call, "tt.reduce_axis");
                     if (kind == "gemm" && index <= 2)
-                      axis = index == 1 ? !ComputeInteger(call, "tt.transpose_a")
-                                        : ComputeInteger(call, "tt.transpose_b");
-                    bool contracted = shape.size() == 2 && axis >= 0 && axis < 2;
+                      axis = index == 1
+                                 ? !ComputeInteger(call, "tt.transpose_a")
+                                 : ComputeInteger(call, "tt.transpose_b");
+                    bool contracted =
+                        shape.size() == 2 && axis >= 0 && axis < 2;
                     bool tail =
                         contracted &&
                         RequireStaticInteger(shape[axis], "input extent") %
@@ -6002,11 +6007,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                     if (owner == "brisc" && kind != "transpose")
                       Check(shape.size() == 2 &&
                                 ffi::StructuralEqual()(
-                                    ComputeShape(call, "tt.logical_domain"), shape),
+                                    ComputeShape(call, "tt.logical_domain"),
+                                    shape),
                             "BRISC repacking must preserve the logical shape");
-                    input_shape_uses.push_back({consumer_key(id(call, index)),
-                                                shape, contracted || owner == "brisc",
-                                                tail});
+                    input_shape_uses.push_back(
+                        {consumer_key(id(call, index)), shape,
+                         contracted || owner == "brisc", tail});
                   }
                 }
               } else if (call->op.same_as(compute_value()) ||
@@ -6074,9 +6080,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                 int64_t transfer = id(call, 0);
                 int64_t resource = id(call, 1);
                 const DFBDescriptor &descriptor = dfb_table.at(resource);
-                bool forwarding =
-                    owner == descriptor->producer_slot &&
-                    active_producer_transaction.count(resource);
+                bool forwarding = owner == descriptor->producer_slot &&
+                                  active_producer_transaction.count(resource);
                 if (forwarding) {
                   auto &entry = state(producer_key(resource));
                   Check(
@@ -6116,9 +6121,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
               } else if (call->op.same_as(dfb_pipe_send_record())) {
                 int64_t resource = id(call, 2);
                 const DFBDescriptor &descriptor = dfb_table.at(resource);
-                bool forwarding =
-                    owner == descriptor->producer_slot &&
-                    active_producer_transaction.count(resource);
+                bool forwarding = owner == descriptor->producer_slot &&
+                                  active_producer_transaction.count(resource);
                 if (forwarding) {
                   // TT-Lang sends from the write pointer unless this slot
                   // acquired the published block with a wait. A wait on a
@@ -6174,7 +6178,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
               } else if (call->op.same_as(dfb_local_copy()) ||
                          call->op.same_as(dfb_gather_copy())) {
                 Check(dfb_table.at(id(call, 0))->storage_format ==
-                      dfb_table.at(id(call, 1))->storage_format,
+                          dfb_table.at(id(call, 1))->storage_format,
                       "raw DFB transfer storage_format mismatch");
                 use(id(call, 0));
                 produce(id(call, 1), event, /*partial=*/true);

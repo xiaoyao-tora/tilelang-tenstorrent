@@ -151,7 +151,8 @@ ParseAnnotations(const Buffer &buffer,
           result.storage_format != "bfp_bf4")
         ThrowUnsupported("unknown storage_format '" +
                          std::string(result.storage_format) + "'");
-      if (!result.storage_format.empty() && buffer->dtype != DataType::BFloat(16))
+      if (!result.storage_format.empty() &&
+          buffer->dtype != DataType::BFloat(16))
         ThrowMalformed("BFP storage_format requires logical bfloat16");
       continue;
     }

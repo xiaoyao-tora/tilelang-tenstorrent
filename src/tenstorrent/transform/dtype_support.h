@@ -61,8 +61,7 @@ inline bool IsSupportedStorageDType(DataType dtype) {
 // Structured elementwise expression dtype.
 inline bool IsSupportedFloatComputeDType(DataType dtype) {
   return dtype.lanes() == 1 &&
-         (dtype.is_bfloat16() ||
-         (dtype.is_float() && dtype.bits() == 32));
+         (dtype.is_bfloat16() || (dtype.is_float() && dtype.bits() == 32));
 }
 
 inline bool IsSupportedIntegerComputeDType(DataType dtype) {
@@ -141,7 +140,8 @@ inline std::string UnsupportedStorageDTypeMessage(DataType dtype) {
 inline std::string UnsupportedIntegerComputeMessage(DataType dtype) {
   if (dtype.lanes() == 1 && dtype.is_uint() && dtype.bits() == 8)
     return UnsupportedUInt8Message();
-  return "Tenstorrent integer compute supports scalar int32, uint32 and uint16, "
+  return "Tenstorrent integer compute supports scalar int32, uint32 and "
+         "uint16, "
          "got " +
          DTypeName(dtype);
 }
@@ -155,8 +155,8 @@ inline std::string UnsupportedIntegerOperatorMessage(const std::string &owner) {
          "rejects every other compute primitive (:487)";
 }
 
-inline std::string UnsupportedMixedIntegerFloatMessage(
-    const std::string &owner) {
+inline std::string
+UnsupportedMixedIntegerFloatMessage(const std::string &owner) {
   return "structured expression in '" + owner +
          "' mixes integer and floating-point values; TT-Lang elementwise ops "
          "require identical operand and result types";
