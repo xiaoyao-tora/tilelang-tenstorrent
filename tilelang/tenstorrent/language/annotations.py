@@ -6,6 +6,24 @@ from tvm.tirx import Buffer, IntImm
 from tvm.tirx.script.builder.ir import func_attr
 
 
+def annotate_memory_space(spaces: Mapping[Buffer, str]) -> None:
+    """Place interleaved Tensor arguments in TTNN DRAM (default) or L1.
+
+    Use ``T.annotate_memory_space({A: "l1"})`` for a compact input whose
+    pages satisfy L1 alignment. Supply a matching TTNN Tensor at launch.
+    """
+    if not isinstance(spaces, Mapping):
+        raise TypeError("Memory spaces must map Tensor buffers to strings.")
+    annotations = {}
+    for buffer, space in spaces.items():
+        if not isinstance(buffer, Buffer) or buffer.scope() != "global":
+            raise ValueError("Memory space annotations require global Tensor buffers.")
+        if space not in ("dram", "l1"):
+            raise ValueError("Tensor memory space must be dram or l1.")
+        annotations[buffer.data] = space
+    func_attr({"tt.tensor_memory_spaces": annotations})
+
+
 def annotate_storage_format(formats: Mapping[Buffer, str]) -> None:
     """Set physical storage for global Tensor arguments inside a PrimFunc.
 

@@ -283,6 +283,14 @@ low address bits of each DRAM source and L1 destination equal. For example,
 TTL emission rejects unsupported strides even when the logical payload fits
 in L1. This restriction applies to reads from DRAM, including BFP storage.
 
+To transfer smaller pages, set `T.annotate_memory_space({A: "l1"})`
+and upload A with `memory_config=ttnn.L1_MEMORY_CONFIG`. Unlisted Tensors
+stay in DRAM. L1 reads and all writes require 16-byte alignment on both
+targets. This supports e.g. 1×16 UINT8 input windows and 8×32 BFP8_B
+pages (272 bytes). A 1×16 BFP4_B page (24 bytes) still fails alignment.
+The adapter checks the input memory space and uses each output's own
+memory configuration. The caller must provide sufficient device L1.
+
 Pass `tile=ttnn.Tile((16, 32))` when uploading the inputs in this example.
 The adapter checks the physical dimensions and face order of inputs and
 outputs, including preallocated outputs and default 32×32 tiles. TTNN must

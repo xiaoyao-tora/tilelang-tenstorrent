@@ -68,12 +68,14 @@ def physical_transpose(tile, dtype, shape=(32, 48)):
     return main
 
 
-def physical_program(tile, dtype="bfloat16", *, copy=False, fmt="", shape=None):
+def physical_program(tile, dtype="bfloat16", *, copy=False, fmt="", shape=None, memory=None):
     shape = shape or (tile[0] * 2, tile[1] * 2)
 
     @T.prim_func
     def main(A: T.Tensor(shape, dtype), C: T.Tensor(shape, dtype)):
         T.annotate_tile_shape(tile)
+        if memory:
+            T.annotate_memory_space({A: memory, C: memory})
         if fmt:
             T.annotate_storage_format({A: fmt, C: fmt})
         with T.Kernel(1, 1, threads=1):

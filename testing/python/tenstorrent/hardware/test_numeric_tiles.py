@@ -137,3 +137,16 @@ def test_subtile_keepdims(ttnn_module, tt_device, tt_arch, tile, axis):
     source = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
     result = compile_kernel(shared_reduce(tile, axis), tt_arch)(source)
     assert torch.equal(from_device(ttnn, result).float(), x.float().sum(dim=axis, keepdim=True))
+
+
+@pytest.mark.timeout(120)
+def test_compact_l1_windows(ttnn_module, tt_device, tt_arch):
+    from testing.python.tenstorrent._support.subtile import overlapping_windows
+
+    ttnn = ttnn_module
+    x = torch.arange(96).reshape(2, 48).to(torch.uint8)
+    source = ttnn.from_torch(
+        x, dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile((1, 16)), memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    result = compile_kernel(overlapping_windows(), tt_arch)(source)
+    assert torch.equal(from_device(ttnn, result), torch.cat([x[:, :32], x[:, 16:]], dim=0))

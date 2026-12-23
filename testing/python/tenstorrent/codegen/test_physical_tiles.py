@@ -219,3 +219,29 @@ def test_reject_invalid_per_buffer_metadata(arch):
     unknown = tirx.Var("missing", "handle")
     with pytest.raises(ValueError, match="non-parameter"):
         lower_and_roundtrip(program.with_attr("tt.tensor_tile_shapes", {unknown: [8, 32]}), arch=arch, symbol="main")
+
+
+@pytest.mark.parametrize(
+    "tile,dtype,fmt",
+    [((1, 16), "uint8", ""), ((1, 16), "bfloat16", ""), ((8, 32), "bfloat16", "bfp_bf8"), ((4, 16), "bfloat16", "bfp_bf4")],
+)
+def test_l1_compact_pages(arch, tile, dtype, fmt):
+    program = physical_program(tile, dtype, fmt=fmt, copy=True, memory="l1")
+    artifact, adapter = compile_numeric(program, arch)
+    assert all(arg.memory_space == "l1" for arg in adapter.tensor_abi)
+    assert "buffer = l1" in str(artifact)
+    assert "ttl.typecast" not in str(artifact)
+
+
+def test_l1_overlapping_windows(arch):
+    from testing.python.tenstorrent._support.subtile import overlapping_windows
+
+    artifact, adapter = compile_numeric(overlapping_windows(), arch)
+    assert [arg.memory_space for arg in adapter.tensor_abi] == ["l1", "dram"]
+    assert "buffer = l1" in str(artifact) and "buffer = dram" in str(artifact)
+
+
+def test_reject_unaligned_l1_pages(arch):
+    program = physical_program((1, 16), fmt="bfp_bf4", copy=True, memory="l1")
+    with pytest.raises(NotImplementedError, match="L1 .*24-byte.*16 bytes"):
+        compile_numeric(program, arch)

@@ -6,13 +6,12 @@ from __future__ import annotations
 from .layout import plan_tensor_layout, tile_dtype
 
 
-def validate_dram_read(tensor, arch: str) -> None:
-    """Check the compact CB page stride against TT-Metal's NoC read alignment."""
-    if str(tensor.memory_space) != "dram":
-        return
-    # Interleaved DRAM pages are aligned individually. TT-Lang increments the
-    # destination by the payload size, so the low address bits must stay fixed.
-    alignment = {"wormhole_b0": 32, "blackhole": 64}[arch]
+def validate_transfer_alignment(tensor, arch: str, *, read: bool) -> None:
+    """Check the compact CB stride against TT-Metal's NoC alignment."""
+    # Tensor pages are individually aligned, but TT-Lang steps through the
+    # CB by payload size. Both chips require 16 bytes for L1 and DRAM writes.
+    space = str(tensor.memory_space)
+    alignment = {"wormhole_b0": 32, "blackhole": 64}[arch] if read and space == "dram" else 16
     height, width = map(int, tensor.tile_shape)
     elements = height * width
     fmt = str(tensor.storage_format)
@@ -23,9 +22,10 @@ def validate_dram_read(tensor, arch: str) -> None:
     else:
         page_bytes = elements * tensor.dtype.bits // 8
     if page_bytes % alignment:
+        direction = "read" if read else "write"
         raise NotImplementedError(
-            f"{arch} DRAM read of Tensor {tensor.global_arg_index} with {height}x{width} {fmt or tensor.dtype} "
-            f"uses a {page_bytes}-byte CB page. Compact reads require a page stride divisible by {alignment} bytes"
+            f"{arch} {space.upper()} {direction} of Tensor {tensor.global_arg_index} with {height}x{width} {fmt or tensor.dtype} "
+            f"uses a {page_bytes}-byte CB page. Compact transfers require a page stride divisible by {alignment} bytes"
         )
 
 

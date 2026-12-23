@@ -533,7 +533,8 @@ TensorTable VerifyTensorTable(const ffi::Array<TensorDescriptor> &tensors,
               tensor->strides.size() == tensor->shape.size(),
           label + " strides rank does not match shape rank");
     Check(!tensor->dtype.is_void(), label + " has a void dtype");
-    Check(!tensor->memory_space.empty(), label + " has no memory_space");
+    Check(tensor->memory_space == "dram" || tensor->memory_space == "l1",
+          label + " has unsupported memory_space");
     Check(!tensor->memory_layout.empty(), label + " has no memory_layout");
     Check(tensor->effect == "input" || tensor->effect == "output" ||
               tensor->effect == "inout",

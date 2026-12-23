@@ -188,6 +188,10 @@ ffi::Array<TensorDescriptor> BuildTensorTable(
   if (effects.size() != func->params.size()) {
     ThrowMalformed("Tensor effect plan does not cover every ABI parameter");
   }
+  auto spaces =
+      func->GetAttr<ffi::Map<Var, ffi::String>>("tt.tensor_memory_spaces")
+          .value_or(ffi::Map<Var, ffi::String>{});
+  size_t mapped = 0;
   ffi::Array<TensorDescriptor> tensors;
   size_t expected_tensor_index = 0;
   for (const TTBufferMetadata &metadata : buffer_table) {
@@ -222,14 +226,23 @@ ffi::Array<TensorDescriptor> BuildTensorTable(
     Span source_span = RequireSourceSpan(
         metadata->source_span, func->span,
         "Tensor metadata '" + std::string(metadata->buffer_id) + "'");
+    auto memory = spaces.Get(buffer->data);
+    if (memory.has_value()) {
+      ++mapped;
+      if (memory.value() != "dram" && memory.value() != "l1")
+        ThrowMalformed("Tensor memory space must be dram or l1");
+    }
     tensors.push_back(TensorDescriptor(
         global_arg_index, buffer->shape, buffer->dtype, buffer->strides,
-        metadata->tile_shape, metadata->tile_grid_shape, "dram",
-        metadata->memory_layout, metadata->shard_spec,
+        metadata->tile_shape, metadata->tile_grid_shape,
+        memory.value_or("dram"), metadata->memory_layout, metadata->shard_spec,
         effects[expected_tensor_index], global_arg_index,
         std::move(source_span), metadata->storage_format));
     ++expected_tensor_index;
   }
+  if (mapped != spaces.size())
+    ThrowMalformed(
+        "tt.tensor_memory_spaces references a non-parameter Buffer data Var");
   if (expected_tensor_index != func->params.size()) {
     ThrowMalformed("tt.buffer_metadata_table does not cover every Tensor ABI "
                    "parameter");

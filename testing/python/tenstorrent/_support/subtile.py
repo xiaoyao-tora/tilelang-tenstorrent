@@ -42,3 +42,17 @@ def shared_reduce(tile, axis, *, kind="sum", dtype="bfloat16", output_dtype=None
             T.copy(c, C)
 
     return main
+
+
+def overlapping_windows():
+    @T.prim_func
+    def main(A: T.Tensor((2, 48), "uint8"), C: T.Tensor((4, 32), "uint8")):
+        T.annotate_tile_shape((1, 16))
+        T.annotate_memory_space({A: "l1"})
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((2, 32), "uint8")
+            for k in T.serial(2):
+                T.copy(A[:, k * 16 : k * 16 + 32], a)
+                T.copy(a, C[k * 2 : k * 2 + 2, :])
+
+    return main
