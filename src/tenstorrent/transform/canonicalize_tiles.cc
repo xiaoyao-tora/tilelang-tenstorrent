@@ -135,6 +135,19 @@ struct ScopePlan {
   Span span;
 };
 
+PhysicalShape OutputTile(const PrimFunc &func,
+                         const AllocationCollector &allocation,
+                         const ScopePlan &plan) {
+  if (PerBufferTiles(func)) {
+    auto it = allocation.metadata.find(plan.store->buffer->data);
+    if (it != allocation.metadata.end()) {
+      if (auto shape = it->second.Get("tt.tile_shape"))
+        return Downcast<PhysicalShape>(shape.value());
+    }
+  }
+  return PhysicalTile(func);
+}
+
 // An enclosing bounded serial loop is expanded by program formation. Its
 // binder is a scalar template parameter, unlike the elementwise coordinates.
 bool IsStaticScalarLoop(const For &loop) {
@@ -526,8 +539,8 @@ public:
               "canonicalization requires a bound Tenstorrent target");
       // Capture the whole loop chain before visiting its nested binders.
       ScopeAnalyzer analyzer(allocation_, scalar_parameters_);
-      return ApplyPlan(analyzer.Analyze(ffi::GetRef<For>(op), true),
-                       PhysicalTile(func_));
+      auto plan = analyzer.Analyze(ffi::GetRef<For>(op), true);
+      return ApplyPlan(plan, OutputTile(func_, allocation_, plan));
     }
     Require(!HasFrontendTilesAnnotations(op->annotations),
             "orphan frontend T.Tiles annotations without a tiles_scope root");
@@ -771,9 +784,9 @@ public:
                  domain.value()[axis], ForKind::kParallel, body);
     }
     ScopeAnalyzer analyzer(allocation_, scalar_parameters_);
-    SBlock expected = ApplyPlan(analyzer.Analyze(Downcast<For>(body), false),
-                                PhysicalTile(func_))
-                          ->block;
+    auto plan = analyzer.Analyze(Downcast<For>(body), false);
+    SBlock expected =
+        ApplyPlan(plan, OutputTile(func_, allocation_, plan))->block;
     Require(ffi::StructuralEqual()(op->reads, expected->reads),
             "structured elementwise read regions disagree with expression");
     Require(ffi::StructuralEqual()(op->writes, expected->writes),

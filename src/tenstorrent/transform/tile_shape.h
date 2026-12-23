@@ -30,8 +30,7 @@ inline bool SupportsElementwiseTile(const PhysicalShape &tile) {
                                   *tirx::as_const_int(tile[1]) == 32);
 }
 
-// A single physical shape applies to every buffer in the kernel. A
-// transpose must exchange both the grid axes and the tile dimensions.
+// Transpose currently preserves the physical tile shape.
 inline bool SupportsTileCompute(const PhysicalShape &tile,
                                 const ffi::String &kind, DataType dtype) {
   if (IsDefaultTile(tile))
@@ -45,7 +44,18 @@ inline bool SupportsTileCompute(const PhysicalShape &tile,
          kind == "typecast";
 }
 
+constexpr const char *kTensorTileShapes = "tt.tensor_tile_shapes";
+
+inline bool PerBufferTiles(const tirx::PrimFunc &func) {
+  return func->GetAttr<ffi::Map<tirx::Var, ffi::Any>>(kTensorTileShapes)
+      .has_value();
+}
+
 inline PhysicalShape PhysicalTile(const tirx::PrimFunc &func) {
+  if (PerBufferTiles(func) &&
+      func->GetAttr<PhysicalShape>("tt.physical_tile_shape").has_value())
+    TVM_FFI_THROW(ValueError)
+        << "Cannot combine uniform and per-buffer tile shapes";
   auto shape = func->GetAttr<PhysicalShape>("tt.physical_tile_shape")
                    .value_or(PhysicalShape{Integer(32), Integer(32)});
   if (!IsPhysicalTile(shape))

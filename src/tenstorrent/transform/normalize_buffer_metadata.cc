@@ -4,6 +4,7 @@
  */
 
 #include "../ir/device_ir.h"
+#include "tile_shape.h"
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/function.h>
@@ -199,6 +200,8 @@ PrimFunc NormalizeBufferMetadata(PrimFunc func) {
   ffi::Array<TTBufferMetadata> table;
   BufferSet seen_buffers;
   VarStringMap first_id_by_data;
+  auto tensor_tiles = func->GetAttr<ffi::Map<Var, ffi::Any>>(kTensorTileShapes)
+                          .value_or(ffi::Map<Var, ffi::Any>{});
   auto tensor_formats =
       func->GetAttr<ffi::Map<Var, ffi::Any>>(kTensorStorageFormats)
           .value_or(ffi::Map<Var, ffi::Any>{});
@@ -213,12 +216,15 @@ PrimFunc NormalizeBufferMetadata(PrimFunc func) {
     }
     const Buffer &buffer = (*buffer_it).second;
     tensor_data.insert(buffer->data);
-    ParsedAnnotations annotations;
-    auto format = tensor_formats.find(buffer->data);
-    if (format != tensor_formats.end()) {
-      annotations = ParseAnnotations(
-          buffer, {{"tt.storage_format", (*format).second}});
-    }
+    ffi::Map<ffi::String, ffi::Any> attrs;
+    if (auto format = tensor_formats.Get(buffer->data))
+      attrs.Set("tt.storage_format", format.value());
+    if (auto shape = tensor_tiles.Get(buffer->data))
+      attrs.Set(kTileShape, shape.value());
+    ParsedAnnotations annotations = ParseAnnotations(buffer, attrs);
+    if (!annotations.tile_shape.empty() &&
+        !IsPhysicalTile(annotations.tile_shape))
+      ThrowUnsupported("Unsupported Tenstorrent physical tile shape");
     if (!seen_buffers.insert(buffer).second) {
       ThrowMalformed("the same Buffer object is bound to multiple ABI "
                      "parameters");
@@ -232,10 +238,18 @@ PrimFunc NormalizeBufferMetadata(PrimFunc func) {
       alias_of = alias->second;
     }
     table.push_back(TTBufferMetadata(
-        buffer_id, buffer, "tensor", Integer(index), {}, {}, "",
+        buffer_id, buffer, "tensor", Integer(index), annotations.tile_shape, {},
+        "",
         /*shard_spec=*/std::nullopt, /*dfb_block_count=*/std::nullopt,
-        /*tensor_backing=*/std::nullopt, std::move(alias_of), "unset", "unset",
-        "unset", "unset", buffer->span, annotations.storage_format));
+        /*tensor_backing=*/std::nullopt, std::move(alias_of),
+        annotations.tile_shape_origin, "unset", "unset", "unset", buffer->span,
+        annotations.storage_format));
+  }
+
+  for (const auto &[data, shape] : tensor_tiles) {
+    if (!tensor_data.count(data))
+      ThrowMalformed(
+          "tt.tensor_tile_shapes references a non-parameter Buffer data Var");
   }
 
   for (const auto &[data, format] : tensor_formats) {

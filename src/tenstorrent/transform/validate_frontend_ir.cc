@@ -123,7 +123,7 @@ private:
 class FrontendBodyValidator : public StmtExprVisitor {
 public:
   explicit FrontendBodyValidator(const PrimFunc &func)
-      : tile_(PhysicalTile(func)) {}
+      : tile_(PhysicalTile(func)), per_buffer_(PerBufferTiles(func)) {}
   void Validate(const Stmt &body) { VisitStmt(body); }
 
   void VisitStmt_(const ForNode *op) final {
@@ -238,7 +238,7 @@ public:
             "legacy Pipe/PipeRef operations are not active Lower inputs; use "
             "the high-level T.comm communication operations");
       }
-      if (!IsDefaultTile(tile_) &&
+      if ((per_buffer_ || !IsDefaultTile(tile_)) &&
           (name == "tl.tt.transfer" || name == "tl.tt.all_gather" ||
            name == "tl.tt.all_reduce"))
         ThrowUnsupported("inter-core communication requires 32x32 tiles");
@@ -392,7 +392,9 @@ private:
                            "compile-time integers");
           }
         }
-        if (!ffi::StructuralEqual()(tile_, shape.value()))
+        if (per_buffer_ && !IsPhysicalTile(shape.value()))
+          ThrowUnsupported("Unsupported Tenstorrent physical tile shape");
+        if (!per_buffer_ && !ffi::StructuralEqual()(tile_, shape.value()))
           ThrowUnsupported("tt.tile_shape must match the kernel physical tile "
                            "shape (default 32x32)");
       }
@@ -400,6 +402,7 @@ private:
   }
 
   PhysicalShape tile_;
+  bool per_buffer_;
   int tiles_depth_{0};
 };
 

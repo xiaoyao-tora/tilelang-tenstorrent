@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 
-from tvm.tirx import Buffer
+from tvm.tirx import Buffer, IntImm
 from tvm.tirx.script.builder.ir import func_attr
 
 
@@ -30,14 +30,27 @@ def annotate_storage_format(formats: Mapping[Buffer, str]) -> None:
     func_attr({"tt.tensor_storage_formats": annotations})
 
 
-def annotate_tile_shape(shape: tuple[int, int]) -> None:
-    """Choose a uniform physical tile for all Tensor and shared buffers.
-
-    The default is (32, 32). Smaller kernels must be dense and tile aligned.
-    Narrow tiles with height below 16 and width 16 support movement only.
-    """
+def _checked_shape(shape: tuple[int, int]) -> list[int]:
     if not isinstance(shape, (tuple, list)) or len(shape) != 2 or any(type(v) is not int for v in shape):
         raise TypeError("Physical tile shape must be a pair of integers")
     if shape[0] not in (1, 2, 4, 8, 16, 32) or shape[1] not in (16, 32):
         raise ValueError(f"Unsupported Tenstorrent physical tile shape {shape}")
-    func_attr({"tt.physical_tile_shape": list(shape)})
+    return list(shape)
+
+
+def annotate_tile_shape(shape: tuple[int, int] | Mapping[Buffer, tuple[int, int]]) -> None:
+    """Select one kernel tile or specify tiles per global Tensor.
+
+    With a mapping, omitted Tensors and shared buffers default to (32, 32).
+    Set shared buffer tiles via the allocation annotation ``tt.tile_shape``.
+    Pass a single tuple to require that shape throughout the kernel.
+    """
+    if isinstance(shape, Mapping):
+        tiles = {}
+        for buffer, tile in shape.items():
+            if not isinstance(buffer, Buffer) or buffer.scope() != "global":
+                raise ValueError("Tile shape annotations require global Tensor buffers.")
+            tiles[buffer.data] = [IntImm("int32", v) for v in _checked_shape(tile)]
+        func_attr({"tt.tensor_tile_shapes": tiles})
+    else:
+        func_attr({"tt.physical_tile_shape": _checked_shape(shape)})

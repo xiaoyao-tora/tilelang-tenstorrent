@@ -935,6 +935,16 @@ public:
   StructuredComputeLowerer(const PrimFunc &func,
                            const GemmAccumulatorPlan &accumulator_plan)
       : accumulator_plan_(accumulator_plan), physical_(PhysicalTile(func)) {
+    if (PerBufferTiles(func)) {
+      auto table =
+          func->GetAttr<ffi::Array<TTBufferMetadata>>(kBufferMetadataTableAttr);
+      Require(table.has_value(),
+              "per-buffer tiles require normalized buffer metadata");
+      for (const auto &entry : table.value()) {
+        if (!entry->tile_shape.empty())
+          tiles_.emplace(entry->buffer->data, entry->tile_shape);
+      }
+    }
     std::unordered_map<Buffer, int, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
         copies;
     PostOrderVisit(func->body, [&](const ffi::ObjectRef &object) {
@@ -964,12 +974,17 @@ public:
   }
 
 private:
+  const PhysicalShape &Tile(const Buffer &buffer) const {
+    auto it = tiles_.find(buffer->data);
+    return it == tiles_.end() ? physical_ : it->second;
+  }
+
   Annotations ComputeAnnotations(const Buffer &output, const char *kind) const {
-    Require(SupportsTileCompute(physical_, kind, output->dtype),
+    Require(SupportsTileCompute(Tile(output), kind, output->dtype),
             "physical tile shape is unsupported for " + std::string(kind));
     return {{"tt.compute_kind", StringImm(kind)},
             {"tt.compute_dtype", StringImm(DTypeName(output->dtype))},
-            {"tt.compute_tile_shape", physical_},
+            {"tt.compute_tile_shape", Tile(output)},
             {"tt.logical_domain", output->shape}};
   }
 
@@ -1289,6 +1304,9 @@ private:
 
   const GemmAccumulatorPlan &accumulator_plan_;
   PhysicalShape physical_;
+  std::unordered_map<Var, PhysicalShape, ffi::ObjectPtrHash,
+                     ffi::ObjectPtrEqual>
+      tiles_;
   bool has_fragment_compute_{false};
 };
 

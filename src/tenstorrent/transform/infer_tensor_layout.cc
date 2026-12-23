@@ -129,8 +129,15 @@ PrimFunc InferLayout(PrimFunc func) {
     }
   }
   for (const TTBufferMetadata &metadata : table.value()) {
+    const auto &tile = PerBufferTiles(func) && metadata.defined() &&
+                               !metadata->tile_shape.empty()
+                           ? metadata->tile_shape
+                           : physical;
+    if (!IsPhysicalTile(tile))
+      TVM_FFI_THROW(NotImplementedError)
+          << "Unsupported Tenstorrent physical tile shape";
     inferred.push_back(
-        InferTenstorrentBufferLayout(metadata, storage.Coverage(metadata), physical));
+        InferTenstorrentBufferLayout(metadata, storage.Coverage(metadata), tile));
   }
   return WithAttr(std::move(func), kBufferMetadataTableAttr,
                   std::move(inferred));

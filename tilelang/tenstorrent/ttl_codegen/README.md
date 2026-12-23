@@ -232,6 +232,12 @@ the program hash. Omitting it preserves the TT-Lang default.
 Inside a Tenstorrent PrimFunc, place `T.annotate_tile_shape((16, 32))`
 before `T.Kernel` to select a uniform physical tile. The default is 32×32.
 A shared allocation can omit `tt.tile_shape` or declare the same pair.
+For independent layouts, use `T.annotate_tile_shape({A: (8, 32), C: (8, 32)})`.
+Unlisted Tensor parameters and shared buffers then default to 32×32. Give
+matching shared allocations `annotations={"tt.tile_shape": (8, 32)}`.
+Each transfer must preserve physical tile shape. Elementwise operands
+and their output must agree. Use a uniform 32×32 layout for communication.
+
 The physical shape determines the Tensor grid, DFB block size, page offsets
 and TTNN ABI. For example, a 32×64 BF16 buffer with 16×32 tiles has two
 rows and two columns of tiles, each of 1024 bytes.
@@ -249,7 +255,7 @@ two pages. Leading batch axes of higher-rank Tensors have tile extent 1.
 
 A 32×48 input transposed with 16×16 tiles changes the grid from 2×3
 to 3×2. Rectangular tiles would also require swapping the physical tile
-dimensions, which a uniform kernel shape cannot express.
+dimensions, which this transpose path does not implement.
 
 Operator and dtype constraints still apply. Use aligned full tiles.
 Short 16-wide tiles, UINT8 and smaller BFP tiles require direct movement.

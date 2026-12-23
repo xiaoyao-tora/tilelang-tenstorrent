@@ -171,3 +171,51 @@ def test_unsupported_subtile_transpose_is_rejected(arch, tile, dtype):
     assert not lower_capability("transpose", arch=arch, tile_shape=tile, input_dtype=dtype).device_lower
     with pytest.raises(NotImplementedError, match="physical tile shape is unsupported for transpose"):
         lower_and_roundtrip(physical_transpose(tile, dtype, (64, 96)), symbol="main", arch=arch)
+
+
+def _per_buffer_program(export_tile=(8, 32)):
+    shape = (32, 64)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor(shape, "bfloat16"), B: T.Tensor(shape, "bfloat16"), C: T.Tensor(shape, "bfloat16"), D: T.Tensor(shape, "bfloat16")
+    ):
+        T.annotate_tile_shape({A: (8, 32), C: export_tile})
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared(shape, "bfloat16", annotations={"tt.tile_shape": (8, 32)})
+            b = T.alloc_shared(shape, "bfloat16")
+            c = T.alloc_shared(shape, "bfloat16", annotations={"tt.tile_shape": (8, 32)})
+            T.copy(A, a)
+            T.copy(B, b)
+            for i, j in T.Tiles(c):
+                c[i, j] = a[i, j] + a[i, j]
+            T.copy(c, C)
+            T.copy(b, D)
+
+    return main
+
+
+def test_per_buffer_tiles(arch):
+    artifact, adapter = compile_numeric(_per_buffer_program(), arch)
+    assert [arg.tile_shape for arg in adapter.tensor_abi] == [(8, 32), (32, 32)] * 2
+    assert "tensor<4x2x" in str(artifact)
+    assert "tensor<1x2x" in str(artifact)
+
+
+def test_reject_transfer_between_different_tiles(arch):
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+
+    with pytest.raises((ValueError, NotImplementedError), match="tile shape"):
+        lower_and_roundtrip(_per_buffer_program((32, 32)), arch=arch, symbol="main")
+
+
+def test_reject_invalid_per_buffer_metadata(arch):
+    from tvm import tirx
+    from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
+
+    program = _per_buffer_program()
+    with pytest.raises(ValueError, match="uniform and per-buffer"):
+        lower_and_roundtrip(program.with_attr("tt.physical_tile_shape", [32, 32]), arch=arch, symbol="main")
+    unknown = tirx.Var("missing", "handle")
+    with pytest.raises(ValueError, match="non-parameter"):
+        lower_and_roundtrip(program.with_attr("tt.tensor_tile_shapes", {unknown: [8, 32]}), arch=arch, symbol="main")
