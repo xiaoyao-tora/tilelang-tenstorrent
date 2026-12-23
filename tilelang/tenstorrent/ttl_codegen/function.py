@@ -356,7 +356,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             ).emit(call.annotations["tt.expression"])
         elif kind == "copy" and len(call.args) == 2:
             value = self.value_for_dfb_operand(call.args[1])
-        elif kind == "gemm" and len(call.args) >= 3:
+        elif kind == "gemm" and len(call.args) in (3, 4):
             if bool(int(call.annotations.get("tt.transpose_a", 0))):
                 raise NotImplementedError("TTL matmul does not support transpose_a")
             value = self._matmul_value(
@@ -365,6 +365,9 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
                 self.value_for_dfb_operand(call.args[2]),
                 transpose_rhs=bool(int(call.annotations.get("tt.transpose_b", 0))),
             )
+            # A shared update carries the previous C as a separate read operand.
+            if len(call.args) == 4:
+                value = self.bindings.ttl.add(self.value_for_dfb_operand(call.args[3]), value)
         elif kind == "reduce" and len(call.args) == 2:
             reduction = self._annotation_string(call, "tt.reduce_kind")
             reduce_types = {"sum": 0, "max": 1}
