@@ -21,18 +21,19 @@ def _build(program, arch):
     return codegen.build_ttl_without_compile(device, target)
 
 
-def _selected_fill(block, iv, iteration):
+def _selected_fill(op, iv, iteration):
     """Follow the emitted branches, including any negative-start rebasing."""
     from ttl.dialects import arith
 
-    (op,) = [op for op in block.operations if op.operation.name in ("scf.if", "ttl.fill")]
     if op.operation.name == "ttl.fill":
         return op.value.value
     compare = op.operands[0].owner
     assert compare.name == "arith.cmpi" and int(compare.attributes["predicate"]) == arith.CmpIPredicate.slt
     lhs, rhs = (_index(arg, iv, iteration) for arg in compare.operands)
     assert min(lhs, rhs) >= 0
-    return _selected_fill(op.then_block if lhs < rhs else op.else_block, iv, iteration)
+    block = op.then_block if lhs < rhs else op.else_block
+    (child,) = [child for child in block.operations if child.operation.name in ("scf.if", "ttl.fill")]
+    return _selected_fill(child, iv, iteration)
 
 
 def _check_values(program, arch, expected):
@@ -42,7 +43,8 @@ def _check_values(program, arch, expected):
         compute = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_trisc"))
         (loop,) = [op for op in compute.body.blocks[0].operations if op.operation.name == "scf.for"]
         iterations = range(*map(_index, loop.operands))
-        assert [_selected_fill(loop.body, loop.induction_variable, i) for i in iterations] == list(expected)
+        selections = [op for op in loop.body.operations if op.operation.name in ("scf.if", "ttl.fill")]
+        assert [sum(_selected_fill(op, loop.induction_variable, i) for op in selections) for i in iterations] == list(expected)
 
 
 def _compile(program, arch, monkeypatch):
@@ -69,25 +71,39 @@ def test_loop_scalar_in_tile_expression(arch, start, policy, monkeypatch):
     assert source.count(".wait_front(") == source.count(".pop_front(") == 4
 
 
-@pytest.mark.parametrize("extent", [1, 5])
+@pytest.mark.parametrize("extent", [1, 5, 513])
 def test_repeated_bfloat16_loop_scalar(extent, monkeypatch):
+    start = -256 if extent == 513 else -1
+
     @T.prim_func
     def program(a: T.Tensor((32, 32), "bfloat16"), out: T.Tensor((32, 32), "bfloat16")):
         with T.Kernel(1, 1, threads=1):
             x = T.alloc_shared((32, 32), "bfloat16")
             y = T.alloc_shared((32, 32), "bfloat16")
-            for k in T.serial(-1, -1 + extent):
+            for k in T.serial(start, start + extent):
                 T.copy(a, x)
                 for i, j in T.Tiles(y):
                     y[i, j] = x[i, j] * T.Cast("bfloat16", k) + T.Cast("bfloat16", k)
                 T.copy(y, out)
 
-    _check_values(program, "wormhole_b0", range(-1, -1 + extent))
+    _check_values(program, "wormhole_b0", range(start, start + extent))
     source = _compile(program, "wormhole_b0", monkeypatch)
-    assert source.count("fill_tile(") == extent
+    assert source.count("fill_tile(") == (26 if extent == 513 else extent)
 
 
-@pytest.mark.parametrize("start,extent,reason", [(0, 33, "extent.*got 33"), (2**24, 2, "exact integer range")])
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("start,extent,fills", [(0, 32, 32), (-17, 33, 13), (4, 64, 16), (2**24 - 64, 65, 18), (-512, 1024, 26)])
+def test_long_loop_digits(arch, start, extent, fills, monkeypatch):
+    program = make_pipeline(stages=3, extent=extent, start=start)
+    _check_values(program, arch, range(start, start + extent))
+    source = _compile(program, arch, monkeypatch)
+    digits = 1 if extent <= 32 else ((extent - 1).bit_length() + 2) // 3
+    assert source.count("for (") == 1
+    assert source.count("fill_tile(") == fills
+    assert source.count(".wait_front(") == source.count(".pop_front(") == 3 + digits
+
+
+@pytest.mark.parametrize("start,extent,reason", [(2**24, 2, "exact integer range"), (-2**24 - 1, 33, "exact integer range")])
 def test_loop_scalar_bounds_report_source(start, extent, reason):
     program = make_pipeline(stages=3, extent=extent, start=start)
     with pytest.raises(NotImplementedError, match=f"loop variable 'k'.*{reason}") as exc:

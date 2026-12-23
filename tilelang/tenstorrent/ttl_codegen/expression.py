@@ -14,9 +14,10 @@ _BINARY = {tirx.Add: "add", tirx.Sub: "sub", tirx.Mul: "mul", tirx.Div: "div", t
 _INTEGER_BINARY = {tirx.Add, tirx.Sub, tirx.Mul}
 _INTEGER_DTYPES = ("int32", "uint32", "uint16")
 _FLOAT_DTYPES = ("bfloat16", "float32")
-# ttl.fill takes a constant F32Attr. Bound the number of static fill/store
-# alternatives per loop scalar even for loops with much larger trip counts.
-_MAX_LOOP_FILLS = 32
+# Small selections need only one scratch CB. For longer loops use three
+# counter bits per scratch block, with at most eight static fills per digit.
+_DIRECT_LOOP_EXTENT = 32
+_LOOP_RADIX = 8
 _COMPARISONS = {tirx.EQ: "eq", tirx.NE: "ne", tirx.LT: "lt", tirx.GT: "gt"}
 _UNARY = {
     **{f"tl.tt.{name}": name for name in UNARY_INTRINSICS},
@@ -134,7 +135,7 @@ class ExpressionEmitter:
         return self.b.ttl.fill(self.tensor_type(dtype), attr)
 
     def _loop_tile(self, var, dtype):
-        """Select one constant block without duplicating the compute loop body."""
+        """Broadcast the current loop index without cloning the loop body."""
         dtype = str(dtype)
         key = (var, dtype)
         if key in self.loop_tiles:
@@ -147,16 +148,39 @@ class ExpressionEmitter:
         if var not in self.e.loop_counters or dtype not in _FLOAT_DTYPES:
             unsupported("requires an enclosing static loop and a floating-point tile")
         counter, start, extent = self.e.loop_counters[var]
-        if not 1 <= extent <= _MAX_LOOP_FILLS:
-            unsupported(f"ttl.fill requires a compile-time constant, expected a loop extent in [1, {_MAX_LOOP_FILLS}], got {extent}")
+        if extent <= 0:
+            unsupported("requires a positive loop extent")
         # Avoid relying on device-specific rounding of integer fill values.
         exact = 1 << (8 if dtype == "bfloat16" else 24)
         if start < -exact or start + extent - 1 > exact:
             unsupported(f"loop index outside the exact integer range of {dtype}")
+        # emit_for rebases negative starts. Work with the nonnegative
+        # trip number so the generated size_t division and remainder agree.
+        b = self.b
+        const = self.e.scalar.index_constant
+        trip = b.arith.subi(counter, const(start)) if start > 0 else counter
         if extent == 1:
-            self.loop_tiles[key] = self.fill(start, dtype)
-            return self.loop_tiles[key]
+            result = self.fill(start, dtype)
+        elif extent <= _DIRECT_LOOP_EXTENT:
+            result = self._select_loop_digit(trip, extent, 1, start, dtype)
+        else:
+            # Fold start into the most significant digit. Every partial
+            # sum then lies between start and the current logical index,
+            # even for loops spanning the entire exact integer interval.
+            place = 1
+            while place * _LOOP_RADIX < extent:
+                place *= _LOOP_RADIX
+            high = b.arith.floordivsi(trip, const(place))
+            result = self._select_loop_digit(high, 1 + (extent - 1) // place, place, start, dtype)
+            while place > 1:
+                place //= _LOOP_RADIX
+                quotient = b.arith.floordivsi(trip, const(place)) if place > 1 else trip
+                digit = b.arith.remsi(quotient, const(_LOOP_RADIX))
+                result = b.ttl.add(result, self._select_loop_digit(digit, _LOOP_RADIX, place, 0, dtype))
+        self.loop_tiles[key] = result
+        return result
 
+    def _select_loop_digit(self, digit, count, place, offset, dtype):
         b = self.b
         tensor = self.tensor_type(dtype)
         cb = self.e.bind_private_cb(tensor, block_count=1)
@@ -164,24 +188,21 @@ class ExpressionEmitter:
 
         def select(lo, hi):
             if hi - lo == 1:
-                b.ttl.store(self.fill(lo, dtype), reserved)
+                b.ttl.store(self.fill(offset + lo * place, dtype), reserved)
                 return
             mid = (lo + hi) // 2
-            # emit_for rebases negative starts to a nonnegative size_t counter.
-            threshold = self.e.scalar.index_constant(mid - min(start, 0))
-            cond = b.arith.cmpi(b.arith.CmpIPredicate.slt, counter, threshold)
+            threshold = self.e.scalar.index_constant(mid)
+            cond = b.arith.cmpi(b.arith.CmpIPredicate.slt, digit, threshold)
             branch = b.scf.IfOp(cond, has_else=True)
             for block, left, right in ((branch.then_block, lo, mid), (branch.else_block, mid, hi)):
                 with b.ir.InsertionPoint(block):
                     select(left, right)
                     b.scf.YieldOp([])
 
-        select(start, start + extent)
+        select(0, count)
         b.ttl.cb_push(cb)
         # TT-Lang inserts the matching pop after the last use of this block.
-        tile = b.ttl.attach_cb(tensor, b.ttl.cb_wait(tensor, cb), cb)
-        self.loop_tiles[key] = tile
-        return tile
+        return b.ttl.attach_cb(tensor, b.ttl.cb_wait(tensor, cb), cb)
 
     def emit_broadcast(self, expr, *, widen=False):
         operand = self.emit(expr.args[0])

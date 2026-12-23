@@ -132,10 +132,17 @@ unsigned loop counters and signed 32-bit `min` and `max`. Unsafe loop bounds
 and operands are rejected before generating device code.
 
 An expression such as `T.Cast("float32", k)` inside `T.Tiles` can broadcast
-a static loop's current index. The emitter selects a constant tile using
-the loop counter. Each index is limited to 32 iterations. All values must
-be exactly representable in the contiguous integer range of the target
-type, from −256 to 256 for BF16 and from −2²⁴ to 2²⁴ for FP32.
+a static loop's current index. All index values must be in the contiguous
+exact integer range of the target type, from −256 to 256 for BF16 and
+from −2²⁴ to 2²⁴ for FP32. The loop's own schedule limits still apply.
+
+Up to 32 iterations, the code selects one constant tile per iteration
+from a single scratch buffer. Longer loops split the zero-based trip
+number into base-eight digits. For a 33-iteration loop starting at −17,
+the two buffers select one of five high parts (−17, −9, −1, 7, 15) and
+one of eight low parts (0 through 7). Their sum is the loop index.
+A 1024-iteration loop uses four single-block scratch buffers and 26
+static fills. Repeated uses in one expression share the result.
 
 ## Validation boundary
 

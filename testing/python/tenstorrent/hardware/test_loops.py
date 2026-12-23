@@ -62,3 +62,25 @@ def _indexed_loop(schedule, start):
 @pytest.mark.parametrize("schedule,start", [("serial", 1), ("pipelined", -1)])
 def test_signed_page_indices_and_loop_scalar(ttnn_module, tt_device, tt_arch, schedule, start):
     _check_outputs(ttnn_module, tt_device, tt_arch, *_indexed_loop(schedule, start))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_long_loop_tile_on_every_iteration(ttnn_module, tt_device, tt_arch, dtype):
+    start, extent = -33, 65
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), dtype), C: T.Tensor((extent * 32, 32), dtype)):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 32), dtype)
+            c = T.alloc_shared((32, 32), dtype)
+            for k in T.serial(start, start + extent):
+                T.copy(A, a)
+                for i, j in T.Tiles(c):
+                    c[i, j] = a[i, j] + T.Cast(dtype, k)
+                row = (k - start) * 32
+                T.copy(c, C[row : row + 32, :])
+
+    x = (torch.arange(1024).reshape(32, 32) % 13).to(getattr(torch, dtype))
+    expected = torch.cat([x + k for k in range(start, start + extent)])
+    _check_outputs(ttnn_module, tt_device, tt_arch, main, (x,), (expected,))
