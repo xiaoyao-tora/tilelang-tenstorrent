@@ -248,6 +248,16 @@ def _round(value, dtype):
     raise AssertionError(f"Unsupported interpreter dtype: {dtype}")
 
 
+def _shared_gemm(current_dfb, args, attrs):
+    a, b = current_dfb(args[1]), current_dfb(args[2])
+    if int(attrs.get("tt.transpose_a", 0)):
+        a = a.T
+    if int(attrs.get("tt.transpose_b", 0)):
+        b = b.T
+    product = a @ b
+    return product + current_dfb(args[3]) if len(args) == 4 else product
+
+
 def _reduce(source, attrs, domain):
     reducer = {"sum": np.sum, "max": np.max, "min": np.min}[str(attrs["tt.reduce_kind"].value)]
     return reducer(source, axis=int(attrs["tt.reduce_axis"]), keepdims=len(domain) == source.ndim)
@@ -399,6 +409,8 @@ def interpret_values(mod, tensors):
                 )
                 if kind == "copy":
                     result = current_dfb(args[1])
+                elif kind == "gemm":
+                    result = _shared_gemm(current_dfb, args, attrs)
                 elif kind == "reduce":
                     result = _reduce(current_dfb(args[1]), attrs, shape)
                 else:
@@ -641,6 +653,8 @@ def interpret(mod, inputs, seed=0):
                 )
                 if kind == "transpose":
                     result = current_dfb(args[1]).swapaxes(-1, -2)
+                elif kind == "gemm":
+                    result = _shared_gemm(current_dfb, args, attrs)
                 elif kind == "reduce":
                     result = _reduce(current_dfb(args[1]), attrs, domain)
                 elif kind == "copy":

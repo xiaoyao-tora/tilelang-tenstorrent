@@ -92,6 +92,26 @@ def physical_program(tile, dtype="bfloat16", *, copy=False, fmt="", shape=None, 
     return main
 
 
+def mixed_gemm_program(size=64, output_dtype="bfloat16", transpose=False):
+    metadata = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
+
+    @T.prim_func
+    def main(A: T.Tensor((size, size), "bfloat16"), B: T.Tensor((size, size), "bfloat16"), C: T.Tensor((size, size), output_dtype)):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((size, size), "bfloat16", annotations=metadata)
+            b = T.alloc_shared((size, size), "bfloat16", annotations=metadata)
+            accumulator = T.alloc_fragment((size, size), "float32")
+            output = T.alloc_shared((size, size), output_dtype, annotations=metadata)
+            T.copy(A, a)
+            T.copy(B, b)
+            T.clear(accumulator)
+            T.gemm(a, b, accumulator, transpose_B=transpose)
+            T.copy(accumulator, output)
+            T.copy(output, C)
+
+    return main
+
+
 def serial_gemm(output_dtype, stages=3):
     @T.prim_func
     def main(A: T.Tensor((32, 32 * stages), "bfloat16"), B: T.Tensor((32 * stages, 64), "bfloat16"), C: T.Tensor((32, 64), output_dtype)):

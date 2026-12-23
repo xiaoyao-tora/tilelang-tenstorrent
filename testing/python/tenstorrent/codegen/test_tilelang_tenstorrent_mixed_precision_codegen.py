@@ -5,31 +5,13 @@ import re
 
 import pytest
 
+from testing.python.tenstorrent._support.numeric import mixed_gemm_program
 from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_gemm_accumulators import program as repeated_update
 from tilelang import tvm
 from tilelang.tenstorrent import codegen, lower_tenstorrent_ir, ttlang_adapter
 from tilelang.tenstorrent import language as T
 
 TARGET = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
-METADATA = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
-
-
-def mixed_gemm_program(size=64, output_dtype="bfloat16", transpose=False):
-    @T.prim_func
-    def main(A: T.Tensor((size, size), "bfloat16"), B: T.Tensor((size, size), "bfloat16"), C: T.Tensor((size, size), output_dtype)):
-        with T.Kernel(1, 1, threads=1):
-            a = T.alloc_shared((size, size), "bfloat16", annotations=METADATA)
-            b = T.alloc_shared((size, size), "bfloat16", annotations=METADATA)
-            accumulator = T.alloc_fragment((size, size), "float32")
-            output = T.alloc_shared((size, size), output_dtype, annotations=METADATA)
-            T.copy(A, a)
-            T.copy(B, b)
-            T.clear(accumulator)
-            T.gemm(a, b, accumulator, transpose_B=transpose)
-            T.copy(accumulator, output)
-            T.copy(output, C)
-
-    return main
 
 
 def test_required_full_fp32_is_rejected_before_optional_bindings(monkeypatch):
@@ -73,9 +55,8 @@ def test_multicore_mixed_gemm_checks_full_k_before_epilogue():
 
 def test_all_fp32_fragment_rejects_split_k_updates():
     pytest.importorskip("ttl")
-    from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_gemm_accumulators import program
 
-    frontend = program(input_dtype="float32", accum_dtype="float32", output_dtype="float32")
+    frontend = repeated_update(input_dtype="float32", accum_dtype="float32", output_dtype="float32")
     device = lower_tenstorrent_ir(tvm.IRModule({"main": frontend}), TARGET)
     artifact = codegen.build_ttl_without_compile(device, TARGET)
     assert artifact.metadata.full_fp32_k_tiles == 2
@@ -223,8 +204,10 @@ def test_explicit_grid_keeps_full_k_for_large_output(arch):
     rhs = np.ones_like(lhs)
     lhs[:, 0], lhs[:, 32], lhs[:, 64] = 4096, 1 + np.arange(96) % 3, -4096
     rhs[32, :] = 1 + np.arange(96) % 3
-    actual, _ = interpret(device, [lhs, rhs, np.full_like(lhs, np.nan)])
-    np.testing.assert_array_equal(actual[-1], lhs @ rhs)
+    auto = lower_tenstorrent_ir(tvm.IRModule({"main": mixed_gemm_program(96)}), target)
+    for schedule in (device, auto):
+        actual, _ = interpret(schedule, [lhs, rhs, np.full_like(lhs, np.nan)])
+        np.testing.assert_array_equal(actual[-1], lhs @ rhs)
 
     artifact, _ = compile_numeric(main, arch)
     (block,) = artifact.metadata.dst_gemm.blocks

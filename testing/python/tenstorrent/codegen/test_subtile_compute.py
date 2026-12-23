@@ -2,10 +2,12 @@
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
 from testing.python.tenstorrent._support.numeric import compile_numeric
+from testing.python.tenstorrent._support.reference import interpret
 from testing.python.tenstorrent._support.subtile import shared_gemm, shared_reduce
 from tilelang.tenstorrent.capabilities import lower_capability
 
@@ -31,10 +33,18 @@ def test_subtile_matmul(arch, lhs, rhs, out, transpose, dtype):
     assert lower_capability(
         "gemm", arch=arch, input_dtype=dtype, tile_shape=lhs, rhs_tile_shape=rhs, output_tile_shape=out, transpose_b=transpose
     ).device_lower
-    artifact, adapter = compile_numeric(shared_gemm(lhs, rhs, out, transpose=transpose, dtype=dtype), arch)
+    program = shared_gemm(lhs, rhs, out, transpose=transpose, dtype=dtype)
+    artifact, adapter = compile_numeric(program, arch)
     assert [arg.tile_shape for arg in adapter.tensor_abi] == [lhs, rhs, out]
     assert "ttl.matmul" in str(artifact)
     assert "matmul_block(" in _compute(adapter)
+    device = lower_and_roundtrip(program, arch=arch, symbol="main").restored_tirx
+    m, k = adapter.tensor_abi[0].shape
+    n = adapter.tensor_abi[-1].shape[1]
+    x = np.arange(m * k, dtype="float32").reshape(m, k) % 3 - 1
+    y = np.arange(k * n, dtype="float32").reshape(k, n) % 5 - 2
+    actual, _ = interpret(device, [x, y.T if transpose else y, np.full((m, n), np.nan, "float32")])
+    np.testing.assert_array_equal(actual[-1], x @ y)
 
 
 def test_subtile_mixed_gemm(arch):
@@ -65,10 +75,6 @@ def test_reject_subtile_geometry(arch):
 @pytest.mark.parametrize("tile,axis", [((32, 32), 0), ((32, 32), 1), ((16, 16), 0), ((16, 16), 1), ((16, 32), 0), ((32, 16), 0)])
 @pytest.mark.parametrize("kind,dtype", [("sum", "float32"), ("max", "bfloat16")])
 def test_reduce_to_vector(arch, tile, axis, kind, dtype):
-    import numpy as np
-
-    from testing.python.tenstorrent._support.reference import interpret
-
     assert lower_capability("reduce", arch=arch, tile_shape=tile, reduction_kind=kind, reduction_axis=axis).device_lower
     program = shared_reduce(tile, axis, kind=kind, dtype=dtype, keepdims=False)
     artifact, adapter = compile_numeric(program, arch)

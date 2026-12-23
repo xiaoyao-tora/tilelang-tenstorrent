@@ -163,3 +163,21 @@ def test_reduce_to_vector(ttnn_module, tt_device, tt_arch, tile, axis):
     source = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
     result = compile_kernel(shared_reduce(tile, axis, dtype="float32", keepdims=False), tt_arch)(source)
     assert torch.equal(from_device(ttnn, result), x.sum(dim=axis))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("size,transpose", [(96, False), (160, True)])
+def test_full_k_output_subblocks(ttnn_module, tt_device, tt_arch, size, transpose):
+    from testing.python.tenstorrent._support.numeric import mixed_gemm_program
+    from testing.python.tenstorrent.hardware.utils import to_device
+
+    # Each 32-wide tile starts at a different phase. Premature BF16 packing
+    # erases the middle product, while a misplaced pack changes its phase.
+    x = torch.zeros((size, size), dtype=torch.bfloat16)
+    y = torch.ones_like(x)
+    x[:, 0], x[:, 32], x[:, 64] = 4096, 1 + torch.arange(size) % 3, -4096
+    y[32, :] = 1 + torch.arange(size) % 3
+    rhs = y.T.contiguous() if transpose else y
+    kernel = compile_kernel(mixed_gemm_program(size, transpose=transpose), tt_arch)
+    result = kernel(to_device(ttnn_module, x, tt_device), to_device(ttnn_module, rhs, tt_device))
+    assert torch.equal(from_device(ttnn_module, result).float(), x.float() @ y.float())
