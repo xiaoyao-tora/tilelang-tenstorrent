@@ -60,6 +60,29 @@ def test_loop_reconfigures_operands_without_restarting(arch, fused):
         assert re.search(r"pack_tile(?:_block|<true>)?\([^,]+, " + re.escape(output) + r",", cpp)
 
 
+@pytest.mark.parametrize("small", [True, False])
+def test_transposed_rhs_tile_addresses(small, tmp_path):
+    from testing.python.tenstorrent._support.streaming_replay import trace_kernel
+    from testing.python.tenstorrent._support.subtile import shared_gemm
+
+    if small:
+        program = shared_gemm((16, 32), (16, 32), (16, 16), transpose=True)
+        depth = 2
+        sections = [(0, 0, 2, 2)]
+    else:
+        program = mixed_gemm_program(160, transpose=True)
+        depth = 5
+        sections = [(row, col, 1, width) for row in range(5) for col, width in ((0, 4), (4, 1))]
+    events = trace_kernel(_compute(program, "wormhole_b0"), tmp_path)
+    assert [args[2:] for op, args in events if op == "matmul"] == [
+        ((row + i) * depth + k, (col + j) * depth + k, i * width + j, 1, 1, 1, depth)
+        for row, col, height, width in sections
+        for k in range(depth)
+        for i in range(height)
+        for j in range(width)
+    ]
+
+
 def test_fence_last_product_before_narrowing_an_earlier_result():
     cpp = _compute(get_workload("norm_qkv_projection.default").build(), "wormhole_b0")
     # Three FP32 results are published before the first BF16 conversion.

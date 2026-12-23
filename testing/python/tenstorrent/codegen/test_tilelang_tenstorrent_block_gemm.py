@@ -55,7 +55,8 @@ def test_rectangular_gemm(arch, k, transpose_rhs, monkeypatch):
     assert plan.transpose_rhs == transpose_rhs
     assert (plan.m, plan.n, plan.k) == (1, 2, k // 32)
     assert artifact.inspect_source().count("ttl.tile_store") == 2
-    assert _compile(artifact, monkeypatch).count("matmul_block(") == 1
+    strided = arch == "wormhole_b0" and transpose_rhs and k > 32
+    assert _compile(artifact, monkeypatch).count("matmul_block(") == (2 if strided else 1)
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])

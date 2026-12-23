@@ -11,7 +11,7 @@ from importlib import metadata as package_metadata
 from pathlib import Path
 
 from .contracts import PrecisionPolicy, destination_width_enabled, validate_matmul_precision
-from .ttkernel_passes import lower_repack_layouts, normalize_matmul_startup, run_wormhole_passes
+from .ttkernel_passes import lower_repack_layouts, lower_strided_rhs_blocks, normalize_matmul_startup, run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
 from .ttl_codegen.dst import DstGemm
@@ -216,9 +216,12 @@ def _compile_prebuilt_module(
     if target_arch == "wormhole_b0":
         run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles)
 
-    if dst_gemm is not None:
+    if dst_gemm is not None or target_arch == "wormhole_b0":
         run("lower-affine")
-        verify_dst_gemm(ttl_api, module, bound_gemm)
+        if dst_gemm is not None:
+            verify_dst_gemm(ttl_api, module, bound_gemm)
+        if target_arch == "wormhole_b0":
+            lower_strided_rhs_blocks(module, bindings)
         run(emit)
     else:
         run(f"lower-affine,{emit}")

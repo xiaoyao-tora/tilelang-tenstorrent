@@ -201,6 +201,44 @@ def _verify_full_fp32_matmul(module, bindings, expected_k_tiles):
         raise NotImplementedError(f"TT-Lang could not keep all {expected_k_tiles} K tiles in one FP32 DST matmul")
 
 
+def lower_strided_rhs_blocks(module, bindings):
+    """Expand noncontiguous transposed RHS panels after logical DST verification.
+
+    Metal transposes the contents of B tiles, but matmul_block still reads
+    consecutive tiles along N. B[N,K] needs stride K. Preserve the existing
+    K loop and the row-major DST layout, including subblock base offsets.
+    """
+    ir, arith = bindings.ir, bindings.arith
+    blocks = []
+
+    def visit(op):
+        if op.name in ("ttkernel.mm_block_init", "ttkernel.mm_block_init_short", "ttkernel.matmul_block"):
+            transpose, cols, rows, depth = (ir.IntegerAttr(v.owner.attributes["value"]).value for v in op.operands[-4:])
+            if transpose and cols > 1 and depth > 1:
+                blocks.append((op, rows, cols, depth))
+        return ir.WalkResult.ADVANCE
+
+    module.operation.walk(visit)
+
+    def offset(base, distance):
+        return arith.addi(base, arith.ConstantOp(base.type, distance).result) if distance else base
+
+    for op, rows, cols, depth in blocks:
+        with ir.InsertionPoint(op), op.location:
+            one = arith.ConstantOp(op.operands[-2].type, 1).result
+            op.operands[len(op.operands) - 3] = one
+            op.operands[len(op.operands) - 2] = one
+            if op.name == "ttkernel.matmul_block":
+                a, b, left, right, dst, *dims = op.operands
+                for row in range(rows):
+                    for col in range(cols):
+                        lhs = offset(left, row * depth)
+                        rhs = offset(right, col * depth)
+                        slot = offset(dst, row * cols + col)
+                        bindings.ttkernel.matmul_block(a, b, lhs, rhs, slot, *dims)
+                op.erase()
+
+
 def _compute_calls(function, ir):
     calls = []
 

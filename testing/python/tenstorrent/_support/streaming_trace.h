@@ -50,6 +50,9 @@ void pack_tile(unsigned slot, unsigned cb, unsigned offset) {
   static_assert(absolute);
   trace("pack", slot, cb, offset);
 }
+void pack_tile_block(unsigned slot, unsigned cb, unsigned count) {
+  trace("pack_block", slot, cb, count);
+}
 
 void pack_reconfig_data_format(unsigned) {}
 void init_sfpu(unsigned, unsigned) {}
