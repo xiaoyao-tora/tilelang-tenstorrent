@@ -290,9 +290,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             view = self._tensor_slice(tensor_id, dfb_id, starts, extents)
             actual_extents = list(map(int, extents))
             handle_type = self._transfer_handle_type("read" if read else "write")
-            handle = (
-                ttl.copy(handle_type, view, self.cbs[dfb_id]) if read else ttl.copy(handle_type, self.cbs[dfb_id], view)
-            )
+            handle = ttl.copy(handle_type, view, self.cbs[dfb_id]) if read else ttl.copy(handle_type, self.cbs[dfb_id], view)
             self.pending_copies[dfb_id] = (handle, actual_extents if read else None)
             return
         if name == "tl.tt.dfb_copy_wait":

@@ -100,10 +100,12 @@ def test_long_loop_digits(arch, start, extent, fills, monkeypatch):
     digits = 1 if extent <= 32 else ((extent - 1).bit_length() + 2) // 3
     assert source.count("for (") == 1
     assert source.count("fill_tile(") == fills
+    # Two additions in the user expression plus one per extra digit.
+    assert source.count("add_tiles(") + source.count("add_binary_tile(") == 2 + digits - 1
     assert source.count(".wait_front(") == source.count(".pop_front(") == 3 + digits
 
 
-@pytest.mark.parametrize("start,extent,reason", [(2**24, 2, "exact integer range"), (-2**24 - 1, 33, "exact integer range")])
+@pytest.mark.parametrize("start,extent,reason", [(2**24, 2, "exact integer range"), (-(2**24) - 1, 33, "exact integer range")])
 def test_loop_scalar_bounds_report_source(start, extent, reason):
     program = make_pipeline(stages=3, extent=extent, start=start)
     with pytest.raises(NotImplementedError, match=f"loop variable 'k'.*{reason}") as exc:

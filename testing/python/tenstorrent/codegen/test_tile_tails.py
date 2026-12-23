@@ -72,6 +72,9 @@ def test_elementwise_tail(arch, shape):
 def test_reduction_tail(arch, dtype, kind, axis, tmp_path):
     shape = (33, 45)
     keepdims = kind == "max"
+    assert lower_capability(
+        "reduce", arch=arch, input_dtype=dtype, shape_class="static_tail", reduction_kind=kind, reduction_axis=axis, keepdims=keepdims
+    ).device_lower
     program = tail_reduce(shape, dtype, kind, axis, keepdims)
     artifact, adapter = compile_numeric(program, arch)
     assert str(artifact).count("ttl.raw_element_write") == 1
@@ -85,6 +88,7 @@ def test_reduction_tail(arch, dtype, kind, axis, tmp_path):
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
 @pytest.mark.parametrize("m,n,k,transpose", [(33, 32, 32, False), (32, 45, 32, False), (32, 32, 37, False), (33, 45, 37, True)])
 def test_gemm_tail(arch, m, n, k, transpose, tmp_path):
+    assert lower_capability("gemm", arch=arch, input_dtype="bfloat16", shape_class="static_tail", transpose_b=transpose).device_lower
     program = tail_gemm(m, n, k, "bfloat16", transpose)
     artifact, adapter = compile_numeric(program, arch)
     assert str(artifact).count("ttl.raw_element_write") == (2 if k % 32 else 0)
