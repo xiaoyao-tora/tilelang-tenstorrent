@@ -67,7 +67,10 @@ def test_loop_scalar_in_tile_expression(arch, start, policy, monkeypatch):
     # for the temporary remain outside the selection in the compiled kernel.
     assert source.count("for (") == 1
     assert source.count("fill_tile(") == 5
-    assert source.count("add_tiles(") == source.count("add_binary_tile(") == 1
+    # Wormhole SrcA/SrcB truncate FP32 inputs before the first add.
+    fpu_adds = 0 if arch == "wormhole_b0" else 1
+    assert source.count("add_tiles(") == fpu_adds
+    assert source.count("add_binary_tile(") == 2 - fpu_adds
     assert source.count(".wait_front(") == source.count(".pop_front(") == 4
 
 

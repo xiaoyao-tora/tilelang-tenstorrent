@@ -152,10 +152,15 @@ def _compile_prebuilt_module(
     l1_gemm = isinstance(dst_gemm, DstGemm) and dst_gemm.use_l1
     if l1_gemm and (not compiler_options.maximize_dst or not compiler_options.use_block_matmul or compiler_options.subblock_sync):
         raise ValueError("Packer L1 GEMM requires maximize_dst, use_block_matmul and no subblock_sync")
+    # Wormhole's binary FPU reads through SrcA/SrcB. Even with FP32 DST
+    # those inputs lose low mantissa bits (e.g. 512.375 becomes 512).
+    # Let TT-Lang plan register allocation and unpack-to-DST for the SFPU
+    # before it decides which compute expressions can be fused.
+    full_width_binary = target_arch == "wormhole_b0" and any(p.destination_width == "bits32_required" for p in precision_policy)
     options = {
         "lower-to-emitc": False,
         "maximize-dst": compiler_options.maximize_dst,
-        "enable-fpu-binary-ops": compiler_options.enable_fpu_binary_ops,
+        "enable-fpu-binary-ops": compiler_options.enable_fpu_binary_ops and not full_width_binary,
         "use-block-matmul": compiler_options.use_block_matmul,
         "subblock-sync": compiler_options.subblock_sync,
         "combine-pack-tiles": compiler_options.combine_pack_tiles,
