@@ -50,7 +50,12 @@ Bank-distribution attributes on a Core-local DFB candidate or fragment raise
 
 Inference builds a new metadata table and publishes it only after every entry
 succeeds. Failure leaves the input module unchanged. The pass preserves the
-body and Buffer identities. Formation carries only Tensor bank distribution
+body and Buffer identities. Earlier, `NormalizeTenstorrentRegions` can replace
+a Buffer when it resolves a stride alias. The allocation, communication
+operands, metadata table and topology must all reference the replacement,
+even when both endpoints already cover their full buffers.
+
+Formation carries only Tensor bank distribution
 into `TensorDescriptor`; local stream and compute-value descriptors retain
 their own geometry and ownership contracts.
 

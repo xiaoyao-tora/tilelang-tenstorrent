@@ -226,7 +226,8 @@ def test_core_coordinate_dividend(nx, ny):
 
 @pytest.mark.parametrize("start,col_offset,row_offset", [(-2, 0, 0), (-1, 32, 0), (0, 16, 0), (0, 0, 16), (1, 0, 32)])
 @pytest.mark.parametrize("accumulation,dtype", [("default", "bfloat16"), ("dst", "bfloat16"), ("dst", "float32")])
-def test_serial_gemm_page_indices(start, col_offset, row_offset, accumulation, dtype):
+@pytest.mark.parametrize("bind_start", [False, True])
+def test_serial_gemm_page_indices(start, col_offset, row_offset, accumulation, dtype, bind_start):
     pytest.importorskip("ttl")
 
     @T.prim_func
@@ -237,9 +238,10 @@ def test_serial_gemm_page_indices(start, col_offset, row_offset, accumulation, d
             rhs = T.alloc_shared((32, 32), "bfloat16")
             acc = T.alloc_fragment((32, 32), dtype)
             T.clear(acc)
-            for k in T.serial(start, start + 2):
-                col = (k - start) * 32 + col_offset
-                row = (k - start) * 32 + row_offset
+            lo = T.bind(T.int32(start)) if bind_start else start
+            for k in T.serial(lo, lo + 2):
+                col = (k - lo) * 32 + col_offset
+                row = (k - lo) * 32 + row_offset
                 T.copy(a[:, col : col + 32], lhs)
                 T.copy(b[row : row + 32, :], rhs)
                 T.gemm(lhs, rhs, acc, clear_accum=False)

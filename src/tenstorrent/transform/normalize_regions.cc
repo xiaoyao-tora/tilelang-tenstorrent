@@ -294,28 +294,28 @@ public:
   }
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
-    const auto *call_node = op->value.as<CallNode>();
+    // Keep rewritten buffers and scalar aliases even when the region bounds
+    // are already canonical.
+    Evaluate evaluate = Downcast<Evaluate>(StmtExprMutator::VisitStmt_(op));
+    const auto *call_node = evaluate->value.as<CallNode>();
     if (call_node == nullptr) {
-      return StmtExprMutator::VisitStmt_(op);
+      return evaluate;
     }
-    Call call = Downcast<Call>(VisitExpr(ffi::GetRef<Call>(call_node)));
+    Call call = ffi::GetRef<Call>(call_node);
     if (call->op.same_as(Copy::Get())) {
-      return NormalizeCopy(ffi::GetRef<Evaluate>(op), call);
+      return NormalizeCopy(evaluate, call);
     }
     if (call->op.same_as(tenstorrent::transfer()) ||
         call->op.same_as(tenstorrent::all_gather()) ||
         call->op.same_as(tenstorrent::all_reduce())) {
-      return NormalizeCommunication(ffi::GetRef<Evaluate>(op), call);
+      return NormalizeCommunication(evaluate, call);
     }
     if (call->op.same_as(tenstorrent::pipe_send())) {
       ValidatePipeRegion(call, 0, kAccessRead, "Pipe source");
-      return ffi::GetRef<Stmt>(op);
-    }
-    if (call->op.same_as(tenstorrent::pipe_recv())) {
+    } else if (call->op.same_as(tenstorrent::pipe_recv())) {
       ValidatePipeRegion(call, 1, kAccessWrite, "Pipe destination");
-      return ffi::GetRef<Stmt>(op);
     }
-    return StmtExprMutator::VisitStmt_(op);
+    return evaluate;
   }
 
   // Attribute references outlive lexical traversal. Keep the same rewritten

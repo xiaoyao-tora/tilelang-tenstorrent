@@ -108,6 +108,14 @@ and returns an in-memory `TenstorrentTTLModuleNode` that owns the MLIR context
 and Module. `inspect_source()` is a debug view; normal compilation does not
 serialize and parse the Module.
 
+For a shared GEMM with `clear_accum=False`, TT-Lang folds the addition of
+the previous output into a preload of the matmul destination registers.
+When C uses `bfp_bf8` or `bfp_bf4` storage, the emitter first unpacks C
+into a private circular buffer holding one logical BF16 block. This keeps
+the in-place type conversion separate from the preload so that the copy
+and the matmul use the same DST slots. A 32×32 block needs 2 KiB of BF16
+payload. Overwrites and ordinary BF16 updates skip this temporary.
+
 With `tt.gemm_accumulation="dst"`, program formation retains the selected
 strategy on the Device module. The strategy contributes to the serialized
 Device contract and program hash. Each core must execute an unconditional

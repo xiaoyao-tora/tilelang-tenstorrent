@@ -1,5 +1,5 @@
 # Tenstorrent target and frontend intrinsic registrations are hardware-independent.
-file(GLOB TILE_LANG_TENSTORRENT_SRCS
+file(GLOB TILE_LANG_TENSTORRENT_SRCS CONFIGURE_DEPENDS
   src/tenstorrent/ir/*.cc
   src/tenstorrent/op/*.cc
   src/tenstorrent/transform/*.cc

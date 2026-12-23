@@ -257,6 +257,41 @@ def test_bfp_collective_public_jit(arch, storage_format, gather, offline_jit):
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("storage_format", ["bfp_bf8", "bfp_bf4"])
+def test_bfp_shared_gemm_accumulation(arch, storage_format, offline_jit):
+    metadata = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2, "tt.storage_format": storage_format}
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), "bfloat16"), B: T.Tensor((32, 32), "bfloat16"), C: T.Tensor((32, 32), "bfloat16")):
+        T.annotate_storage_format({C: storage_format})
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((32, 32), "bfloat16")
+            b = T.alloc_shared((32, 32), "bfloat16")
+            c = T.alloc_shared((32, 32), "bfloat16", annotations=metadata)
+            T.copy(A, a)
+            T.copy(B, b)
+            T.fill(c, 1)
+            T.gemm(a, b, c, clear_accum=False)
+            T.copy(c, C)
+
+    adapter = offline_jit(main, arch).adapter
+    output = adapter.tensor_abi[-1]
+    assert (output.dtype, output.storage_format) == ("bfloat16", storage_format)
+    # TT-Lang folds the addition into matmul. Its preload must initialize
+    # the same DST slot that matmul_block updates, even after unpacking C.
+    artifact = adapter.device_artifact
+    with artifact.context:
+        compute = next(f for f in artifact.body.operations if f.sym_name.value == "main_trisc")
+        calls = [
+            (op.attributes["callee"].value, op) for op in compute.body.blocks[0].operations if op.operation.name == "emitc.call_opaque"
+        ]
+        (index,) = [i for i, (name, _) in enumerate(calls) if name == "matmul_block"]
+        begin = max(i for i, (name, _) in enumerate(calls[:index]) if name == "tile_regs_acquire")
+        (preload,) = [op for name, op in calls[begin:index] if name == "copy_tile"]
+        assert preload.operands[2] == calls[index][1].operands[4]
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
 def test_shared_widening_publishes_before_each_local_wait(arch, offline_jit):
     metadata = {"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2}
 
@@ -302,6 +337,15 @@ def test_broadcast_promotion_requires_a_direct_cast(direct, offline_jit):
     else:
         with pytest.raises(NotImplementedError, match="cannot lower BF16 broadcast .*32-bit destination registers"):
             offline_jit(main, "wormhole_b0")
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("axis,width", [(0, 128), (1, 128), (1, 32)])
+def test_shared_reduction_broadcast_reuses_fp32_input(arch, axis, width, offline_jit):
+    from testing.python.tenstorrent.semantics.test_tilelang_tenstorrent_attention_regions import shared_reduction_program
+
+    program = shared_reduction_program(axis, width)
+    _check_compute_buffers(offline_jit(program, arch).adapter.compiled_kernel)
 
 
 @pytest.mark.parametrize("sfpu", [False, True])

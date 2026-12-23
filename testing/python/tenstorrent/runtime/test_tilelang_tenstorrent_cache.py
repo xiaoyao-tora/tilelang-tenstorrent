@@ -48,12 +48,12 @@ def test_program_hash_covers_contract_and_options(monkeypatch):
             assert key() != original
 
 
-def test_codegen_build_includes_pipeline(monkeypatch):
+@pytest.mark.parametrize("source", ["pipeline.py", "layout.py"])
+def test_codegen_build_includes_emitter(monkeypatch, source):
     original = artifact._codegen_build_digest()
     read = Path.read_bytes
-    monkeypatch.setattr(
-        Path, "read_bytes", lambda path: read(path) + (b"# changed" if path.parts[-2:] == ("ttl_codegen", "pipeline.py") else b"")
-    )
+    emitter = Path(artifact.__file__).resolve().with_name(source)
+    monkeypatch.setattr(Path, "read_bytes", lambda path: read(path) + (b"# changed" if path == emitter else b""))
     assert artifact._codegen_build_digest() != original
 
 

@@ -251,6 +251,15 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.bindings.ttl.cb_push(self.cbs[dfb_id])
         self.assembled.pop(dfb_id, None)
 
+    def materialize_block(self, value):
+        """Separate two computations with a private, single-block CB."""
+        ttl = self.bindings.ttl
+        cb = self.bind_private_cb(value.type, block_count=1)
+        ttl.store(value, ttl.cb_reserve(value.type, cb))
+        ttl.cb_push(cb)
+        # TTLInsertCBSync inserts the pop after the final attached use.
+        return ttl.attach_cb(value.type, ttl.cb_wait(value.type, cb), cb)
+
     def publish_assembled(self, dfb_id: int) -> None:
         if dfb_id in self.assembled:
             self.store_and_publish(dfb_id, self.assembled[dfb_id])
@@ -412,15 +421,19 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         elif kind == "gemm" and len(call.args) in (3, 4):
             if bool(int(call.annotations.get("tt.transpose_a", 0))):
                 raise NotImplementedError("TTL matmul does not support transpose_a")
+            previous = self.value_for_dfb_operand(call.args[3]) if len(call.args) == 4 else None
+            if previous is not None and previous.owner.name == "ttl.typecast":
+                # TT-Lang folds add into an in-place matmul preload. Fusing
+                # the BFP unpack too can load C into a different DST slot.
+                previous = self.materialize_block(previous)
             value = self._matmul_value(
                 self.type_converter.logical_block_type(self.groups[output]),
                 self.value_for_dfb_operand(call.args[1]),
                 self.value_for_dfb_operand(call.args[2]),
                 transpose_rhs=bool(int(call.annotations.get("tt.transpose_b", 0))),
             )
-            # A shared update carries the previous C as a separate read operand.
-            if len(call.args) == 4:
-                value = self.bindings.ttl.add(self.value_for_dfb_operand(call.args[3]), value)
+            if previous is not None:
+                value = self.bindings.ttl.add(previous, value)
         elif kind == "reduce" and len(call.args) == 2:
             reduction = self._annotation_string(call, "tt.reduce_kind")
             if int(call.annotations.get("tt.nan_propagate", 0)):

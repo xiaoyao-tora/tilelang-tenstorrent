@@ -14,7 +14,7 @@ def _uses_default_unpack(use):
 def separate_fp32_consumers(emitter, function):
     """Inspect the completed SSA graph, including loop state and nested regions."""
     bindings = emitter.bindings
-    ir, ttl = bindings.ir, bindings.ttl
+    ir = bindings.ir
     fp32 = bindings.ttcore.DataType.Float32
     bf16 = bindings.ttcore.DataType.BFloat16
     narrow = (bf16, bindings.ttcore.DataType.BFP_BFloat8, bindings.ttcore.DataType.BFP_BFloat4)
@@ -48,12 +48,7 @@ def separate_fp32_consumers(emitter, function):
     def materialize(value, uses):
         # Insert at the definition so the same block dominates every consumer.
         with ir.InsertionPoint.after(value.owner), value.location:
-            cb = emitter.bind_private_cb(value.type, block_count=1)
-            reserved = ttl.cb_reserve(value.type, cb)
-            ttl.store(value, reserved)
-            ttl.cb_push(cb)
-            # TTLInsertCBSync inserts the pop after the final attached use.
-            block = ttl.attach_cb(value.type, ttl.cb_wait(value.type, cb), cb)
+            block = emitter.materialize_block(value)
         for use in uses:
             use.owner.operands[use.operand_number] = block
         return block
