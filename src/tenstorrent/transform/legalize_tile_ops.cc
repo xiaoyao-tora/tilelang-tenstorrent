@@ -1032,6 +1032,20 @@ private:
       return StmtExprMutator::VisitStmt_(op);
     Call call = ffi::GetRef<Call>(node);
     Span span = call->span.defined() ? call->span : op->span;
+    if (call->op.same_as(tenstorrent::transfer()) ||
+        call->op.same_as(tenstorrent::all_gather()) ||
+        call->op.same_as(tenstorrent::all_reduce())) {
+      auto src = NormalizeToAccessRegion(call->args[0], kAccessRead).region;
+      auto dst = NormalizeToAccessRegion(call->args[1], kAccessWrite).region;
+      const auto &tile = Tile(src->buffer);
+      Require(ffi::StructuralEqual()(tile, Tile(dst->buffer)),
+              "communication requires matching physical tile shapes");
+      Require(SupportsElementwiseTile(tile),
+              "communication requires a compute-capable physical tile");
+      ValidateRegion(src, "communication source", false, true, tile);
+      ValidateRegion(dst, "communication destination", false, true, tile);
+      return ffi::GetRef<Stmt>(op);
+    }
     if (call->op.same_as(Fill::Get())) {
       Fill fill = Downcast<Fill>(ParseOperator(call));
       if (fill->dst.scope() == "local.fragment") {

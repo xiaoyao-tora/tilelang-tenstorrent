@@ -197,7 +197,7 @@ def lower_capability(
                 return reject("Subtile reduction requires supported axis and sum/max")
             if not keepdims and reduction_axis == 1 and tile[0] != tile[1]:
                 return reject("Rectangular row reductions require keepdims")
-        elif operation not in ("copy", "elementwise", "fill", "typecast"):
+        elif operation not in communication and operation not in ("copy", "elementwise", "fill", "typecast"):
             return reject("This operation requires 32x32 physical tiles")
         if tile[0] < 16 and tile[1] == 16 and (operation != "copy" or input_dtype != output_dtype):
             return reject("Short 16-wide tiles support only pure data movement")

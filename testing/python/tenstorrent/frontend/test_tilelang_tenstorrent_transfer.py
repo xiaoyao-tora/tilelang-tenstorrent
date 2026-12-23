@@ -118,7 +118,7 @@ def test_call_sites_and_loop_occurrences_are_preserved():
         ({"dst_cores": T.comm.CoreRange((1, 0), (3, 1))}, ValueError, "outside T.Kernel grid"),
         ({"dst_cores": (0, 0)}, ValueError, "point destination"),
         ({"shape": (32,)}, ValueError, "rank-2"),
-        ({"shape": (48, 32)}, ValueError, "static payload extents"),
+        ({"shape": (48, 31)}, ValueError, "static payload extents"),
         ({"dst_shape": (32, 32)}, ValueError, "shape/dtype mismatch"),
         ({"dst_dtype": "bfloat16"}, ValueError, "shape/dtype mismatch"),
         ({"grid": (2,)}, ValueError, "2-D"),

@@ -5647,14 +5647,20 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                     "Pipe record operation references missing transport");
               Check(dfb_table.count(id(call, 2)),
                     "Pipe record operation references missing DFB");
-              Check(dfb_table.at(id(call, 2))->storage_format ==
-                        dfb_table.at(transport->second->payload_dfb_id)
-                            ->storage_format,
+              const auto &endpoint = dfb_table.at(id(call, 2));
+              const auto &payload =
+                  dfb_table.at(transport->second->payload_dfb_id);
+              Check(endpoint->storage_format == payload->storage_format,
                     "Pipe record payload storage_format mismatch");
               if (!record_wait && transport->second->kind == "all_reduce")
-                VerifyAllReducePayload(
-                    dfb_table.at(id(call, 2)),
-                    dfb_table.at(transport->second->payload_dfb_id));
+                VerifyAllReducePayload(endpoint, payload);
+              Check(SupportsElementwiseTile(endpoint->tile_shape) &&
+                        ffi::StructuralEqual()(endpoint->tile_shape,
+                                               payload->tile_shape) &&
+                        ffi::StructuralEqual()(endpoint->block_shape_in_tiles,
+                                               payload->block_shape_in_tiles) &&
+                        endpoint->element_dtype == payload->element_dtype,
+                    "Pipe record payload dtype or physical geometry mismatch");
               CoreCoord source = transport->second->src_coord;
               if (record_send) {
                 Check(source->x == x && source->y == y,

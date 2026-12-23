@@ -248,7 +248,9 @@ For independent layouts, use `T.annotate_tile_shape({A: (8, 32), C: (8, 32)})`.
 Unlisted Tensor parameters and shared buffers then default to 32×32. Give
 matching shared allocations `annotations={"tt.tile_shape": (8, 32)}`.
 Each transfer must preserve physical tile shape. Elementwise operands
-and their output must agree. Use a uniform 32×32 layout for communication.
+and their output must agree. Point transfers, broadcasts and collectives
+require matching physical tiles at both endpoints. The payload must span
+whole tiles. Gather and reduction temporaries inherit the source tile grid.
 
 The physical shape determines the Tensor grid, DFB block size, page offsets
 and TTNN ABI. For example, a 32×64 BF16 buffer with 16×32 tiles has two
@@ -265,7 +267,8 @@ two pages. Leading batch axes of higher-rank Tensors have tile extent 1.
 | Shared BF16 and FP32 transpose | 16×16 or 32×32 |
 | Shared GEMM | H×32 by 32×32 for all supported H, plus the combinations below |
 | Shared keepdims sum/max | Both axes for 16×16, 16×32, 32×16 and 32×32. Axis 1 for 8×32 |
-| BFP arithmetic, fragments, accumulator GEMM and communication | 32×32 |
+| BF16/FP32 inter-core communication | Same physical shapes as shared elementwise operations |
+| BFP arithmetic, fragments and accumulator GEMM | 32×32 |
 
 A shared GEMM also supports 16×32 by 32×16, 32×32 by 32×16 and
 32×16 by 16×32. With `transpose_B=True`, use H×32 by 32×32 or

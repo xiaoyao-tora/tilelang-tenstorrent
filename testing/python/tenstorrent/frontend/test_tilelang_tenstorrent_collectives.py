@@ -170,7 +170,7 @@ def test_all_reduce_rejects_invalid_op(op, error):
         ({"grid": (4,)}, ValueError, "2-D"),
         ({"grid": (tirx.Var("n", "int32"), 2)}, ValueError, "positive compile-time integer.*grid"),
         ({"shape": (32,)}, ValueError, "rank-2"),
-        ({"shape": (48, 64)}, ValueError, "positive static payload extents"),
+        ({"shape": (48, 63)}, ValueError, "positive static payload extents"),
         ({"shape": (tirx.Var("m", "int32"), 64)}, ValueError, "positive static payload extents"),
         ({"dtype": "float16"}, ValueError, "only bfloat16 and float32"),
         ({"dtype": "int32"}, ValueError, "only bfloat16 and float32"),

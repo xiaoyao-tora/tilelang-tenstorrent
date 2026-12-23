@@ -238,10 +238,6 @@ public:
             "legacy Pipe/PipeRef operations are not active Lower inputs; use "
             "the high-level T.comm communication operations");
       }
-      if ((per_buffer_ || !IsDefaultTile(tile_)) &&
-          (name == "tl.tt.transfer" || name == "tl.tt.all_gather" ||
-           name == "tl.tt.all_reduce"))
-        ThrowUnsupported("inter-core communication requires 32x32 tiles");
       if (name == "tl.tt.transfer") {
         ValidateCommunicationCall(ffi::GetRef<Call>(op), name, 10);
         const auto *contract = op->args[8].as<StringImmNode>();
