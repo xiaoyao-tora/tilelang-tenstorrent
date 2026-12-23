@@ -83,6 +83,17 @@ def test_transposed_rhs_tile_addresses(small, tmp_path):
     ]
 
 
+def test_reuse_bf16_product_across_reduction_and_broadcast():
+    cpp = _compute(get_workload("flash_attention.multicore").build(), "wormhole_b0")
+    # One QK and one PV product per iteration. Consume the stored scaled
+    # scores again after reducing them, without recomputing QK in the
+    # section that subtracts the broadcast row maximum.
+    assert cpp.count("matmul_block(") == 2
+    before, after = cpp.split("reduce_tile<PoolType::MAX", 1)
+    assert before.count("matmul_block(") == 1
+    assert after.rindex("sub_binary_tile(") < after.index("matmul_block(")
+
+
 def test_fence_last_product_before_narrowing_an_earlier_result():
     cpp = _compute(get_workload("norm_qkv_projection.default").build(), "wormhole_b0")
     # Three FP32 results are published before the first BF16 conversion.

@@ -1,4 +1,4 @@
-"""Separate incompatible FP32 block uses before TT-Lang forms fused computations."""
+"""Separate incompatible block uses before TT-Lang forms fused computations."""
 
 from collections import defaultdict
 
@@ -11,7 +11,7 @@ def _uses_default_unpack(use):
     return use.owner.name in ("ttl.reduce", "ttl.block.broadcast", "ttl.transpose")
 
 
-def separate_fp32_consumers(emitter, function):
+def separate_compute_consumers(emitter, function):
     """Inspect the completed SSA graph, including loop state and nested regions."""
     bindings = emitter.bindings
     ir = bindings.ir
@@ -20,6 +20,8 @@ def separate_fp32_consumers(emitter, function):
     narrow = (bf16, bindings.ttcore.DataType.BFP_BFloat8, bindings.ttcore.DataType.BFP_BFloat4)
     sources = defaultdict(list)
     boundaries = {}  # Stable insertion order determines private CB numbering.
+    shared = {}
+    wormhole = str(emitter.device_mod.attrs["tt.target_arch"]) == "wormhole_b0"
     has_fp32_blocks = False
 
     def dtype(value):
@@ -32,6 +34,11 @@ def separate_fp32_consumers(emitter, function):
             has_fp32_blocks = True
             if op.name == "ttl.attach_cb":
                 sources[op.operands[1]].append(op.result)
+        elif wormhole and op.name == "ttl.store":
+            value = op.operands[0]
+            if dtype(value) == bf16 and getattr(value.owner, "name", None) not in (None, "ttl.attach_cb", "ttl.fill"):
+                if any(use.owner.name not in ("ttl.reduce", "ttl.store") for use in value.uses):
+                    shared[value] = None
         elif op.name == "ttl.typecast":
             source = op.operands[0]
             if dtype(source) in narrow and dtype(op.result) == fp32:
@@ -41,9 +48,6 @@ def separate_fp32_consumers(emitter, function):
         return ir.WalkResult.ADVANCE
 
     function.operation.walk(visit)
-    if not has_fp32_blocks:
-        # BF16 inputs and outputs can keep FP32 arithmetic in registers.
-        return
 
     def materialize(value, uses):
         # Insert at the definition so the same block dominates every consumer.
@@ -52,6 +56,17 @@ def separate_fp32_consumers(emitter, function):
         for use in uses:
             use.owner.operands[use.operand_number] = block
         return block
+
+    # A BF16 expression can feed both a store (e.g. to a reduction input)
+    # and a later elementwise op. Replaying the producer after the store
+    # can fuse a second matmul with a broadcast in the same DST section.
+    # On Wormhole this can return zeros for nonzero differences.
+    for value in shared:
+        materialize(value, list(value.uses))
+
+    if not has_fp32_blocks:
+        # BF16 inputs and outputs can keep FP32 arithmetic in registers.
+        return
 
     # Mixed ttl.compute arguments must feed tile_typecast directly. Keep
     # full-width arithmetic on the FP32 side of each conversion. A single

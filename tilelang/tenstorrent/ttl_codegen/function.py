@@ -12,7 +12,7 @@ from .block_gemm import BlockGemms, emit_block_gemm
 from .dst import DstGemm, emit_dst_gemm
 from .expression import ExpressionEmitter
 from .layout import plan_tensor_slice
-from .precision import separate_fp32_consumers
+from .precision import separate_compute_consumers
 from .records import RecordResolutionError, build_pipenet_bindings, resolve_row_broadcast_sources
 from .repack import emit_repack
 from .resources import (
@@ -122,7 +122,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
                 self.publish_assembled(group_id)
             self.bindings.func.ReturnOp([])
         if slot == "trisc":
-            separate_fp32_consumers(self, operation)
+            separate_compute_consumers(self, operation)
         return operation
 
     def _cast_to_fp32(self, value):
