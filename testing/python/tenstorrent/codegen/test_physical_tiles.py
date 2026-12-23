@@ -12,6 +12,24 @@ from tilelang.tenstorrent.capabilities import lower_capability
 pytestmark = pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
 
 
+@pytest.mark.parametrize("start", [0, 32])
+def test_vector_copy_uses_one_page_index(arch, start):
+    @T.prim_func
+    def main(A: T.Tensor((64 + start,), "bfloat16"), C: T.Tensor((64,), "bfloat16")):
+        with T.Kernel(1, 1, threads=1):
+            a = T.alloc_shared((64,), "bfloat16")
+            T.copy(A[start : start + 64], a)
+            T.copy(a, C)
+
+    artifact, adapter = compile_numeric(main, arch)
+    assert [arg.shape for arg in adapter.tensor_abi] == [(64 + start,), (64,)]
+    with artifact.context:
+        reader = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
+        views = [op for op in reader.body.blocks[0].operations if op.operation.name == "ttl.tensor_slice"]
+        assert all(len(view.operands) == 2 for view in views)
+        assert [int(view.operands[1].owner.attributes["value"]) for view in views] == [start // 32, 0]
+
+
 @pytest.mark.parametrize("tile", [(16, 32), (32, 16), (16, 16), (8, 32), (4, 32), (2, 32), (1, 32)])
 def test_elementwise(arch, tile):
     assert lower_capability("elementwise", arch=arch, tile_shape=tile).device_lower

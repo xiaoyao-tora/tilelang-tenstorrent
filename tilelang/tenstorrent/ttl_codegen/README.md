@@ -232,6 +232,10 @@ The physical shape determines the Tensor grid, DFB block size, page offsets
 and TTNN ABI. For example, a 32×64 BF16 buffer with 16×32 tiles has two
 rows and two columns of tiles, each of 1024 bytes.
 
+With the default 32×32 tile, a rank-one copy has an implicit row and one
+page index along the width. A slice `A[32:96]` starts at page 1 and spans
+two pages. Leading batch axes of higher-rank Tensors have tile extent 1.
+
 | Use | Physical dimensions |
 | --- | --- |
 | Dense rank-2 Tensor transfers through shared storage | Heights 1, 2, 4, 8, 16 or 32 and widths 16 or 32 |
