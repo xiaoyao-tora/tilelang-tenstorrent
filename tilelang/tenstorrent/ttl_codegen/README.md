@@ -23,6 +23,10 @@ counts from zero and restores the original index inside the loop. This keeps
 the generated unsigned loop counter in range. The scalar analyzer uses the
 original loop bounds to prove tile alignment before converting each Tensor
 slice offset to a page index. An unproven offset stops TTL generation.
+Integer index comparisons use the low 32 bits and the operand signedness.
+For example, `uint32(k - 1) < 2` selects the false arm when `k = 0`.
+For 64-bit operands the emitter requires a proof that the comparison fits
+the corresponding signed or unsigned 32-bit device range.
 
 Device pipeline loops retain `tt.pipeline_stages` and
 `tt.pipeline_wait_policy`. For N iterations and S stages, the delayed

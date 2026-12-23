@@ -91,6 +91,44 @@ class ScalarEmitter:
     def index_constant(self, value: int):
         return self.bindings.arith.ConstantOp(self.bindings.ir.IndexType.get(self.context), int(value)).result
 
+    def _compare(self, expression):
+        arith = self.bindings.arith
+        dtype = str(expression.a.dtype)
+        unsigned = dtype.startswith("uint")
+        pred = arith.CmpIPredicate
+        predicate = {
+            tirx.EQ: pred.eq,
+            tirx.NE: pred.ne,
+            tirx.LT: pred.ult if unsigned else pred.slt,
+            tirx.LE: pred.ule if unsigned else pred.sle,
+            tirx.GT: pred.ugt if unsigned else pred.sgt,
+            tirx.GE: pred.uge if unsigned else pred.sge,
+        }[type(expression)]
+        if dtype in ("int64", "uint64"):
+            # Index arithmetic runs on a 32-bit device. Check cast inputs too:
+            # the analyzer can clip a negative lower bound at an unsigned cast.
+            def require_fit(value, is_unsigned):
+                lo, hi = (0, 1 << 32) if is_unsigned else (-(1 << 31), 1 << 31)
+                bound = self._index_bounds(value)
+                if bound.min_value < lo or bound.max_value >= hi:
+                    raise NotImplementedError(f"cannot prove {dtype} comparison fits the 32-bit device index")
+
+            def check_cast(node):
+                if isinstance(node, tirx.Cast):
+                    require_fit(node.value, str(node.dtype).startswith("uint"))
+
+            for operand in (expression.a, expression.b):
+                tirx.stmt_functor.post_order_visit(operand, check_cast)
+                require_fit(operand, unsigned)
+
+        lhs, rhs = self.emit(expression.a), self.emit(expression.b)
+        if dtype != "bool":
+            # Compare the actual low 32 bits even when the host index is
+            # wider. In particular uint32(-1) must equal UINT32_MAX.
+            i32 = self.bindings.ir.IntegerType.get_signless(32, self.context)
+            lhs, rhs = arith.index_cast(i32, lhs), arith.index_cast(i32, rhs)
+        return arith.cmpi(predicate, lhs, rhs)
+
     def emit(self, expression):
         arith = self.bindings.arith
         if isinstance(expression, tirx.IntImm):
@@ -135,17 +173,8 @@ class ScalarEmitter:
                     if bounds.min_value < -(1 << 31) or bounds.max_value >= 1 << 31:
                         raise NotImplementedError("index min/max requires both operands to fit a signed 32-bit integer")
             return operation(self.emit(expression.a), self.emit(expression.b))
-        predicates = {
-            tirx.EQ: arith.CmpIPredicate.eq,
-            tirx.NE: arith.CmpIPredicate.ne,
-            tirx.LT: arith.CmpIPredicate.slt,
-            tirx.LE: arith.CmpIPredicate.sle,
-            tirx.GT: arith.CmpIPredicate.sgt,
-            tirx.GE: arith.CmpIPredicate.sge,
-        }
-        predicate = predicates.get(type(expression))
-        if predicate is not None:
-            return arith.cmpi(predicate, self.emit(expression.a), self.emit(expression.b))
+        if isinstance(expression, (tirx.EQ, tirx.NE, tirx.LT, tirx.LE, tirx.GT, tirx.GE)):
+            return self._compare(expression)
         if isinstance(expression, tirx.Not):
             return arith.xori(
                 self.emit(expression.a),

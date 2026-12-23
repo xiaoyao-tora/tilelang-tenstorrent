@@ -21,7 +21,22 @@ def _index(value, iv=None, iteration=0, *, mask=-1):
     op = value.owner
     if op.name == "arith.constant":
         return int(op.attributes["value"]) & mask
+    if op.name == "arith.index_cast":
+        assert str(value.type) == "i32"
+        return _index(op.operands[0], iv, iteration, mask=mask) & 0xFFFFFFFF
+    if op.name == "arith.select":
+        condition, yes, no = op.operands
+        selected = yes if _index(condition, iv, iteration, mask=mask) else no
+        return _index(selected, iv, iteration, mask=mask)
     lhs, rhs = (_index(arg, iv, iteration, mask=mask) for arg in op.operands)
+    if op.name == "arith.cmpi":
+        from ttl.dialects.arith import CmpIPredicate
+
+        pred = CmpIPredicate(int(op.attributes["predicate"])).name
+        assert str(op.operands[0].type) == "i32"
+        if pred.startswith("s"):
+            lhs, rhs = (n - (1 << 32) if n & (1 << 31) else n for n in (lhs, rhs))
+        return getattr(operator, pred[-2:])(lhs, rhs)
     if op.name in ("arith.floordivsi", "arith.remsi"):
         assert lhs >= 0 and rhs > 0, "the generated size_t operation must preserve signed TIR semantics"
         return lhs // rhs if op.name == "arith.floordivsi" else lhs % rhs
@@ -31,6 +46,64 @@ def _index(value, iv=None, iteration=0, *, mask=-1):
         return (min(left, right) if op.name == "arith.minsi" else max(left, right)) & mask
     arithmetic = {"arith.addi": operator.add, "arith.subi": operator.sub, "arith.muli": operator.mul}
     return arithmetic[op.name](lhs, rhs) & mask
+
+
+def _page_program(dtype, compare, limit):
+    def page(k):
+        return tvm.tirx.Select(compare(T.Cast(dtype, k - 1), tvm.tirx.const(limit, dtype)), 0, 1)
+
+    @T.prim_func
+    def main(a: T.Tensor((64, 32), "bfloat16"), out: T.Tensor((160, 32), "bfloat16")):
+        with T.Kernel(1, 1, threads=1):
+            panel = T.alloc_shared((32, 32), "bfloat16")
+            for k in T.serial(5):
+                T.copy(a[page(k) * 32 : page(k) * 32 + 32, :], panel)
+                T.copy(panel, out[k * 32 : (k + 1) * 32, :])
+
+    return main
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize(
+    "dtype,compare,limit",
+    [
+        ("uint32", operator.lt, 2),
+        ("uint32", operator.le, 2),
+        ("uint32", operator.gt, 2),
+        ("uint32", operator.ge, 2),
+        # UINT32_MAX distinguishes wrapping at 32 bits from a size_t underflow.
+        ("uint32", operator.eq, 0xFFFFFFFF),
+        ("uint32", operator.ne, 0xFFFFFFFF),
+        ("int32", operator.lt, 2),
+        ("int64", operator.lt, 2),
+    ],
+)
+def test_page_comparison(arch, dtype, compare, limit):
+    from testing.python.tenstorrent._support.numeric import compile_numeric
+
+    artifact, _ = compile_numeric(_page_program(dtype, compare, limit), arch)
+    with artifact.context:
+        reader = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
+        (loop,) = [op for op in reader.body.blocks[0].operations if op.operation.name == "scf.for"]
+        row = next(op.operands[1] for op in loop.body.operations if op.operation.name == "ttl.tensor_slice")
+        mask = 0xFFFFFFFF if dtype == "uint32" else -1
+        expected = [0 if compare((k - 1) & mask, limit) else 1 for k in range(5)]
+        for bits in (32, 64):
+            assert [_index(row, loop.induction_variable, k, mask=(1 << bits) - 1) for k in range(5)] == expected
+
+
+def test_reject_wide_page_comparison():
+    from testing.python.tenstorrent._support.numeric import compile_numeric
+
+    def compare_square(value, limit):
+        # Cross 2**32 inside the loop so Lower cannot fold the predicate.
+        x = value + T.int64(65535)
+        return x * x < limit
+
+    with pytest.raises(NotImplementedError, match="int64 comparison fits the 32-bit device index"):
+        compile_numeric(_page_program("int64", compare_square, 1 << 32), "wormhole_b0")
+    with pytest.raises(NotImplementedError, match="uint64 comparison fits the 32-bit device index"):
+        compile_numeric(_page_program("uint64", operator.lt, 2), "wormhole_b0")
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
