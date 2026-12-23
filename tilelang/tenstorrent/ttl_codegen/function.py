@@ -7,7 +7,7 @@ from tvm import tirx
 from .attributes import attach_function_attributes
 from .dst import emit_dst_gemm
 from .expression import ExpressionEmitter
-from .records import RecordResolutionError, build_pipenet_attributes
+from .records import RecordResolutionError, build_pipenet_attributes, resolve_row_broadcast_sources
 from .resources import (
     CurrentDFBResolver,
     ResourceResolutionError,
@@ -353,8 +353,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             self.assembled[destination] = self.values[source]
             return
         if name == "tl.tt.dfb_gather_copy":
-            self.emit_gather_copy(call)
-            return
+            # A generic tensor.insert_slice result has no DFB provenance for ttl.store.
+            raise NotImplementedError("TTL codegen cannot assemble all-gather shards into a shared DFB (tl.tt.dfb_gather_copy)")
         if name == "tl.tt.dfb_collective_reduce":
             self.emit_collective_reduce(call)
             return
@@ -478,17 +478,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         identifier = self.resource_id(call.args[0], "tl.tt.accumulator_ref")
         descriptor = self.accumulator_descriptors[identifier]
         accumulation = str(descriptor.accumulation_dtype)
-        if accumulation != "bfloat16" and (accumulation != "float32" or str(descriptor.input_dtype) != "bfloat16"):
-            raise NotImplementedError(
-                "TTL persistent accumulators require bfloat16 storage with "
-                "bfloat16 or float32 accumulation; got "
-                f"input={descriptor.input_dtype}, accumulation={accumulation}"
-            )
-        # FP32 accumulation keeps the recurrence in the destination; the
-        # kernel attribute fp32_dest_acc_en comes from the verified compute
-        # requirements. TT-Lang fuses the additive recurrence into DST when
-        # the loop body is the matmul/add pair, and otherwise materializes
-        # the tile, so no extra IR shape is imposed here.
+        if accumulation not in ("bfloat16", "float32"):
+            raise NotImplementedError("TTL accumulator GEMM does not support this input, accumulation, and output dtype combination")
         shape = [int(region.extent) // 32 for region in descriptor.accumulator_region.region]
         result_type = self.bindings.ir.RankedTensorType.get(
             shape,
@@ -509,35 +500,6 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             transpose_rhs=bool(int(call.args[4])),
         )
         self.accumulators[accumulator] = self.bindings.ttl.add(current, product)
-
-    def emit_gather_copy(self, call) -> None:
-        source = self.dfb_id(call.args[0])
-        destination = self.dfb_id(call.args[1])
-        axis = int(call.args[2])
-        source_rank = int(call.args[3])
-        group_size = int(call.args[4])
-        destination_type = self.type_converter.block_type(self.groups[destination])
-        current = self.assembled.get(destination)
-        if current is None:
-            zero = self.bindings.ir.FloatAttr.get(self.bindings.ir.F32Type.get(self.context), 0.0)
-            current = self.bindings.ttl.fill(destination_type, zero)
-        source_value = self.values[source]
-        source_shape = list(map(int, source_value.type.shape))
-        offsets = [0] * len(source_shape)
-        offsets[axis] = source_rank * source_shape[axis]
-        self.assembled[destination] = self.bindings.tensor.insert_slice(
-            source_value,
-            current,
-            [],
-            [],
-            [],
-            offsets,
-            source_shape,
-            [1] * len(source_shape),
-            results=[destination_type],
-        )
-        if source_rank == group_size - 1:
-            self.publish_assembled(destination)
 
     def emit_collective_reduce(self, call) -> None:
         left = self.dfb_id(call.args[0])
@@ -565,7 +527,17 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         record = call.args[0]
         if not isinstance(record, tirx.Call) or str(record.op.name) != "tl.tt.pipe_record_ref":
             raise RuntimeError(f"{call.op.name} requires pipe_record_ref")
-        pipe_net = self.resource_id(record.args[0], "tl.tt.pipe_net_ref")
+        if self.selected_pipe is None and str(call.op.name) in ("tl.tt.dfb_pipe_send_record", "tl.tt.dfb_pipe_wait_record"):
+            sources = resolve_row_broadcast_sources(self.device_mod, record)
+            if sources is not None:
+                # foreach_src executes only on the matching sender, so each core
+                # sends exactly once even though we emit one region per source.
+                for pipe_net in sources:
+                    self._emit_pipe_record(call, pipe_net)
+                return
+        self._emit_pipe_record(call, self.resource_id(record.args[0], "tl.tt.pipe_net_ref"))
+
+    def _emit_pipe_record(self, call, pipe_net: int) -> None:
         if self.selected_pipe is None:
             name = str(call.op.name)
             if name == "tl.tt.dfb_pipe_wait_record":
@@ -577,14 +549,12 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
                 return
             role = "source" if name == "tl.tt.dfb_pipe_send_record" else "destination"
             with self.pipe_region(pipe_net, role):
-                self._emit_selected_pipe_transfer(call, complete=True)
+                self._emit_selected_pipe_transfer(call, pipe_net, complete=True)
             self.completed_pipe_transfers.add((pipe_net, self.dfb_id(call.args[1])))
             return
-        self._emit_selected_pipe_transfer(call, complete=False)
+        self._emit_selected_pipe_transfer(call, pipe_net, complete=False)
 
-    def _emit_selected_pipe_transfer(self, call, *, complete: bool) -> None:
-        record = call.args[0]
-        pipe_net = self.resource_id(record.args[0], "tl.tt.pipe_net_ref")
+    def _emit_selected_pipe_transfer(self, call, pipe_net: int, *, complete: bool) -> None:
         if pipe_net != self.selected_pipe_net:
             raise RuntimeError(f"PipeNet stream region selected {self.selected_pipe_net}, operation references {pipe_net}")
         dfb = self.dfb_id(call.args[1])

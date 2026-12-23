@@ -8,6 +8,7 @@ import json
 from importlib import metadata as package_metadata
 
 from .contracts import PrecisionPolicy, destination_width_enabled
+from .ttkernel_passes import run_wormhole_passes
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
 from .ttl_codegen.verify_dst import bind_dst_gemm, verify_dst_gemm
@@ -58,8 +59,10 @@ def _compile_prebuilt_module(
     grid,
     target_arch,
     compiler_options,
+    bindings,
     precision_policy=(),
     dst_gemm=None,
+    full_fp32_k_tiles=None,
     program_hash=None,
     verbose=False,
 ):
@@ -71,6 +74,9 @@ def _compile_prebuilt_module(
     unknown_policies = full_fp32_policies - {"required", "forbidden", "allowed"}
     if unknown_policies:
         raise ValueError("invalid matmul_full_fp32 policy: " + ", ".join(sorted(unknown_policies)))
+    if {"required", "forbidden"}.issubset(full_fp32_policies):
+        raise ValueError("conflicting matmul_full_fp32 policies: required and forbidden")
+    required = "required" in full_fp32_policies
     if dst_gemm is not None:
         expected = PrecisionPolicy(
             dst_gemm.symbol,
@@ -79,14 +85,11 @@ def _compile_prebuilt_module(
         )
         if precision_policy != (expected,):
             raise ValueError("DST GEMM requires a matching hard destination and full-K precision policy")
-    elif "required" in full_fp32_policies:
-        raise NotImplementedError(
-            "matmul_full_fp32=required needs a TT-Lang hard-require API and "
-            "resolved-schedule query; the current boolean is only a preference"
-        )
-    matmul_full_fp32 = False if "forbidden" in full_fp32_policies else compiler_options.matmul_full_fp32
-    if dst_gemm is not None:
         matmul_full_fp32 = dst_gemm.fp32
+    else:
+        if required and (full_fp32_k_tiles is None or target_arch != "wormhole_b0"):
+            raise NotImplementedError("matmul_full_fp32=required needs a TT-Lang hard-require API for this kernel")
+        matmul_full_fp32 = "forbidden" not in full_fp32_policies and (required or compiler_options.matmul_full_fp32)
 
     options = {
         "lower-to-emitc": False,
@@ -120,14 +123,12 @@ def _compile_prebuilt_module(
 
     # The pinned LLVM form-expressions rewrite indexes duplicate operands
     # incorrectly. EmitC translation also accepts the unformed operations.
-    lower = f"ttl-to-ttkernel-pipeline{{{option_string}}},lower-affine"
+    lower = f"ttl-to-ttkernel-pipeline{{{option_string}}}"
     emit = "convert-ttkernel-to-emitc,canonicalize"
-    if dst_gemm is None:
-        run(f"{lower},{emit}")
-    else:
+    if dst_gemm is not None:
         # Split the expanded pass list at the last point where ttl.bind_cb
         # still exists. Let the pinned compiler resolve all pass options.
-        expanded = str(ttl_api.PassManager.parse(f"builtin.module({lower})", context=module.context))
+        expanded = str(ttl_api.PassManager.parse(f"builtin.module({lower},lower-affine)", context=module.context))
         passes = expanded.removeprefix("builtin.module(").removesuffix(")")
         boundary = passes.find(",convert-ttl-to-ttkernel{")
         if boundary < 0 or "ttl-finalize-dfb-indices" not in passes[:boundary]:
@@ -137,8 +138,16 @@ def _compile_prebuilt_module(
         run(passes[boundary + 1 :])
         verify_dst_gemm(ttl_api, module, bound_gemm)
         run(emit)
+    elif target_arch == "wormhole_b0":
+        run(lower)
+        run_wormhole_passes(module, bindings, full_fp32_k_tiles=full_fp32_k_tiles if required else None)
+        run(f"lower-affine,{emit}")
+    else:
+        run(f"{lower},lower-affine,{emit}")
 
     compute_kernels = [name for name, thread_type in ttl_api.get_ttkernel_names(module) if thread_type == "compute"]
+    if required and not compute_kernels:
+        raise RuntimeError("Cannot verify required FP32 DST because TT-Lang emitted no compute kernel")
     for policy in precision_policy:
         destination_width = policy.destination_width
         expected_width = destination_width_enabled(destination_width)
@@ -181,12 +190,9 @@ def compile_ttl_module(
 ):
     if not isinstance(artifact, TenstorrentTTLModuleNode):
         raise TypeError(f"TT-Lang adapter requires TenstorrentTTLModuleNode, got {type(artifact).__name__}")
-    if artifact.metadata.dst_gemm is None and any(policy == "required" for _, _, policy in artifact.metadata.precision_policy):
-        raise NotImplementedError(
-            "matmul_full_fp32=required needs a TT-Lang hard-require API and "
-            "resolved-schedule query; the current boolean is only a preference"
-        )
-    load_bindings()
+    metadata = artifact.metadata
+    metadata.validate_precision_policy()
+    bindings = load_bindings()
     ttl_api = importlib.import_module("ttl.ttl_api")
     missing = [name for name in _REQUIRED_TTL_API if not hasattr(ttl_api, name)]
     if missing:
@@ -200,7 +206,6 @@ def compile_ttl_module(
             artifact,
             compiler_options=compiler_options,
         )
-    metadata = artifact.metadata
     with artifact.exclusive_mutation() as module:
         return _compile_prebuilt_module(
             ttl_api,
@@ -211,8 +216,10 @@ def compile_ttl_module(
             compiler_options=compiler_options,
             precision_policy=metadata.precision_policy,
             dst_gemm=metadata.dst_gemm,
+            full_fp32_k_tiles=metadata.full_fp32_k_tiles,
             program_hash=program_hash,
             verbose=verbose,
+            bindings=bindings,
         )
 
 

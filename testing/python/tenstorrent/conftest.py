@@ -7,8 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from testing.python.tenstorrent.hardware.utils import open_device
-
 
 def _module_available(name: str) -> bool:
     try:
@@ -28,7 +26,9 @@ def _hardware_available() -> bool:
 
 _DEPENDENCIES_AVAILABLE = _module_available("ttl") and _module_available("ttnn")
 _HARDWARE_AVAILABLE = _hardware_available()
-_HARDWARE_TEST_DIR = Path(__file__).resolve().parent
+_TEST_DIR = Path(__file__).resolve().parent
+_HARDWARE_TEST_DIRS = (_TEST_DIR / "hardware", _TEST_DIR / "e_to_e", _TEST_DIR / "e2e")
+collect_ignore = ["e_to_e/log"]
 
 
 def pytest_configure(config):
@@ -50,7 +50,8 @@ def pytest_collection_modifyitems(items):
         reason = "requires a Tenstorrent device or TT_METAL_SIMULATOR"
     skip = pytest.mark.skip(reason=reason) if reason else None
     for item in items:
-        if not Path(str(item.path)).resolve().is_relative_to(_HARDWARE_TEST_DIR):
+        path = Path(item.path).resolve()
+        if not any(path.is_relative_to(directory) for directory in _HARDWARE_TEST_DIRS):
             continue
         item.add_marker(pytest.mark.tenstorrent_hardware)
         if skip is not None:
@@ -82,5 +83,7 @@ def tt_arch(ttnn_module):
 
 @pytest.fixture(scope="session")
 def tt_device(ttnn_module):
+    from testing.python.tenstorrent.hardware.utils import open_device
+
     with open_device(ttnn_module) as device:
         yield device

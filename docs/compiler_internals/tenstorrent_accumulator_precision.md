@@ -133,8 +133,19 @@ After affine lowering and before EmitC, the adapter verifies the compute functio
 destination width, acquisition, both K loop bounds and strides, matmul
 operands, final pack coverage, release and publication. Unit-trip loops can
 fold away. Any unexpected operation, including an intermediate pack, reload,
-clear or Packer L1 reconfiguration, fails verification. The generic path
-continues to reject required full-K FP32 fragment accumulation.
+clear or Packer L1 reconfiguration, fails verification. An explicit `"dst"`
+request always uses this verification path. A failed check stops compilation.
+
+With `"default"`, initial TTL generation accepts `matmul_full_fp32=required`
+only on Wormhole B0 with one fragment accumulator and FP32 inputs,
+accumulation and output. It records the full local K tile count in
+`full_fp32_k_tiles`. Before affine lowering the adapter checks that the
+TTKernel module contains exactly one `ttkernel.matmul_block` whose constant
+K operand equals that count. It also checks the resolved 32-bit DST setting.
+Multiple K updates can reach initial TTL and fail the adapter check. For
+example, four stages of two K tiles require a single block matmul covering
+eight tiles under `"default"`. The explicit DST verifier instead checks the
+four iterations and the two tiles per iteration.
 
 See [frontend usage and limits](../developer_guide/tenstorrent_frontend.md#dst-resident-gemm).
 

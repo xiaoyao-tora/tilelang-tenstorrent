@@ -99,9 +99,12 @@ def _fake_ttl_api():
     return ttl_api, manager, pipelines, calls
 
 
-def test_prebuilt_module_compile_runs_verified_pipeline_and_packages():
+def test_prebuilt_module_compile_runs_verified_pipeline_and_packages(monkeypatch):
     ttl_api, manager, pipelines, calls = _fake_ttl_api()
     module = _Module()
+    bindings = object()
+    configurations = []
+    monkeypatch.setattr(ttlang_adapter, "run_wormhole_passes", lambda *args, **kwargs: configurations.append((args, kwargs)))
     abi = (SimpleNamespace(effect="input"), SimpleNamespace(effect="output"))
     result = ttlang_adapter._compile_prebuilt_module(
         ttl_api,
@@ -110,18 +113,19 @@ def test_prebuilt_module_compile_runs_verified_pipeline_and_packages():
         grid=(2, 3),
         target_arch="wormhole_b0",
         compiler_options=_compiler_options(),
+        bindings=bindings,
         precision_policy=(("compute", "bits16_required", "forbidden"),),
         program_hash=7,
     )
 
     assert result == "compiled"
-    assert module.operation.verify_count == 2
+    assert module.operation.verify_count == 3
     assert manager.verifier is True
     assert manager.ran is module.operation
     assert "ttl-to-ttkernel-pipeline" in pipelines[0][0]
     assert "lower-to-emitc=false" in pipelines[0][0]
-    assert pipelines[0][0].endswith("},lower-affine,convert-ttkernel-to-emitc,canonicalize)")
-    assert "form-expressions" not in pipelines[0][0]
+    assert pipelines[1][0] == "builtin.module(lower-affine,convert-ttkernel-to-emitc,canonicalize)"
+    assert configurations == [((module, bindings), {"full_fp32_k_tiles": None})]
     assert "matmul-full-fp32=false" in pipelines[0][0]
     assert "unsafe-assume-allocation-groups=false" in pipelines[0][0]
     args, kwargs = calls[0]
@@ -142,6 +146,7 @@ def test_prebuilt_module_compile_rejects_unprovable_required_full_fp32():
             grid=(1, 1),
             target_arch="blackhole",
             compiler_options=_compiler_options(),
+            bindings=object(),
             precision_policy=(("compute", "bits32_required", "required"),),
         )
 
@@ -156,6 +161,7 @@ def test_prebuilt_module_compile_checks_resolved_destination_width():
             grid=(1, 1),
             target_arch="blackhole",
             compiler_options=_compiler_options(),
+            bindings=object(),
             precision_policy=(("compute", "bits32_required", "allowed"),),
         )
 
@@ -175,6 +181,7 @@ def test_named_precision_policy_matches_attribute_mapping(width, resolved):
             grid=(1, 1),
             target_arch="blackhole",
             compiler_options=_compiler_options(),
+            bindings=object(),
             precision_policy=(policy,),
         )
         == "compiled"
@@ -195,5 +202,6 @@ def test_invalid_destination_width_is_rejected_by_both_consumers():
             grid=(1, 1),
             target_arch="blackhole",
             compiler_options=_compiler_options(),
+            bindings=object(),
             precision_policy=(policy,),
         )

@@ -311,22 +311,20 @@ def gemm_capability(
         return GemmCapability(
             True, False, False, False, "Pipelined accumulator Device Lower is implemented; TTL mapping is not implemented"
         )
-    if multicore:
-        return GemmCapability(
-            True, False, False, False, "Multicore accumulator Device Lower is implemented; TTL mapping is not implemented"
-        )
+    if multicore and str(accumulation_dtype) != "float32":
+        return GemmCapability(True, False, False, False, "Multicore accumulator TTL mapping is limited to FP32 fragment GEMM")
     if transpose_a:
         return GemmCapability(True, False, False, False, "TTL accumulator GEMM transpose_a mapping is not implemented")
     # The production TTL matmul builder directly supports transpose_rhs.
     if not isinstance(transpose_b, bool):
         raise TypeError("transpose_b must be a bool")
-    if str(accumulation_dtype) == "float32":
+    if str(accumulation_dtype) == "float32" and (arch != "wormhole_b0" or str(input_dtype) != "float32" or str(output_dtype) != "float32"):
         return GemmCapability(
             True,
             False,
             False,
             False,
-            "FP32/full-K TTL mapping requires a verified persistent-DST schedule with no intermediate BF16 pack/reload",
+            "Full-K FP32 fragment GEMM requires all-FP32 tiles on Wormhole and a verified TT-Lang schedule",
         )
     if update_count != 1:
         return GemmCapability(True, False, False, False, "Multiple K updates require a verified persistent-DST TTL schedule")

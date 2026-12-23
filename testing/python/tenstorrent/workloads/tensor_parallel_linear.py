@@ -127,12 +127,10 @@ def make_tensor_parallel_linear(
             local_shared = T.alloc_shared((block_m, block_n), accum_dtype, annotations=annotations)
             gathered_shared = T.alloc_shared((block_m, gathered_n), accum_dtype, annotations=annotations)
             output_shared = T.alloc_shared((block_m, gathered_n), output_dtype, annotations=annotations)
-            local_accumulator = T.alloc_fragment((block_m, block_n), accum_dtype)
 
             T.copy(A[core_x, 0:block_m, 0:block_k], a_shared)
             T.copy(B[core_x, 0:block_k, 0:block_n], b_shared)
-            T.gemm(a_shared, b_shared, local_accumulator, clear_accum=True)
-            T.copy(local_accumulator, local_shared)
+            T.gemm(a_shared, b_shared, local_shared, clear_accum=True)
             T.comm.all_gather(
                 src=local_shared,
                 dst=gathered_shared,

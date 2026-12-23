@@ -328,10 +328,209 @@ def test_program_hash_includes_compiler_policy(monkeypatch):
     )
 
 
+def test_program_hash_includes_ttkernel_passes(monkeypatch):
+    from pathlib import Path
+    from tilelang.tenstorrent import ttlang_adapter, ttkernel_passes
+
+    device = _device_add()
+    pass_file = Path(ttkernel_passes.__file__).resolve()
+    read_bytes = Path.read_bytes
+
+    def changed_pass(path):
+        data = read_bytes(path)
+        return data + b"\n# pass revision\n" if path == pass_file else data
+
+    def program_identity():
+        metadata = build_module_metadata(device)
+        artifact = TenstorrentTTLModuleNode(object(), _Module(), metadata, object())
+        return metadata.build_digest, metadata.contract_digest, ttlang_adapter.stable_program_hash(artifact)
+
+    build, contract, program = program_identity()
+    monkeypatch.setattr(Path, "read_bytes", changed_pass)
+    new_build, new_contract, new_program = program_identity()
+    assert new_build != build
+    assert new_contract != contract
+    assert new_program != program
+    assert program_identity() == (new_build, new_contract, new_program)
+
+
 def _real_bindings():
     if importlib.util.find_spec("ttl") is None:
         pytest.skip(f"requires pinned TT-Lang compiler {TTLANG_REVISION}")
     return load_bindings()
+
+
+@pytest.mark.parametrize("consumer", ["gemm", "add"])
+def test_wormhole_fp32_transpose_rejects_shared_unpack(consumer):
+    _real_bindings()
+    from tilelang.tenstorrent import language as T, ttlang_adapter
+
+    @T.prim_func
+    def main(a: T.Tensor((32, 32), "float32"), out: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            x = T.alloc_shared((32, 32), "float32")
+            xt = T.alloc_shared((32, 32), "float32")
+            y = T.alloc_shared((32, 32), "float32")
+            T.copy(a, x)
+            T.transpose(x, xt)
+            if consumer == "gemm":
+                T.gemm(x, xt, y, clear_accum=True)
+            else:
+                for i, j in T.Tiles(y):
+                    y[i, j] = x[i, j] + xt[i, j]
+            T.copy(y, out)
+
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": main}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with pytest.raises(NotImplementedError, match=r"FP32 transpose.*CB 0.*incompatible.*ttkernel\."):
+        ttlang_adapter.compile_ttl_module(artifact)
+
+
+def test_wormhole_fp32_transpose_checks_physical_cb_reuse(monkeypatch):
+    _real_bindings()
+    from ttl import ttl_api
+    from ttl.compiler_options import CompilerOptions
+    from tilelang.tenstorrent import language as T, ttlang_adapter
+
+    @T.prim_func
+    def main(a: T.Tensor((32, 32), "float32"), b: T.Tensor((32, 32), "float32"), out: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, 1, threads=1):
+            x = T.alloc_shared((32, 32), "float32")
+            y = T.alloc_shared((32, 32), "float32")
+            c = T.alloc_shared((32, 32), "float32")
+            d = T.alloc_shared((32, 32), "float32")
+            e = T.alloc_shared((32, 32), "float32")
+            et = T.alloc_shared((32, 32), "float32")
+            T.copy(a, x)
+            T.copy(b, y)
+            T.gemm(x, y, c, clear_accum=True)
+            T.gemm(c, y, d, clear_accum=True)
+            T.gemm(d, y, e, clear_accum=True)
+            T.transpose(e, et)
+            T.copy(et, out)
+
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": main}), TARGET)
+
+    def compile_with_reuse(reuse):
+        artifact = codegen.build_ttl_without_compile(device, TARGET)
+        return ttlang_adapter.compile_ttl_module(artifact, compiler_options=CompilerOptions(reuse_user_dfbs=reuse))
+
+    def inspect(module, *args, **kwargs):
+        return ttl_api.ttkernel_to_cpp_by_name(module, "main_trisc")
+
+    monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
+    # The pinned allocator can reuse c for e. Only c is a matmul input.
+    with pytest.raises(NotImplementedError, match=r"FP32 transpose.*CB 2.*incompatible.*ttkernel\."):
+        compile_with_reuse(True)
+    assert "transpose_wh_tile(" in compile_with_reuse(False)
+
+
+@pytest.mark.parametrize(
+    "rows, cols, strips, options, marker, depth",
+    [
+        (64, 96, 1, "", "ttl.subblock_loop_stride", 1),
+        (32, 160, 1, "", "ttl.tile_loop_stride", 1),
+        (160, 160, 1, "", "ttl.tile_loop_stride", 2),
+        (160, 160, 2, "", "ttl.tile_loop_stride", 2),
+        (192, 192, 1, "", "ttl.subblock_loop_stride", 2),
+        (64, 96, 1, "maximize-dst=false", "ttl.tile_loop_stride", 2),
+        (64, 128, 1, "subblock-sync=true", "ttl.subblock_loop_stride", 1),
+    ],
+)
+def test_wormhole_fp32_transpose_init_precedes_compiler_loop(rows, cols, strips, options, marker, depth):
+    bindings = _real_bindings()
+    from ttl.passmanager import PassManager
+    from tilelang.tenstorrent.ttkernel_passes import run_wormhole_passes
+    from testing.python.tenstorrent.e2e.transpose_copy.kernel import make_transpose_copy
+
+    program = make_transpose_copy(rows, cols * strips, block_cols=cols, dtype="float32")
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with artifact.context:
+        manager = PassManager.parse(f"builtin.module(ttl-to-ttkernel-pipeline{{lower-to-emitc=false {options}}})", context=artifact.context)
+        manager.run(artifact.operation)
+        inits = []
+
+        def collect(op):
+            if op.name == "ttkernel.transpose_wh_init":
+                inits.append(op)
+            return bindings.ir.WalkResult.ADVANCE
+
+        artifact.operation.walk(collect)
+        (init,) = inits
+        innermost = init.parent
+        assert innermost.name == "scf.for"
+        stride = innermost.attributes[marker]
+        # The same body inside a user loop must keep its initialization.
+        del innermost.attributes[marker]
+        run_wormhole_passes(artifact.mlir_module, bindings)
+        assert init.parent == innermost
+        innermost.attributes[marker] = stride
+
+        # Every crossed level must be nonempty and free of reconfiguration.
+        child = init
+        for _ in range(depth):
+            loop = child.parent
+            assert loop.name == "scf.for" and marker in loop.attributes
+            upper = loop.operands[1]
+            loop.operands[1] = loop.operands[0]
+            run_wormhole_passes(artifact.mlir_module, bindings)
+            assert init.parent == innermost
+            loop.operands[1] = upper
+
+            with bindings.ir.InsertionPoint(child):
+                other_init = init.clone()
+            other_init.move_after(child)
+            with pytest.raises(NotImplementedError, match="across ttkernel.transpose_wh_init"):
+                run_wormhole_passes(artifact.mlir_module, bindings)
+            other_init.erase()
+            child = loop
+
+        run_wormhole_passes(artifact.mlir_module, bindings)
+        artifact.operation.verify()
+        assert init.block == loop.block and init.is_before_in_block(loop)
+        function = loop.parent
+        if strips > 1:
+            assert function.name == "scf.for" and marker not in function.attributes
+            function = function.parent
+        source = bindings.ir.IntegerAttr(init.operands[0].owner.attributes["arg_index"]).value
+        assert source in function.attributes["ttl.unpack_to_dest_fp32"]
+
+
+@pytest.mark.parametrize("size", [32, 64])
+def test_wormhole_reconfigures_pack_before_fp32_to_bf16_init(size):
+    bindings = _real_bindings()
+    from ttl.passmanager import PassManager
+    from tilelang.tenstorrent.ttkernel_passes import run_wormhole_passes
+    from testing.python.tenstorrent.e2e.rms_norm.kernel import make_rms_norm
+
+    program = make_rms_norm(size, size)
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with artifact.context:
+        manager = PassManager.parse("builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context)
+        manager.run(artifact.operation)
+        # Re-running the pass must not emit a second reconfiguration.
+        for _ in range(2):
+            run_wormhole_passes(artifact.mlir_module, bindings)
+        artifact.operation.verify()
+        reconfigs = []
+
+        def collect(op):
+            if op.name == "ttkernel.pack_reconfig_data_format":
+                reconfigs.append(op)
+            return bindings.ir.WalkResult.ADVANCE
+
+        artifact.operation.walk(collect)
+        (reconfig,) = reconfigs
+        ops = [view.operation for view in reconfig.block.operations]
+        init = ops[ops.index(reconfig) + 1]
+        assert init.name == "ttkernel.init_sfpu"
+        source, destination = init.operands
+        assert reconfig.operands[0] == destination
+        assert "f32" in str(source.type)
+        assert "bf16" in str(destination.type)
+        assert any(op.name == "ttkernel.cb_push_back" and op.operands[0] == source for op in ops[: ops.index(reconfig)])
 
 
 def test_real_current_add_emits_in_memory_ttl_and_compiles():
@@ -475,6 +674,59 @@ def test_real_flash_attention_nested_loop_state_codegen(seq_kv):
     assert "iter_args" not in artifact.inspect_source()
     assert "ttl.compiler_allocated" in artifact.inspect_source()
     artifact.operation.verify()
+
+
+@pytest.mark.parametrize("cores", [2, 4])
+@pytest.mark.parametrize("collective", ["all_gather", "all_reduce"])
+def test_row_collective_uses_static_pipe_regions(cores, collective):
+    _real_bindings()
+    from ttl.passmanager import PassManager
+    from testing.python.tenstorrent.e2e.linear_all_gather.kernel import make_linear_all_gather
+    from testing.python.tenstorrent.e2e.linear_all_reduce.kernel import make_linear_all_reduce
+
+    factory = make_linear_all_gather if collective == "all_gather" else make_linear_all_reduce
+    program = factory(cores, 32, 32, 32, "float32")
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    source = artifact.inspect_source()
+    assert source.count("ttl.pipenet_foreach_src") == cores
+    assert source.count("ttl.pipenet_foreach_dst") == cores
+    assert "tensor.insert_slice" not in source
+    if collective == "all_reduce":
+        assert source.count("ttl.add") == cores - 1
+    with artifact.context:
+        manager = PassManager.parse("builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context)
+        manager.enable_verifier(True)
+        manager.run(artifact.operation)
+        artifact.operation.verify()
+
+
+def test_row_broadcast_sources_require_matching_sender(monkeypatch):
+    from tvm import tirx
+    from tilelang.tenstorrent.ttl_codegen import records
+
+    mod = SimpleNamespace(attrs={"tt.launch_grid": SimpleNamespace(x=2, y=1)})
+    core_x = tirx.call_intrin("int32", tvm.ir.Op.get("tl.tt.core_x"))
+    net = tirx.call_intrin("handle", tvm.ir.Op.get("tl.tt.pipe_net_ref"), core_x)
+    record = tirx.call_intrin("handle", tvm.ir.Op.get("tl.tt.pipe_record_ref"), net, 0)
+    routes = {x: (records.ResolvedPipeRecord(x, 0, (x, 0), (0, 0), (2, 1), "collective"),) for x in range(2)}
+    monkeypatch.setattr(records, "resolve_transport_records", lambda _: routes)
+    assert records.resolve_row_broadcast_sources(mod, record) == range(2)
+    routes[1] = (records.ResolvedPipeRecord(1, 0, (0, 0), (0, 0), (2, 1), "collective"),)
+    assert records.resolve_row_broadcast_sources(mod, record) is None
+
+
+def test_fp32_all_gather_reports_unsupported_dfb_assembly():
+    from testing.python.tenstorrent.workloads.tensor_parallel_linear import make_tensor_parallel_linear
+
+    _real_bindings()
+    program = make_tensor_parallel_linear(mode="all_gather")
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    (policy,) = build_module_metadata(device).precision_policy
+    assert policy.destination_width == "bits32_required"
+    assert policy.matmul_full_fp32 == "allowed"
+    with pytest.raises(NotImplementedError, match="all-gather.*dfb_gather_copy"):
+        codegen.build_ttl_without_compile(device, TARGET)
 
 
 def test_real_dynamic_dfb_family_selection_is_explicitly_unsupported():

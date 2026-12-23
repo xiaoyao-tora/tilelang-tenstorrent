@@ -60,12 +60,16 @@ folded PipeNet contract. The original `tt.communication_site` remains a frontend
 site identity, not a dense PipeNet ID. Singleton collectives have no transport
 records and retain their local site identity.
 
-TileLang accepts `matmul_full_fp32=required` only for
-[verified DST-resident GEMM](tenstorrent_accumulator_precision.md#initial-ttl-generation).
-The pinned compiler's boolean preference alone cannot prove the full-K contract.
-Dynamic DFB family-row selection remains unsupported by the TTL emitter;
-collectives using that representation can pass Device verification but fail
-codegen explicitly, for both ordinary BF16 and BFP storage.
+For `matmul_full_fp32=required`, TileLang verifies either an explicit
+`tt.gemm_accumulation="dst"` schedule or, on Wormhole B0, a single all-FP32
+fragment with one static `matmul_block` covering the full local K in 32-bit
+DST. See the [precision contract](tenstorrent_accumulator_precision.md#initial-ttl-generation).
+
+On a single row, the TTL emitter can expand a `core_x()` PipeNet selector
+into static regions when PipeNet x has exactly one collective record from
+core x to the entire row including itself. Dynamic DFB family-row selection
+remains unsupported. Collectives using that representation can pass Device
+verification but fail codegen for both ordinary BF16 and BFP storage.
 
 Every operation will eventually contain exactly three slot functions in this
 order:

@@ -48,10 +48,16 @@ Ambiguous aliases, conditional lifetimes, intermediate materialization,
 ordinary overwrites, and unsupported dtype combinations are diagnosed.
 An unrelated FP32 temporary does not create a GEMM precision requirement.
 
+With `tt.gemm_accumulation="default"`, full-K FP32 accumulation requires
+Wormhole B0, a single fragment accumulator and FP32 input and output
+storage. Other FP32 accumulation requests fail during initial TTL generation.
+The adapter rejects multiple K updates because it requires one static
+`matmul_block` covering each core's full K extent in 32-bit DST.
+
 ## DST-resident GEMM
 
-The default `tt.gemm_accumulation` value is `"default"`. Select `"dst"` to
-require one destination register acquisition across all serial K stages.
+Select `tt.gemm_accumulation="dst"` to keep the accumulator in destination
+registers across all serial K stages on Wormhole B0 or Blackhole.
 This option works with either `tt.dm_schedule` setting. The SUMMA factory
 exposes both options.
 
@@ -85,8 +91,8 @@ The Device verifier checks the lifetime and output ownership. TileLang emits
 one TTL DST section and checks the resulting TTKernel operations before
 EmitC conversion. The check covers destination precision, the full K
 iteration space, per-stage panel synchronization, and packing every output
-slot exactly once. A failed proof stops compilation. The generic path still
-rejects fragment GEMMs that require full-K FP32 accumulation.
+slot exactly once. A failed proof stops compilation without falling back
+to `"default"`.
 
 FP32 destination precision applies to accumulation. The hardware can reduce
 the precision of FP32 operands before multiplication. See the
