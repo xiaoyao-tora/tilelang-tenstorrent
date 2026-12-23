@@ -48,8 +48,10 @@ def _reconfigure_fp32_to_bf16_pack(module, bindings, fp32_buffers, bf16_buffers)
         if op.name in ("ttkernel.cb_wait_front", "ttkernel.cb_pop_front", "ttkernel.cb_reserve_back"):
             return ir.WalkResult.ADVANCE
         if pending is not None and op.name == "ttkernel.init_sfpu" and pending.block == op.block:
-            source, destination = op.operands
-            if pending.operands[0] == source and _cb_index(source, ir) in fp32_buffers and _cb_index(destination, ir) in bf16_buffers:
+            # The packer is shared across CBs. A narrowing operation may
+            # read an earlier result while the last FP32 output is pending.
+            destination = op.operands[1]
+            if _cb_index(pending.operands[0], ir) in fp32_buffers and _cb_index(destination, ir) in bf16_buffers:
                 inits.append(op)
         pending = None
         return ir.WalkResult.ADVANCE

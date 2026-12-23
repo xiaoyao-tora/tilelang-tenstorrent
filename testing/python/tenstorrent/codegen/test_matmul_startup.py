@@ -60,6 +60,17 @@ def test_loop_reconfigures_operands_without_restarting(arch, fused):
         assert re.search(r"pack_tile(?:_block|<true>)?\([^,]+, " + re.escape(output) + r",", cpp)
 
 
+def test_fence_last_product_before_narrowing_an_earlier_result():
+    cpp = _compute(get_workload("norm_qkv_projection.default").build(), "wormhole_b0")
+    # Three FP32 results are published before the first BF16 conversion.
+    # The pending pack belongs to V, while the next read is from Q.
+    tail = cpp[cpp.rindex("matmul_block(") :]
+    last_pack = re.search(r"pack_tile_block\([^,]+, ([^,]+),", tail)
+    narrow = re.search(r"init_sfpu\(([^,]+), (get_compile_time_arg_val\(\d+\))\);", tail)
+    assert last_pack and narrow and last_pack[1] != narrow[1]
+    assert tail[: narrow.start()].rstrip().endswith(f"pack_reconfig_data_format({narrow[2]});")
+
+
 def test_reject_unknown_startup_order(monkeypatch):
     pytest.importorskip("ttl")
     from tilelang.tenstorrent import ttlang_adapter
