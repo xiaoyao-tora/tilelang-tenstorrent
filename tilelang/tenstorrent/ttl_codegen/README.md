@@ -267,6 +267,14 @@ logical result shape (M, 1), or axis 0 with shape (1, N). The result and
 its Tensor export preserve the input tile shape. Only the first column or
 row is logically visible.
 
+A shared vector result keeps the public Tensor and Device IR shape (L,).
+In a vector reduction, TTL represents its layout as (1, L) with a leading
+zero page index. Reducing axis 0 already yields a row, including for 16×32
+and 32×16 tiles. For axis 1, transpose the reduced column into this row
+before publishing the CB. This requires 16×16 or 32×32 physical tiles.
+Use keepdims for rectangular row reductions. Copy-only vector kernels
+continue to use one page index.
+
 A 32×48 input transposed with 16×16 tiles changes the grid from 2×3
 to 3×2. Rectangular tiles would also require swapping the physical tile
 dimensions, which this transpose path does not implement.

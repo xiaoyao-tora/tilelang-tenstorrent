@@ -30,9 +30,10 @@ def validate_transfer_alignment(tensor, arch: str, *, read: bool) -> None:
 
 
 class TTLTypeConverter:
-    def __init__(self, bindings, context) -> None:
+    def __init__(self, bindings, context, *, expand_vectors=False) -> None:
         self.bindings = bindings
         self.context = context
+        self.expand_vectors = expand_vectors
 
     @staticmethod
     def static_shape(values, name: str) -> list[int]:
@@ -43,6 +44,12 @@ class TTLTypeConverter:
         if any(value <= 0 for value in result):
             raise ValueError(f"TTL codegen requires positive {name}, got {result}")
         return result
+
+    def physical_shape(self, values, name):
+        # A rank-one TTNN tensor stores elements along the first tile row.
+        # Compute requires that row to be explicit throughout the CB path.
+        shape = self.static_shape(values, name)
+        return [1, *shape] if self.expand_vectors and len(shape) == 1 else shape
 
     def tile_type(self, dtype, tile_shape):
         height, width = self.static_shape(tile_shape, "tile shape")
@@ -69,20 +76,20 @@ class TTLTypeConverter:
 
     def logical_block_type(self, descriptor):
         return self.bindings.ir.RankedTensorType.get(
-            self.static_shape(descriptor.block_shape_in_tiles, "DFB block shape"),
+            self.physical_shape(descriptor.block_shape_in_tiles, "DFB block shape"),
             self.tile_type(descriptor.element_dtype, descriptor.tile_shape),
         )
 
     def block_type(self, descriptor):
         return self.bindings.ir.RankedTensorType.get(
-            self.static_shape(descriptor.block_shape_in_tiles, "DFB block shape"),
+            self.physical_shape(descriptor.block_shape_in_tiles, "DFB block shape"),
             self.storage_tile_type(descriptor),
         )
 
     def circular_buffer_type(self, descriptor):
         return self.bindings.ttl.CircularBufferType.get(
             self.context,
-            self.static_shape(descriptor.block_shape_in_tiles, "DFB block shape"),
+            self.physical_shape(descriptor.block_shape_in_tiles, "DFB block shape"),
             self.storage_tile_type(descriptor),
             int(descriptor.block_count),
         )
@@ -105,8 +112,8 @@ class TTLTypeConverter:
         if memory_layout not in layouts:
             raise NotImplementedError(f"TTL Tensor memory layout {memory_layout!r} is not supported")
         tile_type = self.storage_tile_type(descriptor)
-        logical_shape = self.static_shape(descriptor.shape, "Tensor shape")
-        if descriptor.shard_spec is None and memory_space == "dram" and memory_layout == "interleaved" and len(logical_shape) >= 2:
+        logical_shape = self.physical_shape(descriptor.shape, "Tensor shape")
+        if descriptor.shard_spec is None and memory_space == "dram" and memory_layout == "interleaved" and len(descriptor.shape) >= 2:
             grid = list(plan_tensor_layout(descriptor, launch_grid).distribution_grid)
         elif descriptor.shard_spec is None:
             grid = [1, 1]
@@ -125,7 +132,7 @@ class TTLTypeConverter:
             int(layouts[memory_layout]),
         )
         return self.bindings.ir.RankedTensorType.get(
-            self.static_shape(descriptor.tile_grid_shape, "Tensor tile-grid shape"),
+            self.physical_shape(descriptor.tile_grid_shape, "Tensor tile-grid shape"),
             tile_type,
             layout,
         )

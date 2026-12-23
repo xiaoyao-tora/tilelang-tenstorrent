@@ -195,7 +195,8 @@ InferTenstorrentBufferLayout(const TTBufferMetadata &metadata,
                      "' does not use the supported 32x32 tile shape");
   }
   if (IsPhysicalTile(tile_shape) && !IsDefaultTile(tile_shape) &&
-      (kind == "compute_fragment" || rank != 2))
+      (kind == "compute_fragment" ||
+       (rank != 2 && !(rank == 1 && storage_policy == TileCoveragePolicy::kSingletonAxes))))
     ThrowUnsupported(
         "non-32x32 physical tiles require rank-2 Tensor and shared buffers");
   TileCoveragePolicy policy = kind == "compute_fragment"

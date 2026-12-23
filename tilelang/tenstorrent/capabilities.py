@@ -193,8 +193,10 @@ def lower_capability(
             ):
                 return reject("Unsupported GEMM physical tile combination")
         elif operation == "reduce":
-            if not keepdims or reduction_kind == "min" or (tile[0] < 16 and (tile != (8, 32) or reduction_axis != 1)):
-                return reject("Subtile reduction requires supported axis, keepdims and sum/max")
+            if reduction_kind == "min" or (tile[0] < 16 and (tile != (8, 32) or reduction_axis != 1)):
+                return reject("Subtile reduction requires supported axis and sum/max")
+            if not keepdims and reduction_axis == 1 and tile[0] != tile[1]:
+                return reject("Rectangular row reductions require keepdims")
         elif operation not in ("copy", "elementwise", "fill", "typecast"):
             return reject("This operation requires 32x32 physical tiles")
         if tile[0] < 16 and tile[1] == 16 and (operation != "copy" or input_dtype != output_dtype):

@@ -94,8 +94,9 @@ private:
         auto axis = op->annotations.Get("tt.reduce_axis");
         int singleton = SingletonAxis(output.value()->buffer);
         if (source && source.value()->buffer->shape.size() == 2 &&
-            singleton >= 0 && axis &&
-            Downcast<IntImm>(*axis)->value == singleton) {
+            (output.value()->buffer->shape.size() == 1 ||
+             (singleton >= 0 && axis &&
+              Downcast<IntImm>(*axis)->value == singleton))) {
           reduced_.insert(output.value()->buffer);
           VisitExpr(op->args[1]);
           return;
@@ -132,8 +133,8 @@ PrimFunc InferLayout(PrimFunc func) {
   ReductionStorage storage;
   for (const auto &metadata : table.value()) {
     if (metadata.defined() && metadata->buffer.defined() &&
-        metadata->kind == "logical_dfb_candidate" &&
-        SingletonAxis(metadata->buffer) >= 0) {
+        (metadata->buffer->shape.size() == 1 ||
+         SingletonAxis(metadata->buffer) >= 0)) {
       storage(func->body);
       break;
     }

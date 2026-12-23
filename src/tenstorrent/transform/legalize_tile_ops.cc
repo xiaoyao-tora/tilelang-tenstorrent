@@ -1211,10 +1211,10 @@ private:
               "Reduction output must use input dtype or float32 accumulation");
       const auto &tile = Tile(reduce->src);
       if (!IsDefaultTile(tile))
-        Require(keepdims && reduce->clear && !reduce->type->IsMin() &&
-                    SupportsReductionTile(tile, reduce->dim),
-                "subtile reduction requires supported axis, keepdims and clear "
-                "sum/max");
+        Require(reduce->clear && !reduce->type->IsMin() &&
+                    SupportsReductionTile(tile, reduce->dim, keepdims),
+                "subtile reduction requires supported axis and clear sum/max; "
+                "use keepdims for rectangular row reductions");
       Require(ffi::StructuralEqual()(tile, Tile(reduce->dst)),
               "reduction requires matching physical tile shapes");
       Annotations annotations = ComputeAnnotations(reduce->dst, "reduce");

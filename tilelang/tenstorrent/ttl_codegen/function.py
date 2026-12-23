@@ -28,6 +28,21 @@ from .stmt import TTLStatementEmitterMixin
 from .types import TTLTypeConverter, validate_transfer_alignment
 
 
+def _has_vector_reduction(device_mod):
+    found = False
+
+    def visit(node):
+        nonlocal found
+        if isinstance(node, tirx.Call) and "tt.reduce_axis" in node.annotations:
+            found |= len(node.annotations.get("tt.logical_domain", ())) == 1
+
+    for func in device_mod.functions.values():
+        tirx.stmt_functor.post_order_visit(func.body, visit)
+        if found:
+            return True
+    return False
+
+
 class TTLFunctionEmitter(TTLStatementEmitterMixin):
     def __init__(self, bindings, context, device_mod) -> None:
         self.bindings = bindings
@@ -35,8 +50,11 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.context = context
         self.ctx = context
         self.device_mod = device_mod
-        self.type_converter = TTLTypeConverter(bindings, context)
         self.groups = {int(group.storage_group_id): group for group in device_mod.attrs["tt.dfb_storage_groups"]}
+        # Keep copy-only vectors rank one. A computed vector needs a consistent
+        # two-dimensional view across TRISC, its CBs and the writer.
+        expand_vectors = any(len(group.block_shape_in_tiles) == 1 for group in self.groups.values()) and _has_vector_reduction(device_mod)
+        self.type_converter = TTLTypeConverter(bindings, context, expand_vectors=expand_vectors)
         self.tensors = {int(tensor.global_arg_index): tensor for tensor in device_mod.attrs["tt.tensor_table"]}
         self.accumulator_descriptors = family_descriptor_map(device_mod, "tt.accumulator_families", "accumulator_id")
         self.compute_value_descriptors = family_descriptor_map(device_mod, "tt.compute_value_families", "value_id")
@@ -202,8 +220,10 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         block = self.groups[dfb_id].block_shape_in_tiles
         indices = plan_tensor_slice(descriptor.shape, descriptor.tile_shape, starts, extents, block, tile_index=self.scalar.tile_index)
         tensor_type = self.bindings.ir.RankedTensorType(self.tensor_arguments[tensor_id].type)
+        if len(descriptor.shape) == 1 and self.type_converter.expand_vectors:
+            indices = (self.scalar.index_constant(0), *indices)
         view_type = self.bindings.ir.RankedTensorType.get(
-            self.type_converter.static_shape(block, "DFB block shape"),
+            self.type_converter.physical_shape(block, "DFB block shape"),
             tensor_type.element_type,
             tensor_type.encoding,
         )
@@ -415,13 +435,23 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             )
             one = self.bindings.ir.FloatAttr.get(self.bindings.ir.F32Type.get(self.context), 1.0)
             scaler = self.bindings.ttl.fill(scaler_type, one)
+            # Axis 0 already places the surviving values in row zero.
+            # Axis 1 leaves them in column zero. A vector needs both the
+            # physical lanes and the tile grid transposed before export.
+            vector = len(self.groups[output].block_shape_in_tiles) == 1
+            transpose = vector and axis == 1
+            reduced_type = output_type
+            if transpose:
+                reduced_type = self.bindings.ir.RankedTensorType.get(list(reversed(output_type.shape)), output_type.element_type)
             value = self.bindings.ttl.reduce(
-                output_type,
+                reduced_type,
                 input_value,
                 scaler,
                 reduce_type,
                 dims,
             )
+            if transpose:
+                value = self.bindings.ttl.transpose(output_type, value)
         elif kind == "transpose" and len(call.args) == 2:
             value = self.bindings.ttl.transpose(
                 self.type_converter.logical_block_type(self.groups[output]),

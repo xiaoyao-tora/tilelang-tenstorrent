@@ -1696,9 +1696,9 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
       Check(reduction == "sum" || reduction == "max" || reduction == "min",
             "unsupported reduction kind");
       if (!IsDefaultTile(output->tile_shape))
-        Check(clear && input.size() == 2 && shape.size() == 2 &&
-                  reduction != "min" &&
-                  SupportsReductionTile(output->tile_shape, axis),
+        Check(clear && input.size() == 2 && reduction != "min" &&
+                  SupportsReductionTile(output->tile_shape, axis,
+                                        shape.size() == 2),
               "unsupported subtile reduction");
       int64_t nan = 0;
       if (auto annotated = call->annotations.Get("tt.nan_propagate"))

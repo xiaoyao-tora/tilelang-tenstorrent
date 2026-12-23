@@ -60,3 +60,37 @@ def test_reject_subtile_geometry(arch):
             lower_and_roundtrip(shared_gemm(*tiles), arch=arch, symbol="main")
     with pytest.raises(NotImplementedError, match="subtile reduction"):
         lower_and_roundtrip(shared_reduce((8, 32), 0), arch=arch, symbol="main")
+
+
+@pytest.mark.parametrize("tile,axis", [((32, 32), 0), ((32, 32), 1), ((16, 16), 0), ((16, 16), 1), ((16, 32), 0), ((32, 16), 0)])
+@pytest.mark.parametrize("kind,dtype", [("sum", "float32"), ("max", "bfloat16")])
+def test_reduce_to_vector(arch, tile, axis, kind, dtype):
+    import numpy as np
+
+    from testing.python.tenstorrent._support.reference import interpret
+
+    assert lower_capability("reduce", arch=arch, tile_shape=tile, reduction_kind=kind, reduction_axis=axis).device_lower
+    program = shared_reduce(tile, axis, kind=kind, dtype=dtype, keepdims=False)
+    artifact, adapter = compile_numeric(program, arch)
+    source = str(artifact)
+    width = 2 if axis else 3
+    length = width * tile[1]
+    assert adapter.tensor_abi[-1].shape == (length,)
+    assert f"shape = [1, {length}]" in source
+    assert ("ttl.transpose" in source) == bool(axis)
+    cpp = _compute(adapter)
+    assert ("transpose_wh_tile(" in cpp) == bool(axis)
+    if axis:
+        assert cpp.index("reduce_tile<") < cpp.index("transpose_wh_tile(")
+    x = np.arange(6 * tile[0] * tile[1], dtype=np.float32).reshape(2 * tile[0], 3 * tile[1]) % 19 - 9
+    device = lower_and_roundtrip(program, arch=arch, symbol="main").restored_tirx
+    actual, _ = interpret(device, [x, np.full((length,), np.nan, "float32")])
+    expected = (np.sum if kind == "sum" else np.max)(x, axis=axis)
+    np.testing.assert_array_equal(actual[-1], expected)
+
+
+@pytest.mark.parametrize("tile", [(8, 32), (16, 32), (32, 16)])
+def test_reject_squeezed_column_without_transpose(arch, tile):
+    assert not lower_capability("reduce", arch=arch, tile_shape=tile, reduction_axis=1).device_lower
+    with pytest.raises(NotImplementedError, match="use keepdims"):
+        lower_and_roundtrip(shared_reduce(tile, 1, keepdims=False), arch=arch, symbol="main")

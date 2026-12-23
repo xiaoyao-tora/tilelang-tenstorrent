@@ -150,3 +150,16 @@ def test_compact_l1_windows(ttnn_module, tt_device, tt_arch):
     )
     result = compile_kernel(overlapping_windows(), tt_arch)(source)
     assert torch.equal(from_device(ttnn, result), torch.cat([x[:, :32], x[:, 16:]], dim=0))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("tile", [(16, 16), (32, 32)])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_reduce_to_vector(ttnn_module, tt_device, tt_arch, tile, axis):
+    from testing.python.tenstorrent._support.subtile import shared_reduce
+
+    ttnn = ttnn_module
+    x = torch.arange(6 * tile[0] * tile[1]).reshape(2 * tile[0], 3 * tile[1]).float() % 19 - 9
+    source = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
+    result = compile_kernel(shared_reduce(tile, axis, dtype="float32", keepdims=False), tt_arch)(source)
+    assert torch.equal(from_device(ttnn, result), x.sum(dim=axis))

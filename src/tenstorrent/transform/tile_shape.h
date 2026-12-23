@@ -49,8 +49,14 @@ inline bool SupportsMatmulTiles(const PhysicalShape &a, const PhysicalShape &b,
   return !tb && m == 32 && n == 32;
 }
 
-inline bool SupportsReductionTile(const PhysicalShape &tile, int axis) {
-  return SupportsElementwiseTile(tile) &&
+inline bool SupportsReductionTile(const PhysicalShape &tile, int axis,
+                                  bool keepdims) {
+  // A squeezed row reduction transposes the first column into a vector.
+  // With rectangular tiles this would require a different physical layout.
+  if (!SupportsElementwiseTile(tile) || (axis != 0 && axis != 1))
+    return false;
+  return (keepdims || axis == 0 ||
+          *tirx::as_const_int(tile[0]) == *tirx::as_const_int(tile[1])) &&
          (*tirx::as_const_int(tile[0]) >= 16 ||
           (*tirx::as_const_int(tile[0]) == 8 && axis == 1));
 }

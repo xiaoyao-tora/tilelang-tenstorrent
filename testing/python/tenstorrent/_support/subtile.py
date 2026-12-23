@@ -26,10 +26,12 @@ def shared_gemm(lhs, rhs, out, *, transpose=False, dtype="bfloat16", output_dtyp
     return main
 
 
-def shared_reduce(tile, axis, *, kind="sum", dtype="bfloat16", output_dtype=None):
+def shared_reduce(tile, axis, *, kind="sum", dtype="bfloat16", output_dtype=None, keepdims=True):
     output_dtype = output_dtype or dtype
     shape = (tile[0] * 2, tile[1] * 3)
     result = (shape[0], 1) if axis == 1 else (1, shape[1])
+    if not keepdims:
+        result = (shape[1 - axis],)
 
     @T.prim_func
     def main(A: T.Tensor(shape, dtype), C: T.Tensor(result, output_dtype)):
