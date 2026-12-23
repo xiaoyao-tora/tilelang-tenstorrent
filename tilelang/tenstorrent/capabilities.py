@@ -67,6 +67,10 @@ def lower_capability(
     rank=2,
     shape_class="static_tile_aligned",
     tile_shape=(32, 32),
+    rhs_tile_shape=None,
+    output_tile_shape=None,
+    transpose_b=False,
+    reduction_axis=1,
     memory_layout="interleaved",
     sharded=False,
     compact=True,
@@ -89,9 +93,9 @@ def lower_capability(
     ``rank`` describes the local input (output for Fill); Tensor copies may
     additionally have leading extent-one slice axes, which remain in the Tensor
     ABI and do not contribute to this local rank. Reduction removes one axis,
-    except ``keepdims=True`` supports rank-2 row reductions into a ``[B, 1]``
-    fragment with physical tile padding.
-    ``static_tile_aligned`` assumes positive static extents, 32-divisible final
+    except ``keepdims=True`` retains a singleton dimension. Shared GEMM
+    accepts independent RHS and output tile shapes, defaulting to the LHS.
+    ``static_tile_aligned`` assumes positive static extents, tile-aligned final
     dimensions, and matching operation-specific shapes. Elementwise means the
     canonical arithmetic/unary expression subset accepted by legalization.
     Value kinds are ``shared``, ``fragment``, ``mixed`` (shared and fragment
@@ -166,14 +170,31 @@ def lower_capability(
     if rank < 1:
         return reject("Device Lower requires positive rank")
     tile = tuple(tile_shape)
-    if len(tile) != 2 or any(type(v) is not int for v in tile) or tile[0] not in (1, 2, 4, 8, 16, 32) or tile[1] not in (16, 32):
-        return reject("Unsupported Tenstorrent physical tile shape")
-    if tile != (32, 32):
+    rhs = tile if rhs_tile_shape is None else tuple(rhs_tile_shape)
+    out = tile if output_tile_shape is None else tuple(output_tile_shape)
+    for pair in (tile, rhs, out):
+        if len(pair) != 2 or any(type(v) is not int for v in pair) or pair[0] not in (1, 2, 4, 8, 16, 32) or pair[1] not in (16, 32):
+            return reject("Unsupported Tenstorrent physical tile shape")
+    if operation != "gemm" and (rhs != tile or out != tile):
+        return reject("Only GEMM accepts different operand tile shapes")
+    if any(pair != (32, 32) for pair in (tile, rhs, out)):
         if rank != 2 or (input_value_kind, output_value_kind) != ("shared", "shared"):
             return reject("Non-32x32 physical tiles require rank-2 Tensor and shared buffers")
         if operation == "transpose":
             if tile != (16, 16):
                 return reject("Transpose requires square 16x16 or 32x32 physical tiles")
+        elif operation == "gemm":
+            m, k = tile
+            inner, n = reversed(rhs) if transpose_b else rhs
+            if not (
+                inner == k
+                and out == (m, n)
+                and ((k == 32 and (n == 32 or m == 16 or (not transpose_b and m == 32))) or (k == 16 and not transpose_b and m == n == 32))
+            ):
+                return reject("Unsupported GEMM physical tile combination")
+        elif operation == "reduce":
+            if not keepdims or reduction_kind == "min" or (tile[0] < 16 and (tile != (8, 32) or reduction_axis != 1)):
+                return reject("Subtile reduction requires supported axis, keepdims and sum/max")
         elif operation not in ("copy", "elementwise", "fill", "typecast"):
             return reject("This operation requires 32x32 physical tiles")
         if tile[0] < 16 and tile[1] == 16 and (operation != "copy" or input_dtype != output_dtype):
@@ -220,8 +241,10 @@ def lower_capability(
     if operation == "reduce":
         if rank < 2 or reduction_kind not in ("sum", "max", "min"):
             return reject("Reduction requires rank >= 2, sum/max/min, and reduction of exactly one axis")
-        if keepdims and (rank != 2 or output_value_kind != "fragment"):
-            return reject("Keepdims Reduction requires rank-2 input and a row fragment output")
+        if keepdims and rank != 2:
+            return reject("Keepdims Reduction requires rank-2 input")
+        if not 0 <= reduction_axis < rank:
+            return reject("Reduction axis out of range")
         if input_dtype != output_dtype and output_dtype != "float32":
             return reject("Reduction output must use input dtype or float32")
         expected_accumulation = "float32" if reduction_kind == "sum" else output_dtype

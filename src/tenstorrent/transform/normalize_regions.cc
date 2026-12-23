@@ -397,11 +397,18 @@ private:
       const Range &range = region->region[axis];
       PrimExpr tile =
           make_const(range->min.dtype(), TileExtent(physical, rank, axis));
+      const PrimExpr &size = region->buffer->shape[axis];
+      // Whole singleton axes represent keepdims results.
+      bool boundary =
+          is_one(size) &&
+          loop_analyzer_.CanProveEqual(range->min, size - range->extent);
       if (!loop_analyzer_.CanProveEqual(floormod(range->min, tile), 0) ||
-          !loop_analyzer_.CanProveEqual(floormod(range->extent, tile), 0)) {
+          (!boundary &&
+           !loop_analyzer_.CanProveEqual(floormod(range->extent, tile), 0))) {
         ThrowUnsupported(
             "Tensor slice for buffer '" + std::string(region->buffer->name) +
-            "' must be tile-aligned on axis " + std::to_string(axis));
+            "' must be tile-aligned on axis " + std::to_string(axis) +
+            ". Partial tiles must end at the Tensor boundary");
       }
     }
   }

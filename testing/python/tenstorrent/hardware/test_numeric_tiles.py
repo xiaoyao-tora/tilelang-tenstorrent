@@ -106,3 +106,34 @@ def test_small_tile_transpose(ttnn_module, tt_device, tt_arch, dtype):
     assert tuple(result.get_tile().tile_shape) == tile
     assert result.dtype == source.dtype
     assert torch.equal(from_device(ttnn, result), x.T)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("transpose", [False, True])
+def test_subtile_matmul(ttnn_module, tt_device, tt_arch, transpose):
+    from testing.python.tenstorrent._support.subtile import shared_gemm
+
+    ttnn = ttnn_module
+    lhs, rhs, out = (16, 32), (16, 32) if transpose else (32, 16), (16, 16)
+    program = shared_gemm(lhs, rhs, out, transpose=transpose)
+    x = (torch.arange(32 * 64).reshape(32, 64) % 3 - 1).bfloat16()
+    y = (torch.arange(64 * 32).reshape(64, 32) % 5 - 2).bfloat16()
+    args = [
+        ttnn.from_torch(value.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
+        for value, tile in [(x, lhs), (y.T if transpose else y, rhs)]
+    ]
+    result = compile_kernel(program, tt_arch)(*args)
+    assert tuple(result.get_tile().tile_shape) == out
+    assert torch.equal(from_device(ttnn, result).float(), x.float() @ y.float())
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("tile,axis", [((8, 32), 1), ((16, 16), 0)])
+def test_subtile_keepdims(ttnn_module, tt_device, tt_arch, tile, axis):
+    from testing.python.tenstorrent._support.subtile import shared_reduce
+
+    ttnn = ttnn_module
+    x = (torch.arange(6 * tile[0] * tile[1]).reshape(2 * tile[0], 3 * tile[1]) % 11 - 5).bfloat16()
+    source = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=tt_device, tile=ttnn.Tile(tile))
+    result = compile_kernel(shared_reduce(tile, axis), tt_arch)(source)
+    assert torch.equal(from_device(ttnn, result).float(), x.float().sum(dim=axis, keepdim=True))

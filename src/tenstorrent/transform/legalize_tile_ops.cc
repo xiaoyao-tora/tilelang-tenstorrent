@@ -127,9 +127,8 @@ void ValidateElementwiseExpression(const Buffer &output,
 
 void ValidateRegion(const BufferRegion &region, const std::string &owner,
                     bool allow_fragment = false, bool require_full = true,
-                    const PhysicalShape &physical = {Integer(32),
-                                                     Integer(32)},
-                    bool allow_singleton = false) {
+                    const PhysicalShape &physical = {Integer(32), Integer(32)},
+                    bool keepdims = false) {
   const Buffer &buffer = region->buffer;
   Require(buffer.scope() == "shared" || buffer.scope() == "shared.dyn" ||
               (allow_fragment && buffer.scope() == "local.fragment"),
@@ -161,7 +160,8 @@ void ValidateRegion(const BufferRegion &region, const std::string &owner,
         extent && extent->value > 0 &&
             (extent->value % TileExtent(physical, buffer->shape.size(), axis) ==
                  0 ||
-             ((allow_singleton || (allow_fragment && buffer.scope() == "local.fragment")) &&
+             ((keepdims ||
+               (allow_fragment && buffer.scope() == "local.fragment")) &&
               extent->value == 1)),
         owner + " requires static positive batch dimensions and "
                 "tile-aligned final axes");
@@ -838,7 +838,8 @@ private:
 Stmt MakeCompute(const BufferRegion &output,
                  const ffi::Array<BufferRegion> &inputs,
                  Annotations annotations, Span span,
-                 bool allow_tensor_output = false) {
+                 bool allow_tensor_output = false,
+                 const ffi::Array<PhysicalShape> &input_tiles = {}) {
   // Layout inference validates shared singleton storage across all uses.
   const auto &kind = Downcast<StringImm>(annotations.at("tt.compute_kind"));
   const auto physical =
@@ -852,7 +853,8 @@ Stmt MakeCompute(const BufferRegion &output,
   ffi::Array<PrimExpr> arguments{output->ToPrimExpr()};
   ffi::Array<ffi::Array<PrimExpr>> input_shapes;
   for (const BufferRegion &input : inputs) {
-    ValidateRegion(input, "compute input", true, false, physical,
+    ValidateRegion(input, "compute input", true, false,
+                   input_tiles.empty() ? physical : input_tiles[input_shapes.size()],
                    kind->value == "elementwise" || kind->value == "typecast");
     arguments.push_back(input->ToPrimExpr());
     ffi::Array<PrimExpr> shape;
@@ -1107,10 +1109,20 @@ private:
                   gemm->c_->shape.size() == 2,
               "GEMM currently requires rank-2 full matrices; batched GEMM is "
               "unsupported");
+      const auto &a = Tile(gemm->a_), &b = Tile(gemm->b_), &c = Tile(gemm->c_);
+      Require(SupportsMatmulTiles(a, b, c, gemm->transA_, gemm->transB_),
+              "unsupported GEMM physical tile combination");
+      if (!IsDefaultTile(a) || !IsDefaultTile(b) || !IsDefaultTile(c))
+        Require(gemm->c_.scope() != "local.fragment" &&
+                    gemm->a_.scope() != "local.fragment" &&
+                    gemm->b_.scope() != "local.fragment",
+                "subtile GEMM requires shared buffers");
       Require(gemm->m_ > 0 && gemm->n_ > 0 && gemm->k_ > 0 &&
-                  gemm->m_ % 32 == 0 && gemm->n_ % 32 == 0 &&
-                  gemm->k_ % 32 == 0,
-              "GEMM M/N/K must be positive multiples of 32");
+                  gemm->m_ % TileExtent(c, 2, 0) == 0 &&
+                  gemm->n_ % TileExtent(c, 2, 1) == 0 &&
+                  gemm->k_ % TileExtent(a, 2, 1) == 0,
+              "GEMM M/N/K must be positive multiples of the physical tile "
+              "dimensions");
       Require((is_zero(gemm->clearAccum_) || is_one(gemm->clearAccum_)) &&
                   gemm->kPack_ == 1 && gemm->wgWait_ == 0 && !gemm->isWgmma_ &&
                   !gemm->isTcgen05_ && !gemm->mbar_.defined() &&
@@ -1159,7 +1171,8 @@ private:
       }
       if (!is_one(gemm->clearAccum_))
         inputs.push_back(gemm->cRegion_);
-      return MakeCompute(gemm->cRegion_, inputs, annotations, span);
+      return MakeCompute(gemm->cRegion_, inputs, annotations, span, false,
+                         {a, b, c});
     }
     if (call->op.same_as(ReduceOp::Get())) {
       ReduceOp reduce = Downcast<ReduceOp>(ParseOperator(call));
@@ -1196,6 +1209,14 @@ private:
       Require(reduce->dst->dtype == reduce->src->dtype ||
                   reduce->dst->dtype == DataType::Float(32),
               "Reduction output must use input dtype or float32 accumulation");
+      const auto &tile = Tile(reduce->src);
+      if (!IsDefaultTile(tile))
+        Require(keepdims && reduce->clear && !reduce->type->IsMin() &&
+                    SupportsReductionTile(tile, reduce->dim),
+                "subtile reduction requires supported axis, keepdims and clear "
+                "sum/max");
+      Require(ffi::StructuralEqual()(tile, Tile(reduce->dst)),
+              "reduction requires matching physical tile shapes");
       Annotations annotations = ComputeAnnotations(reduce->dst, "reduce");
       annotations.Set("tt.reduce_axis", Integer(reduce->dim));
       annotations.Set("tt.reduce_kind",

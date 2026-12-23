@@ -452,15 +452,17 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         Widen both panels before matmul for FP32 consumers. Casting a BF16
         product would round first and can form an illegal mixed ttl.compute.
         """
-        if lhs.type.element_type != declared_type.element_type:
-            tile = self.bindings.ttcore.ir.TileType.maybe_downcast(declared_type.element_type)
-            if tile.data_type_as_int == int(self.bindings.ttcore.DataType.Float32):
-                lhs, rhs = self.widen_block(lhs), self.widen_block(rhs)
-        operand_type = lhs.type.element_type
-        matmul_type = self.bindings.ir.RankedTensorType.get(
-            list(map(int, declared_type.shape)),
-            operand_type,
-        )
+        tile_type = self.bindings.ttcore.ir.TileType
+        result_tile = tile_type.maybe_downcast(declared_type.element_type)
+        lhs_tile = tile_type.maybe_downcast(lhs.type.element_type)
+        if lhs_tile.data_type_as_int != result_tile.data_type_as_int and result_tile.data_type_as_int == int(
+            self.bindings.ttcore.DataType.Float32
+        ):
+            lhs, rhs = self.widen_block(lhs), self.widen_block(rhs)
+            lhs_tile = tile_type.maybe_downcast(lhs.type.element_type)
+        # Result geometry is M×N, independent of the M×K left operand.
+        operand_type = tile_type.get(self.context, *result_tile.shape, lhs_tile.data_type_as_int)
+        matmul_type = self.bindings.ir.RankedTensorType.get(list(map(int, declared_type.shape)), operand_type)
         value = self.bindings.ttl.matmul(
             matmul_type,
             lhs,

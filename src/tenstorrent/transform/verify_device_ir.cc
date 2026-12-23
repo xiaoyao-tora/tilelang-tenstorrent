@@ -1365,8 +1365,10 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   auto shape = ComputeShape(call, "tt.logical_domain");
   VerifyTileGrid(shape, output->block_shape_in_tiles, "dfb_compute output",
                  output->tile_shape);
+  ffi::String kind = ComputeString(call, "tt.compute_kind");
   for (const auto &operand : operands) {
-    Check(ffi::StructuralEqual()(operand->tile_shape, output->tile_shape),
+    Check(kind == "gemm" ||
+              ffi::StructuralEqual()(operand->tile_shape, output->tile_shape),
           "dfb_compute physical tile shape mismatch");
     Check(operand->storage_format.empty() || IsDefaultTile(operand->tile_shape),
           "BFP compute requires 32x32 tiles");
@@ -1378,7 +1380,6 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   if (maps_value.has_value())
     Check(maps.size() + 1 == operands.size(),
           "dfb_compute access maps must cover every input operand");
-  ffi::String kind = ComputeString(call, "tt.compute_kind");
   Check(SupportsTileCompute(output->tile_shape, kind, output->element_dtype),
         "unsupported compute for physical tile shape");
   auto input_shapes_value = call->annotations.Get("tt.input_shapes");
@@ -1634,7 +1635,9 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
                accumulation == dtype),
           "unsupported accumulation dtype");
     if (!clear) {
-      Check(operands.back()->element_dtype == output->element_dtype &&
+      Check(ffi::StructuralEqual()(operands.back()->tile_shape,
+                                   output->tile_shape) &&
+                operands.back()->element_dtype == output->element_dtype &&
                 ffi::StructuralEqual()(operands.back()->block_shape_in_tiles,
                                        output->block_shape_in_tiles),
             "accumulation input must match output DFB");
@@ -1665,6 +1668,10 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
               tb = ComputeInteger(call, "tt.transpose_b");
       Check((ta == 0 || ta == 1) && (tb == 0 || tb == 1),
             "GEMM transpose flags must be Boolean");
+      Check(SupportsMatmulTiles(operands[1]->tile_shape,
+                                operands[2]->tile_shape, output->tile_shape, ta,
+                                tb),
+            "unsupported GEMM physical tile combination");
       auto a = operands[1]->block_shape_in_tiles,
            b = operands[2]->block_shape_in_tiles;
       auto c = output->block_shape_in_tiles;
@@ -1687,6 +1694,11 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
       ffi::String reduction = ComputeString(call, "tt.reduce_kind");
       Check(reduction == "sum" || reduction == "max" || reduction == "min",
             "unsupported reduction kind");
+      if (!IsDefaultTile(output->tile_shape))
+        Check(clear && input.size() == 2 && shape.size() == 2 &&
+                  reduction != "min" &&
+                  SupportsReductionTile(output->tile_shape, axis),
+              "unsupported subtile reduction");
       int64_t nan = 0;
       if (auto annotated = call->annotations.Get("tt.nan_propagate"))
         nan = RequireStaticInteger(Downcast<PrimExpr>(annotated.value()),
@@ -5110,6 +5122,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 TileExtent(tensor->tile_shape, tensor->shape.size(), axis);
             auto count = RequireStaticInteger(
                 dfb->block_shape_in_tiles[axis - leading], "DFB tile count");
+            if (is_one(tensor->shape[axis]) && is_one(extent) && count == 1 &&
+                is_zero(start))
+              continue;
             Check((!as_const_int(start) || *as_const_int(start) % tile == 0) &&
                       as_const_int(extent) &&
                       *as_const_int(extent) % tile == 0 &&

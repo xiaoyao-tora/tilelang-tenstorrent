@@ -30,6 +30,31 @@ inline bool SupportsElementwiseTile(const PhysicalShape &tile) {
                                   *tirx::as_const_int(tile[1]) == 32);
 }
 
+// Match the operand layouts implemented by TT-Lang's subtile matmul.
+// K is the physical inner dimension, including for transposed storage.
+inline bool SupportsMatmulTiles(const PhysicalShape &a, const PhysicalShape &b,
+                                const PhysicalShape &c, bool ta, bool tb) {
+  if (IsDefaultTile(a) && IsDefaultTile(b) && IsDefaultTile(c))
+    return true;
+  if (ta || !SupportsElementwiseTile(a) || !SupportsElementwiseTile(b) ||
+      !SupportsElementwiseTile(c))
+    return false;
+  int64_t m = *tirx::as_const_int(a[0]), k = *tirx::as_const_int(a[1]);
+  int64_t n = *tirx::as_const_int(b[tb ? 0 : 1]);
+  if (*tirx::as_const_int(b[tb ? 1 : 0]) != k ||
+      *tirx::as_const_int(c[0]) != m || *tirx::as_const_int(c[1]) != n)
+    return false;
+  if (k == 32)
+    return n == 32 || m == 16 || (!tb && m == 32);
+  return !tb && m == 32 && n == 32;
+}
+
+inline bool SupportsReductionTile(const PhysicalShape &tile, int axis) {
+  return SupportsElementwiseTile(tile) &&
+         (*tirx::as_const_int(tile[0]) >= 16 ||
+          (*tirx::as_const_int(tile[0]) == 8 && axis == 1));
+}
+
 // Transpose currently preserves the physical tile shape.
 inline bool SupportsTileCompute(const PhysicalShape &tile,
                                 const ffi::String &kind, DataType dtype) {
@@ -40,8 +65,8 @@ inline bool SupportsTileCompute(const PhysicalShape &tile,
   if (kind == "transpose")
     return (dtype == DataType::BFloat(16) || dtype == DataType::Float(32)) &&
            *tirx::as_const_int(tile[0]) == *tirx::as_const_int(tile[1]);
-  return kind == "copy" || kind == "elementwise" || kind == "fill" ||
-         kind == "typecast";
+  return kind == "gemm" || kind == "reduce" || kind == "copy" ||
+         kind == "elementwise" || kind == "fill" || kind == "typecast";
 }
 
 constexpr const char *kTensorTileShapes = "tt.tensor_tile_shapes";

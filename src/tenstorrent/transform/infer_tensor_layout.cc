@@ -3,6 +3,8 @@
  * \brief Infer the tiled Tenstorrent frontend layout.
  */
 
+#include "../../op/copy.h"
+#include "../../op/utils.h"
 #include "tensor_layout_utils.h"
 #include "tile_shape.h"
 
@@ -44,7 +46,6 @@ class ReductionStorage : public StmtExprVisitor {
 public:
   TileCoveragePolicy Coverage(const TTBufferMetadata &metadata) const {
     if (metadata.defined() && metadata->buffer.defined() &&
-        metadata->kind == "logical_dfb_candidate" &&
         reduced_.count(metadata->buffer) &&
         !other_uses_.count(metadata->buffer->data))
       return TileCoveragePolicy::kSingletonAxes;
@@ -62,6 +63,15 @@ private:
   }
 
   void VisitExpr_(const CallNode *op) final {
+    // A copy of the full logical reduction result preserves its valid axes.
+    if (!reduced_.empty() && op->op.same_as(Copy::Get())) {
+      Copy copy = Downcast<Copy>(ParseOperator(ffi::GetRef<Call>(op)));
+      if (reduced_.count(copy->src) &&
+          ffi::StructuralEqual()(copy->src->shape, copy->dst->shape)) {
+        reduced_.insert(copy->dst);
+        return;
+      }
+    }
     if (in_elementwise_ && op->op.same_as(compute_broadcast()) &&
         op->args.size() == 2) {
       auto load = op->args[0].as<BufferLoad>();

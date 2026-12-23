@@ -45,9 +45,9 @@ def plan_tensor_layout(tensor, launch_grid) -> TensorLayoutPlan:
         raise ValueError("Tensor and launch extents must be positive")
     if len(tile) != 2 or tile[0] not in (1, 2, 4, 8, 16, 32) or tile[1] not in (16, 32):
         raise NotImplementedError("Unsupported physical Tensor tile shape")
-    if any(extent % tile_size for extent, tile_size in zip(shape[-2:], tile)):
+    if any(extent != 1 and extent % tile_size for extent, tile_size in zip(shape[-2:], tile)):
         raise NotImplementedError("TTL basic Tensor ABI requires whole tiles without tail padding")
-    expected = shape[:-2] + tuple(extent // tile_size for extent, tile_size in zip(shape[-2:], tile))
+    expected = shape[:-2] + tuple(1 + (extent - 1) // tile_size for extent, tile_size in zip(shape[-2:], tile))
     if grid != expected:
         raise ValueError("Tensor logical shape disagrees with tile-grid metadata")
     if str(tensor.memory_space) != "dram" or str(tensor.memory_layout) != "interleaved" or tensor.shard_spec is not None:
@@ -78,7 +78,7 @@ def plan_tensor_slice(shape, tile_shape, offsets, extents, block_shape, *, tile_
     for offset, extent, size, scale in zip(offsets, extents, shape, scales):
         if extent <= 0 or extent > int(size):
             raise ValueError("Tensor slice is outside the logical domain")
-        if extent % scale:
+        if extent % scale and int(size) != 1:
             raise NotImplementedError("Tensor slice requires tile-aligned extents")
         if isinstance(offset, (int, tirx.IntImm)):
             if int(offset) < 0 or int(offset) + extent > int(size):
@@ -91,7 +91,7 @@ def plan_tensor_slice(shape, tile_shape, offsets, extents, block_shape, *, tile_
             indices.append(int(offset) // scale)
         else:
             indices.append(offset // scale if scale != 1 else offset)
-    transfer_shape = tuple(extent // scale for extent, scale in zip(extents, scales))[leading:]
+    transfer_shape = tuple(1 + (extent - 1) // scale for extent, scale in zip(extents, scales))[leading:]
     if transfer_shape != block:
         raise ValueError("Tensor slice tile shape must match the unit-transaction DFB block")
     return tuple(indices)
