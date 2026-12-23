@@ -264,7 +264,10 @@ TTL emission rejects unsupported strides even when the logical payload fits
 in L1. This restriction applies to reads from DRAM, including BFP storage.
 
 Pass `tile=ttnn.Tile((16, 32))` when uploading the inputs in this example.
-The adapter validates the physical dimensions of inputs and outputs.
+The adapter checks the physical dimensions and face order of inputs and
+outputs, including preallocated outputs and default 32×32 tiles. TTNN must
+expose the tile with both `transpose_of_faces` and `transpose_within_face`
+set to false. A transposed physical layout needs a separate conversion.
 TTNN 0.77.0 lacks a tile argument on `empty`, so automatic allocation for
 non-default geometry uploads a zero tensor. Supply a preallocated output
 to avoid this transfer.

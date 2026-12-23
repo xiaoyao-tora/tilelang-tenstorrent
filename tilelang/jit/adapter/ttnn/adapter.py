@@ -143,12 +143,19 @@ class TTNNKernelAdapter(BaseKernelAdapter):
             raise ValueError(f"Tenstorrent argument {index} must use ttnn.TILE_LAYOUT")
         get_tile = getattr(tensor, "get_tile", None)
         tile = get_tile() if callable(get_tile) else getattr(tensor, "tile", None)
-        if tile is None and abi.tile_shape != (32, 32):
+        if tile is None:
             raise ValueError(f"Cannot verify physical tile of Tenstorrent argument {index}")
-        if tile is not None:
-            actual_tile = tuple(map(int, tile.tile_shape))
-            if actual_tile != abi.tile_shape:
-                raise ValueError(f"Tenstorrent argument {index} tile mismatch: expected {abi.tile_shape}, got {actual_tile}")
+        actual_tile = tuple(map(int, tile.tile_shape))
+        if actual_tile != abi.tile_shape:
+            raise ValueError(f"Tenstorrent argument {index} tile mismatch: expected {abi.tile_shape}, got {actual_tile}")
+        # TensorABI and generated CB descriptors use the default face order,
+        # even for a square tile whose dimensions survive a transpose.
+        for flag in ("transpose_of_faces", "transpose_within_face"):
+            transposed = getattr(tile, flag, None)
+            if transposed is None:
+                raise ValueError(f"Cannot verify physical tile of Tenstorrent argument {index}: missing {flag}")
+            if transposed:
+                raise ValueError(f"Tenstorrent argument {index} requires the default tile orientation, got {flag}=True")
         actual_memory = str(tensor.memory_config().buffer_type).lower()
         if abi.memory_space not in actual_memory:
             raise ValueError(

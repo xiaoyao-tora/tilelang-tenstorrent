@@ -28,11 +28,16 @@ class _Device:
         return self._identifier
 
 
+def _tile(shape):
+    return SimpleNamespace(tile_shape=shape, transpose_of_faces=False, transpose_within_face=False)
+
+
 class _Tensor:
     def __init__(self, shape, dtype, layout, device, memory_config):
         self.shape = tuple(shape)
         self.dtype = dtype
         self.layout = layout
+        self.tile = _tile((32, 32))
         self._device = device
         self._memory_config = memory_config
 
@@ -85,6 +90,7 @@ def _artifact(storage_formats=None):
 def _fake_ttnn():
     module = SimpleNamespace()
     module.Tensor = _Tensor
+    module.Tile = _tile
     module.float32 = object()
     module.bfloat16 = object()
     module.bfloat8_b = object()
@@ -352,7 +358,6 @@ def test_ttnn_physical_tile_allocation_and_validation(monkeypatch):
         return result
 
     ttnn.from_torch = upload
-    ttnn.Tile = lambda dims: SimpleNamespace(tile_shape=dims)
     tensors = [adapter._allocate_output(abi, device) for abi in adapter.tensor_abi]
     output = adapter(*tensors[:2])
     assert output.get_tile().tile_shape == shape
@@ -361,6 +366,52 @@ def test_ttnn_physical_tile_allocation_and_validation(monkeypatch):
     with pytest.raises(ValueError, match="argument 2 tile mismatch"):
         adapter(*tensors)
     del tensors[0].get_tile
+    del tensors[0].tile
     with pytest.raises(ValueError, match="Cannot verify physical tile"):
         adapter(*tensors)
     assert len(compiled.calls) == 2
+
+
+@pytest.mark.parametrize("shape", [(32, 32), (16, 16)])
+@pytest.mark.parametrize("index", [0, 2])
+@pytest.mark.parametrize("flag", ["transpose_of_faces", "transpose_within_face"])
+def test_ttnn_rejects_transposed_tile_before_dispatch(monkeypatch, shape, index, flag):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    adapter.tensor_abi = tuple(replace(abi, tile_shape=shape) for abi in adapter.tensor_abi)
+    device = _Device()
+    tensors = [_Tensor((32, 32), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for _ in range(3)]
+    for tensor in tensors:
+        tensor.tile = ttnn.Tile(shape)
+    setattr(tensors[index].tile, flag, True)
+    with pytest.raises(ValueError, match=f"argument {index}.*{flag}"):
+        adapter(*tensors)
+    assert compiled.calls == []
+
+
+@pytest.mark.parametrize("shape", [(32, 32), (16, 16)])
+def test_ttnn_real_tile_orientation(monkeypatch, shape):
+    real_ttnn = pytest.importorskip("ttnn")
+    normal = real_ttnn.Tile(shape)
+    transposed = real_ttnn.Tile(shape, True)
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    adapter.tensor_abi = tuple(replace(abi, tile_shape=shape) for abi in adapter.tensor_abi)
+    device = _Device()
+    tensors = [_Tensor((32, 32), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG) for _ in range(3)]
+    for tensor in tensors:
+        tensor.get_tile = lambda: normal
+    assert adapter(*tensors) is tensors[-1]
+    tensors[0].get_tile = lambda: transposed
+    with pytest.raises(ValueError, match="argument 0.*transpose"):
+        adapter(*tensors)
+    assert len(compiled.calls) == 1
+
+
+def test_ttnn_requires_verifiable_default_tile(monkeypatch):
+    adapter, compiled, ttnn = _adapter(monkeypatch)
+    device = _Device()
+    tensor = _Tensor((32, 32), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    for tile in (None, SimpleNamespace(tile_shape=(32, 32))):
+        tensor.tile = tile
+        with pytest.raises(ValueError, match="Cannot verify physical tile"):
+            adapter(tensor, tensor)
+    assert compiled.calls == []
