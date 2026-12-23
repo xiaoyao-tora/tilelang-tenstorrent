@@ -5,6 +5,7 @@ import re
 
 import pytest
 
+from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_gemm_accumulators import program as repeated_update
 from tilelang import tvm
 from tilelang.tenstorrent import codegen, lower_tenstorrent_ir, ttlang_adapter
 from tilelang.tenstorrent import language as T
@@ -36,7 +37,7 @@ def test_required_full_fp32_is_rejected_before_optional_bindings(monkeypatch):
     from tilelang.tenstorrent.ttl_codegen import module
     from tilelang.tenstorrent.ttl_codegen.artifact import TenstorrentTTLModuleNode, build_module_metadata
 
-    device = lower_tenstorrent_ir(tvm.IRModule({"main": mixed_gemm_program(96)}), TARGET)
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": repeated_update()}), TARGET)
 
     def unexpected_load():
         pytest.fail("unsupported precision must be rejected before loading TT-Lang")
@@ -53,7 +54,7 @@ def test_required_full_fp32_is_rejected_before_optional_bindings(monkeypatch):
 
 
 def test_mixed_gemm_rejects_unprovable_full_fp32():
-    device = lower_tenstorrent_ir(tvm.IRModule({"main": mixed_gemm_program(96)}), TARGET)
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": repeated_update()}), TARGET)
     with pytest.raises(NotImplementedError, match="hard-require API"):
         codegen.build_ttl_without_compile(device, TARGET)
 
@@ -95,7 +96,7 @@ def test_mixed_attention_unit_trip_loops():
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
-@pytest.mark.parametrize("size", [32, 64])
+@pytest.mark.parametrize("size", [32, 64, 96, 160])
 @pytest.mark.parametrize("output_dtype, transpose", [("bfloat16", False), ("float32", False), ("bfloat16", True)])
 def test_full_k_before_export(arch, size, output_dtype, transpose):
     from testing.python.tenstorrent._support.numeric import compile_numeric
@@ -105,6 +106,11 @@ def test_full_k_before_export(arch, size, output_dtype, transpose):
     (block,) = artifact.metadata.dst_gemm.blocks
     assert block.slots == (size // 32) ** 2
     assert block.k == size // 32
+    covered = []
+    for row, col, height, width in block.subblocks():
+        assert 1 <= height * width <= 4
+        covered.extend((row + i) * block.n + col + j for i in range(height) for j in range(width))
+    assert covered == list(range(block.slots))
     source = str(artifact)
     assert block.transpose_rhs == transpose
     assert source.index("ttl.tile_matmul_block") < source.index("ttl.tile_store")

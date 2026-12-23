@@ -58,9 +58,36 @@ def test_rectangular_gemm(arch, k, transpose_rhs, monkeypatch):
     assert _compile(artifact, monkeypatch).count("matmul_block(") == 1
 
 
-def test_fused_result_must_fit_fp32_dst():
-    with pytest.raises(NotImplementedError, match="matmul_full_fp32=required"):
-        _build(make_matmul_bias(size=96))
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_fused_result_subblocks(arch, monkeypatch):
+    artifact = _build(make_matmul_bias(size=96), arch)
+    assert list(artifact.metadata.dst_gemm.blocks[0].subblocks()) == [(row, 0, 1, 3) for row in range(3)]
+    assert _compile(artifact, monkeypatch).count("matmul_block(") == 3
+
+
+@pytest.mark.parametrize("fault", ["output", "offset", "partial_k"])
+def test_verify_subblock_addresses(monkeypatch, fault):
+    artifact = _build(make_matmul_bias(size=96))
+    verify = ttlang_adapter.verify_dst_gemm
+
+    def corrupt(api, module, plan):
+        func = next(f for f in module.body.operations if f.attributes["sym_name"].value == plan.symbol)
+        ops = list(func.body.blocks[0].operations)
+        second = [i for i, op in enumerate(ops) if op.operation.name == "ttkernel.mm_block_init"][1]
+        loop = next(op for op in ops[second:] if op.operation.name == "scf.for")
+        if fault == "output":
+            pack = next(op for op in ops[second:] if op.operation.name == "ttkernel.pack_tile")
+            pack.operands[2] = pack.operands[0]
+        elif fault == "offset":
+            mm = next(op for op in loop.body.operations if op.operation.name == "ttkernel.matmul_block")
+            mm.operands[2] = loop.body.arguments[0]
+        else:
+            loop.operands[1] = loop.operands[2]
+        verify(api, module, plan)
+
+    monkeypatch.setattr(ttlang_adapter, "verify_dst_gemm", corrupt)
+    with pytest.raises(RuntimeError, match="TTKernel DST GEMM verification failed"):
+        _compile(artifact, monkeypatch)
 
 
 @pytest.mark.parametrize(

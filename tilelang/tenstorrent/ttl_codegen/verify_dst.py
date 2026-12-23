@@ -197,7 +197,7 @@ def _verify_blocks(seq, plan, checked_cb):
     # Track its whole lifetime, including reuse before or after the GEMM.
     results = set()
     for gemm in plan.blocks:
-        _require(len(gemm.physical_cbs) == 3 and 0 < gemm.slots <= 4, "invalid GEMM allocation or slot range")
+        _require(len(gemm.physical_cbs) == 3 and min(gemm.m, gemm.n, gemm.k) > 0, "invalid GEMM allocation or dimensions")
         results.add(checked_cb(gemm.physical_cbs[2], "float32", gemm.slots))
 
     def visit(block, allowed, packer_on, parent=None, inherited_dst=False, loops=()):
@@ -272,18 +272,42 @@ def _verify_blocks(seq, plan, checked_cb):
 
 
 def _verify_transaction(seq, plan, lhs, rhs, output, cbs=None, sizes=None):
-    transpose_rhs = not isinstance(plan, DstGemm) and plan.transpose_rhs
-    dims = (int(transpose_rhs), plan.n, plan.m, plan.k)
     seq.take("ttkernel.cb_reserve_back", output, plan.slots)
+    if isinstance(plan, DstGemm):
+        _verify_section(seq, plan, lhs, rhs, output, 0, 0, plan.m, plan.n, cbs, sizes)
+    else:
+        covered = 0
+        for row, col, height, width in plan.subblocks():
+            _require(0 < height * width <= 4 and col + width <= plan.n, "invalid DST subblock")
+            _require(height == 1 or width == plan.n, "non-contiguous DST subblock")
+            _require(row * plan.n + col == covered, "missing or overlapping GEMM output")
+            _verify_section(seq, plan, lhs, rhs, output, row, col, height, width)
+            covered += height * width
+        _require(covered == plan.slots, "incomplete GEMM output")
+    seq.take("ttkernel.cb_push_back", output, plan.slots)
+
+
+def _verify_section(seq, plan, lhs, rhs, output, row, col, height, width, cbs=None, sizes=None):
+    transpose_rhs = not isinstance(plan, DstGemm) and plan.transpose_rhs
+    dims = (int(transpose_rhs), width, height, plan.k)
     seq.take("ttkernel.mm_block_init", lhs, rhs, output, *dims)
     seq.take("ttkernel.tile_regs_acquire")
     seq.take("ttkernel.mm_block_init_short", lhs, rhs, *dims)
 
     def matmul(block, kt):
-        rhs_index = kt
-        if not transpose_rhs and plan.k > 1 and plan.n > 1:
-            rhs_index = block.take("arith.muli", kt, plan.n).result
-        block.take("ttkernel.matmul_block", lhs, rhs, kt, rhs_index, 0, *dims)
+        def panel_index(base, stride):
+            if isinstance(kt, int):
+                return base + kt * stride
+            step = kt if stride == 1 else block.take("arith.muli", kt, stride).result
+            return step if base == 0 else block.take("arith.addi", step, base).result
+
+        left = panel_index(row * plan.k, 1)
+        if transpose_rhs and row == col and block.name == "ttkernel.matmul_block":
+            # The two panel offsets coincide and CSE may reuse the LHS index.
+            right = left
+        else:
+            right = panel_index(col * plan.k, 1) if transpose_rhs else panel_index(col, plan.n)
+        block.take("ttkernel.matmul_block", lhs, rhs, left, right, 0, *dims)
 
     def stage(block, _):
         for i in plan.waits:
@@ -298,10 +322,12 @@ def _verify_transaction(seq, plan, lhs, rhs, output, cbs=None, sizes=None):
         seq.reduction(plan.k, matmul)
     seq.take("ttkernel.tile_regs_commit")
     seq.take("ttkernel.tile_regs_wait")
-    if seq.name == "ttkernel.pack_tile_block":
-        seq.take("ttkernel.pack_tile_block", 0, output, plan.slots)
+    start = row * plan.n + col
+    if not start and seq.name == "ttkernel.pack_tile_block":
+        seq.take("ttkernel.pack_tile_block", 0, output, height * width)
     else:
-        for index in range(plan.slots):
-            seq.take("ttkernel.pack_tile", index, output, index)
+        for index in range(height * width):
+            pack = seq.take("ttkernel.pack_tile", index, output, start + index)
+            if start:
+                _require(pack.attributes["out_of_order"].value, "subblock pack requires an absolute output index")
     seq.take("ttkernel.tile_regs_release")
-    seq.take("ttkernel.cb_push_back", output, plan.slots)

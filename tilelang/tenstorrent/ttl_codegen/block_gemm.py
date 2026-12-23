@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from tvm import tirx
 
 from .. import transform
+from .bindings import ensure_tensor_dialect
 from .resources import column_values, family_descriptor_map, resource_alias_prologue, resolve_resource_operand, stream_selector
 
 
@@ -27,6 +28,14 @@ class BlockGemm:
     @property
     def slots(self):
         return self.m * self.n
+
+    def subblocks(self):
+        """Consecutive output ranges, each fitting double-buffered FP32 DST."""
+        width = min(4, self.n)
+        height = 4 // width
+        for row in range(0, self.m, height):
+            for col in range(0, self.n, width):
+                yield row, col, min(height, self.m - row), min(width, self.n - col)
 
 
 @dataclass(frozen=True)
@@ -186,7 +195,7 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
             if transpose_rhs:
                 r, n = n, r
             shape = (32 * m, 32 * n)
-            if r != k or k != int(desc.full_k_tiles) or not 0 < m * n <= 4:
+            if r != k or k != int(desc.full_k_tiles) or min(m, n) <= 0:
                 return None
             if tuple(int(d.extent) for d in desc.accumulator_region.region) != shape:
                 return None
@@ -223,14 +232,25 @@ def emit_block_gemm(emitter, a, b):
     # TT-Lang renumbers compiler-allocated DFBs before physical CB assignment.
     cb.owner.attributes["tilelang.gemm_result"] = ir.IntegerAttr.get(ir.IndexType.get(), ordinal)
     reserved = ttl.cb_reserve(typ, cb)
-    section = ttl.dst_section()
-    with ir.InsertionPoint(ir.Block.create_at_start(section.body, [])):
-        ttl.tile_matmul_block(lhs.type.element_type, lhs, rhs, index(0), transpose_rhs=plan.transpose_rhs)
-        # As in emit_dst_gemm, tile_store reads the explicit DST slot. Do not
-        # stage a BF16 matmul result and widen it after rounding.
-        tile = unrealized_conversion_cast([typ.element_type], [])
-        for slot in range(plan.slots):
-            ttl.tile_store(tile, reserved, [index(slot // plan.n), index(slot % plan.n)], index(slot))
-        ttl.yield_([])
+
+    def panel(value, offsets, shape):
+        if list(value.type.shape) == shape:
+            return value
+        ensure_tensor_dialect(emitter.bindings, emitter.context)
+        view = ir.RankedTensorType.get(shape, value.type.element_type)
+        return emitter.bindings.tensor.extract_slice(view, value, [], [], [], offsets, shape, [1, 1])
+
+    for row, col, height, width in plan.subblocks():
+        x = panel(lhs, [row, 0], [height, plan.k])
+        y = panel(rhs, [col, 0], [width, plan.k]) if plan.transpose_rhs else panel(rhs, [0, col], [plan.k, width])
+        section = ttl.dst_section()
+        with ir.InsertionPoint(ir.Block.create_at_start(section.body, [])):
+            ttl.tile_matmul_block(lhs.type.element_type, x, y, index(0), transpose_rhs=plan.transpose_rhs)
+            # Pack FP32 only after completing K. Reuse DST from slot zero
+            # while the single reservation spans the full output.
+            tile = unrealized_conversion_cast([typ.element_type], [])
+            for slot in range(height * width):
+                ttl.tile_store(tile, reserved, [index(row + slot // width), index(col + slot % width)], index(slot))
+            ttl.yield_([])
     ttl.cb_push(cb)
     return ttl.attach_cb(typ, ttl.cb_wait(typ, cb), cb)
