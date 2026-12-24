@@ -1113,12 +1113,13 @@ private:
     } else if (call->op.same_as(tenstorrent::compute_value_gemm())) {
       return matches(1) || matches(2);
     } else if (call->op.same_as(tenstorrent::gemm_update()) ||
-               call->op.same_as(tenstorrent::dfb_local_copy()) ||
-               call->op.same_as(tenstorrent::dfb_gather_copy())) {
-      return matches(0) || matches(1) || matches(2);
-    } else if (call->op.same_as(tenstorrent::dfb_collective_reduce())) {
+               call->op.same_as(tenstorrent::dfb_collective_reduce())) {
+      // A GEMM accumulator can have the same numeric ID as a prior panel.
+      // Only the first two operands read DFBs in this loop.
       return matches(0) || matches(1);
-    } else if (call->op.same_as(tenstorrent::dfb_wait()) ||
+    } else if (call->op.same_as(tenstorrent::dfb_local_copy()) ||
+               call->op.same_as(tenstorrent::dfb_gather_copy()) ||
+               call->op.same_as(tenstorrent::dfb_wait()) ||
                call->op.same_as(tenstorrent::dfb_copy_wait()) ||
                call->op.same_as(tenstorrent::dfb_to_tensor_nd())) {
       return matches(0);
