@@ -2485,17 +2485,28 @@ public:
                                        "compute value input ID") ==
                   entry->previous_value_id;
           // An exact completed DFB snapshot may carry the preceding value
-          // across a structured-loop iteration or precision boundary.
+          // across a reduction, loop iteration or precision boundary.
           auto expression = call->annotations.Get("tt.expression");
           if (expression.has_value())
             PostOrderVisit(Downcast<PrimExpr>(expression.value()),
                            [&](const ffi::ObjectRef &object) {
                              const auto *load = object.as<CallNode>();
-                             if (!load || !load->op.same_as(dfb_load()) ||
-                                 load->args.size() != 1)
+                             if (!load || load->args.size() != 1)
                                return;
+                             // Stream formation replaces a direct load with
+                             // a zero-based index into the DFB inputs.
+                             PrimExpr identity = load->args[0];
+                             if (load->op.same_as(dfb_operand())) {
+                               int64_t index = static_integer(
+                                   identity, "compute-value snapshot operand");
+                               // VerifyValueExpression checked the operand
+                               // index against this call's DFB inputs.
+                               identity = call->args[index + 1];
+                             } else if (!load->op.same_as(dfb_load())) {
+                               return;
+                             }
                              int64_t source = static_integer(
-                                 load->args[0], "compute-value snapshot DFB");
+                                 identity, "compute-value snapshot DFB");
                              Check(active_dfb_transactions_.count(source),
                                    "compute-value snapshot has no active "
                                    "transaction");

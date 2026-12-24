@@ -42,6 +42,19 @@ Conservative, single-stage and one-direction transfers keep one loop.
 This scheduling test establishes issue order only. Device overlap and
 throughput still need measurement.
 
+For straight-line BF16 computation, a fragment stored for a reduction
+can feed a later elementwise expression from that same DFB. Lower keeps
+the acquisition live through the last dependent use, so the backend
+can consume the stored result without replaying the producer. An in-place
+accumulator update must read the exact previous value, even when the
+expression refers to its DFB by operand index.
+
+A full, same-dtype fragment copy to native shared BF16 storage can also
+supply a later reduction on the same fragment version. This requires
+complete 32×32 tiles, the current shared generation and a compatible
+TRISC reader. A conversion, overwrite or new fragment version prevents
+reuse. Loop and pipeline lifetimes are handled separately.
+
 For loop-carried compute values, TileLang emits a private two-block CB
 marked `ttl.compiler_allocated` before the pinned TT-Lang synchronization
 pass. The old block stays live until the updated value is stored. The
@@ -246,8 +259,9 @@ underlying TT-Metal implementation.
 UINT8 supports Tensor to shared DFB to Tensor transfer. The writer consumes
 the loaded DFB directly. Compute passthrough and UINT8 arithmetic are rejected.
 A same-format BFP4_B or BFP8_B transfer also bypasses compute when a
-single export is the only consumer of the loaded shared buffer. Other
-readers still require an independent export snapshot. For arithmetic,
+single export is the only consumer of the loaded shared buffer. This
+also applies to straight-line native BF16 transfers with 32×32 tiles.
+Other readers still require an independent export snapshot. For arithmetic,
 a BFP input keeps its logical BF16 interpretation unless the expression
 explicitly uses `T.cast(x, "float32")`, which unpacks directly to FP32.
 Shared BF16 inputs widen before a shared FP32 GEMM, including accumulation
