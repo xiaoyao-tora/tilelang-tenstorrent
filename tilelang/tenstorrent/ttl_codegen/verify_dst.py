@@ -33,10 +33,14 @@ class _Block:
 
     integer = staticmethod(_constant)
 
-    def take(self, name, *operands):
+    def pop(self, name):
         _require(self.name == name, f"expected {name}, found {self.name}")
         op = self.ops[self.pos]
         self.pos += 1
+        return op
+
+    def take(self, name, *operands):
+        op = self.pop(name)
         _require(len(op.operands) == len(operands), f"unexpected {name} operand count")
         for i, (actual, expected) in enumerate(zip(op.operands, operands, strict=True)):
             if isinstance(expected, int):
@@ -87,13 +91,13 @@ def bind_dst_gemm(module, plan: DstGemm | BlockGemms) -> DstGemm | BlockGemms:
             _require(len(set(cbs)) == 3, "aliased physical CBs for live GEMM operands")
             bound.append(replace(gemm, physical_cbs=cbs))
         return replace(plan, blocks=tuple(bound))
-    _require((partial is not None) == plan.private_partial, "missing or unexpected L1 partial")
+    _require((partial is not None) == (plan.private_partial or plan.epilogue is not None), "missing or unexpected L1 partial")
     if partial is not None:
         physical = indices.pop(partial)
         _require(physical not in indices.values(), "aliased L1 partial")
         plan = replace(plan, partial_cb=physical)
-    _require(indices.keys() == {plan.lhs, plan.rhs, plan.output}, "missing or unexpected TRISC DFB binding")
-    _require(len(set(indices.values())) == 3, "aliased physical CBs for live DST GEMM operands")
+    _require(indices.keys() == plan.buffer_tiles.keys(), "missing or unexpected TRISC DFB binding")
+    _require(len(set(indices.values())) == len(indices), "aliased physical CBs for live DST GEMM operands")
     return replace(plan, physical_cbs=tuple(indices.items()))
 
 
@@ -135,14 +139,14 @@ def verify_dst_gemm(ttl_api, module, plan: DstGemm | BlockGemms):
         _verify_blocks(seq, plan, checked_cb)
         return
     indices = dict(plan.physical_cbs)
-    _require(indices.keys() == {plan.lhs, plan.rhs, plan.output}, "missing DFB allocation proof")
+    _require(indices.keys() == plan.buffer_tiles.keys(), "missing DFB allocation proof")
     expected = set(indices.values())
-    if plan.private_partial:
+    if plan.private_partial or plan.epilogue:
         _require(plan.partial_cb is not None and plan.partial_cb not in expected, "invalid L1 partial binding")
         expected.add(plan.partial_cb)
     _require(args.keys() == expected, "physical CB arguments disagree with TTL allocation")
     _require(plan.slots > 0, "invalid DST slot range")
-    sizes = {plan.lhs: plan.m * plan.k, plan.rhs: plan.k * plan.n, plan.output: plan.slots}
+    sizes = plan.buffer_tiles
     cbs = {
         logical: checked_cb(index, plan.output_storage if logical == plan.output else plan.storage, sizes[logical])
         for logical, index in indices.items()
@@ -154,13 +158,18 @@ def verify_dst_gemm(ttl_api, module, plan: DstGemm | BlockGemms):
             loop = seq.take("scf.for", 0, extent, 1)
             outputs.append(seq)
             seq = _Block(loop.regions[0].blocks[0])
+    partial = cbs[plan.output]
+    if plan.private_partial or plan.epilogue:
+        _require(configs[plan.partial_cb].block_count == 1, "expected one partial block")
+        partial = checked_cb(plan.partial_cb, "float32" if plan.private_partial else "bfloat16", plan.slots)
     if plan.use_l1:
-        if plan.private_partial:
-            _require(configs[plan.partial_cb].block_count == 1, "expected one FP32 partial block")
-        partial = checked_cb(plan.partial_cb, "float32", plan.slots) if plan.private_partial else cbs[plan.output]
         _verify_l1_transaction(seq, plan, cbs, sizes, partial)
     else:
-        _verify_transaction(seq, plan, cbs[plan.lhs], cbs[plan.rhs], cbs[plan.output], cbs, sizes)
+        _verify_transaction(seq, plan, cbs[plan.lhs], cbs[plan.rhs], partial, cbs, sizes)
+    if plan.epilogue:
+        from .verify_epilogue import verify_gemm_epilogue
+
+        verify_gemm_epilogue(seq, plan, {**cbs, None: partial})
     for parent in reversed(outputs):
         seq.finish("scf.yield")
         seq = parent

@@ -103,14 +103,17 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.selected_pipe_net = None
 
         slot = str(function.attrs["tt.kernel_slot"])
+        plan = dst_gemm if slot == "trisc" and isinstance(dst_gemm, DstGemm) else None
         with self.bindings.ir.InsertionPoint(block):
             for group_id in self.dfb_resolver.groups_for_slot(slot):
+                if plan and plan.epilogue and group_id == plan.epilogue.elided:
+                    continue
                 self._bind_group(group_id)
             self.block_gemms = dst_gemm if slot == "trisc" and isinstance(dst_gemm, BlockGemms) else None
             self.block_index = 0
-            if slot == "trisc" and isinstance(dst_gemm, DstGemm):
+            if plan:
                 with self.location(function.span):
-                    emit_dst_gemm(self, dst_gemm)
+                    emit_dst_gemm(self, plan)
             else:
                 self.emit_statement(function.body)
             if self.block_gemms and self.block_index != len(self.block_gemms.blocks):

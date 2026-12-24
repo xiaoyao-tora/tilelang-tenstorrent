@@ -78,8 +78,22 @@ Use a full rank-2 fragment. Call `T.clear` before a static `T.serial` or
 `T.Pipelined` loop with a positive trip count. Supply two DFB panels and issue one
 `T.gemm(a, b, acc, clear_accum=False)` per iteration. After the loop,
 copy the complete result to a disjoint output block on each core.
-This whole-loop strategy excludes intermediate consumers, fused epilogues,
-transposes, Split-K and dynamic shapes.
+The reduction excludes consumers inside K, transposes, Split-K and dynamic shapes.
+After a serial BF16 reduction, same-shape pointwise statements can read the
+completed fragment. For example, this computes SiLU with a residual.
+
+```python
+for i, j in T.Tiles(out):
+    out[i, j] = T.silu(acc[i, j]) + residual[i, j]
+```
+
+The compiler keeps the sum in a private one-block BF16 CB until the
+last consumer. This costs two bytes per output element per core. Both
+resident DST and Packer L1 finish the reduction before ordinary tile
+code reads the sum. [More examples](../../testing/python/tenstorrent/e2e/gemm_variation/README.md#bf16-pointwise-consumers)
+show multiple statements and side inputs. The default policy leaves
+casts, broadcasts and explicit accumulator-to-shared copies on the ordinary
+lowering path.
 
 The default policy recognizes the following schedules. For an eligible
 BF16 reduction it uses DST for up to eight output tiles per block and
