@@ -3,6 +3,7 @@
 import pytest
 
 from examples.tenstorrent.summa import make_summa
+from testing.python.tenstorrent.e2e.gemm_variation.kernel import make_balanced_gemm
 from tilelang import tvm
 from tilelang.tenstorrent import codegen, lower_tenstorrent_ir, transform
 from tvm import tirx
@@ -162,3 +163,25 @@ def test_dst_reversed_panel_transactions(monkeypatch, schedule, pos):
     monkeypatch.setattr(ttl_api, "_compile_ttnn_kernel", inspect)
     compile_ttl_module(artifact)
     assert cpp is not None and "matmul_block(" in cpp
+
+
+@pytest.mark.parametrize("schedule", ["endpoint", "row_col"])
+@pytest.mark.parametrize("fault", ["overlap", "bounds"])
+def test_streaming_gemm_checks_every_output_iteration(schedule, fault):
+    program = make_balanced_gemm(256, 256, 128, bm=64, bn=64, bk=64, grid_x=2, grid_y=2, dm_schedule=schedule)
+    mod = lower_tenstorrent_ir(tvm.IRModule({"main": program}), _TARGET)
+
+    def shift(call):
+        if call.op.name != "tl.tt.dfb_to_tensor_nd":
+            return None
+        attrs = dict(call.annotations)
+        row, col = attrs["tt.starts"]
+        # The first block at each core stays in bounds. Only subsequent
+        # iterations of the inner output loop expose the invalid stride.
+        attrs["tt.starts"] = [row, col // 128 * 128 if fault == "overlap" else col + (col % 128) * 4]
+        return tirx.Call(call.dtype, call.op, call.args, attrs, call.span)
+
+    writer = "main_brisc" if schedule == "row_col" else "main_ncrisc"
+    _rewrite(mod, writer, "tirx.Call", shift)
+    with pytest.raises(ValueError, match=fault):
+        codegen.build_ttl_without_compile(mod, _TARGET)

@@ -34,7 +34,7 @@ def _lower(arch, *, explicit=False, accum="float32", blocks=3, depth=2, start=0,
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
-@pytest.mark.parametrize("explicit,accum", [(False, "float32"), (True, "float32"), (True, "bfloat16")])
+@pytest.mark.parametrize("explicit,accum", [(False, "float32"), (True, "float32"), (False, "bfloat16"), (True, "bfloat16")])
 @pytest.mark.parametrize("depth,blocks,start,policy", [(1, 3, 0, "delayed"), (3, 5, -2, "delayed"), (4, 1, 3, "conservative")])
 def test_pipeline_dst(monkeypatch, arch, explicit, accum, depth, blocks, start, policy):
     api = pytest.importorskip("ttl.ttl_api")
@@ -65,9 +65,11 @@ def test_pipeline_dst(monkeypatch, arch, explicit, accum, depth, blocks, start, 
     assert "copy_tile" not in compute and "pack_reconfig_l1_acc" not in compute
 
 
-def test_default_pipeline_only_selects_dst_for_required_fp32():
-    device, _ = _lower("wormhole_b0", accum="bfloat16")
-    assert build_module_metadata(device).dst_gemm is None
+@pytest.mark.parametrize("width,use_l1", [(128, False), (160, True)])
+def test_default_pipeline_uses_bf16_capacity(width, use_l1):
+    device, _ = _lower("wormhole_b0", accum="bfloat16", width=width)
+    plan = build_module_metadata(device).dst_gemm
+    assert plan is not None and not plan.fp32 and plan.use_l1 == use_l1
 
 
 def test_pipeline_dst_capacity():

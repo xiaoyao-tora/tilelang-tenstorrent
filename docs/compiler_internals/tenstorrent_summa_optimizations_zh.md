@@ -126,7 +126,7 @@ for k in 0..3                       for k in 0..3
 
 ### 流式 K 的大输出块
 
-使用 `default` 且每核输出超过 DST 容量时，编译器可以在每轮 K 内对输出分块。以 BF16 输入、FP32 累加、每核输出 96×96 为例，每轮分三次计算，每次使用三个 DST 槽。第一轮向 L1 覆盖写入九个 tile，后续轮次由 Packer L1 在相同地址累加。所有轮次结束后再发布结果。若最终输出为 BF16，每核还需要 36 KiB 的 FP32 部分和缓冲区，最后只转一次格式。
+使用 `default` 时，满足条件的 BF16 和 FP32 流式归约在块大小不超过 DST 容量时自动常驻。每核可以用串行循环依次计算多个互不重叠的输出块，容量按单块计算。每块输出超过 DST 容量时，编译器可以在每轮 K 内对输出分块。以 BF16 输入、FP32 累加、每核输出 96×96 为例，每轮分三次计算，每次使用三个 DST 槽。第一轮向 L1 覆盖写入九个 tile，后续轮次由 Packer L1 在相同地址累加。所有轮次结束后再发布结果。若最终输出为 BF16，每核还需要 36 KiB 的 FP32 部分和缓冲区，最后只转一次格式。
 
 这条路径要求输入面板、部分和及输出缓冲区能同时放入 L1。[离线回归](../../testing/python/tenstorrent/codegen/test_streaming_l1_gemm.py)覆盖两种架构。下文的设备性能数据仅覆盖原有小块配置。
 
@@ -184,7 +184,7 @@ kernel = make_summa(
 )
 ```
 
-复现基线时改为 `dm_schedule="endpoint"` 和 `gemm_accumulation="default"`，其余参数保持不变。自定义 kernel 可使用 `T.func_attr({"tt.dm_schedule": "row_col", "tt.gemm_accumulation": "dst"})`。两个选项不改变 `T.comm.broadcast` 或 `T.gemm` 的写法。
+当前默认调度也会对满足条件的 BF16 小块选择 DST 常驻。复现表中的 CB 基线请使用下文的基准脚本，它仅在编译 CB 对照组时关闭自动选择。自定义 kernel 可使用 `T.func_attr({"tt.dm_schedule": "row_col", "tt.gemm_accumulation": "dst"})`。两个选项不改变 `T.comm.broadcast` 或 `T.gemm` 的写法。
 
 示例工厂默认 `accum_dtype="float32"`，复现 BF16 基线时应显式指定累加类型。
 

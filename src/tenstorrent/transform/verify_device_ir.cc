@@ -4240,10 +4240,17 @@ void AddPipeScheduleEdges(const std::vector<PipeScheduleEvent> &before,
         "Pipe record send/receive multiplicity disagrees");
 }
 
-// Only this complete TRISC transaction may hold DST across a K reduction.
-// The general verifier below also checks resource identities, DFB lifetimes
-// and the total K contribution on each Core.
-void VerifyDstReduction(const Stmt &body) {
+// Each independent output iteration owns a complete streaming reduction.
+// Keep the outer loops separate from the K loop and its pipeline policy.
+void VerifyGemmReduction(Stmt body) {
+  while (const auto *loop = body.as<ForNode>()) {
+    Check(loop->kind == ForKind::kSerial && !loop->thread_binding &&
+              loop->annotations.empty() && loop->HasTrivialStep() &&
+              as_const_int(loop->min) && as_const_int(loop->extent) &&
+              *as_const_int(loop->extent) > 0,
+          "Streaming GEMM requires static serial output loops");
+    body = loop->body;
+  }
   auto is_call = [](const Stmt &stmt, const Op &op) {
     const auto *eval = stmt.as<EvaluateNode>();
     const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
@@ -4254,20 +4261,21 @@ void VerifyDstReduction(const Stmt &body) {
             is_call(outer->seq[0], accumulator_init()) &&
             is_call(outer->seq[2], dfb_reserve()) &&
             is_call(outer->seq[3], accumulator_materialize()),
-        "tt.gemm_accumulation=dst requires one zero initialization, a static "
+        "Streaming GEMM requires one zero initialization, a static "
         "K loop and one final output without intermediate consumers");
   const auto *loop = outer->seq[1].as<ForNode>();
   // Pipelining changes how the DMA slot feeds the two input FIFOs. TRISC
   // still consumes one ordered pair per K iteration. The common verifier
   // checks depth, policy, matching loop bounds and DFB capacity across slots.
-  Check(loop && loop->kind == ForKind::kSerial && !loop->thread_binding &&
+  Check(loop && loop->kind == ForKind::kSerial && loop->HasTrivialStep() &&
+            !loop->thread_binding &&
             (loop->annotations.empty() ||
              (loop->annotations.size() == 2 &&
               loop->annotations.count(kPipelineStagesAttr) &&
               loop->annotations.count("tt.pipeline_wait_policy"))) &&
             as_const_int(loop->min) && as_const_int(loop->extent) &&
             *as_const_int(loop->extent) > 0,
-        "tt.gemm_accumulation=dst requires a positive static serial or "
+        "Streaming GEMM requires a positive static serial or "
         "pipelined K loop");
   const auto *stage = loop->body.as<SeqStmtNode>();
   Check(stage && stage->seq.size() == 5 && is_call(stage->seq[0], dfb_wait()) &&
@@ -4275,7 +4283,7 @@ void VerifyDstReduction(const Stmt &body) {
             is_call(stage->seq[2], gemm_update()) &&
             is_call(stage->seq[3], dfb_release()) &&
             is_call(stage->seq[4], dfb_release()),
-        "tt.gemm_accumulation=dst requires exactly one GEMM update from "
+        "Streaming GEMM requires exactly one GEMM update from "
         "two DFB panels per K stage");
 }
 
@@ -4286,34 +4294,74 @@ bool IsTensorSliceInBounds(int64_t start, int64_t extent, int64_t dimension) {
          start <= dimension - extent;
 }
 
-// A resident reduction owns a disjoint, complete output block on each Core.
+// Each reduction owns a disjoint, complete output block.
 // Match materializations to stores independently of slot visitation order.
-class DstOutputs {
+class GemmOutputs {
 public:
-  void Materialize(CoreKey core, int64_t resource) {
-    Check(materialized_.emplace(core, resource).second,
-          "DST GEMM requires a single materialization per Core");
+  void Materialize(CoreKey core, int64_t resource, int64_t count) {
+    Check(materialized_.emplace(core, std::make_pair(resource, count)).second,
+          "GEMM requires a single materialization per output block");
   }
 
   void Store(CoreKey core, int64_t resource, const TensorDescriptor &tensor,
-             const Call &call, const DFBDescriptor &dfb, int64_t count) {
-    Check(count == 1 && stored_.emplace(core, resource).second,
-          "DST GEMM requires a single output write per Core");
+             const Call &call, const DFBDescriptor &dfb,
+             const DeviceCallScope &scope) {
+    Check(stored_.emplace(core, std::make_pair(resource, scope.multiplicity))
+              .second,
+          "GEMM requires a single output write per output block");
+    const auto &loops = scope.loops;
+    // Only enumerate the independent output loops, never the K loop or
+    // panel traffic. The same tile set checks both inter- and intra-core
+    // aliasing.
+    std::function<void(size_t, ffi::Map<Var, PrimExpr>)> visit =
+        [&](size_t depth, ffi::Map<Var, PrimExpr> bindings) {
+          if (depth == loops.size()) {
+            CheckBlock(core, tensor, call, dfb, bindings);
+            return;
+          }
+          const For &loop = loops[depth];
+          Check(loop->kind == ForKind::kSerial && loop->HasTrivialStep() &&
+                    as_const_int(loop->min),
+                "GEMM output writes require static serial loops");
+          int64_t extent =
+              RequireStaticInteger(loop->extent, "GEMM output loop extent");
+          for (int64_t i = 0; i < extent; ++i) {
+            bindings.Set(loop->loop_var,
+                         loop->min + make_const(loop->loop_var.dtype(), i));
+            visit(depth + 1, bindings);
+          }
+        };
+    visit(0, {});
+  }
+
+  void Verify(size_t cores) const {
+    Check(
+        materialized_.size() == cores && materialized_ == stored_,
+        "GEMM must write each accumulator or its epilogue to its final Tensor");
+  }
+
+private:
+  void CheckBlock(CoreKey core, const TensorDescriptor &tensor,
+                  const Call &call, const DFBDescriptor &dfb,
+                  const ffi::Map<Var, PrimExpr> &bindings) {
     const size_t rank = tensor->shape.size();
     Check(rank >= 2 && call->args.size() == 2 + 2 * rank &&
               dfb->block_shape_in_tiles.size() == 2,
-          "DST GEMM requires a rank-2 output block");
+          "GEMM requires a rank-2 output block");
     std::vector<int64_t> origin{tensor->global_arg_index};
     // collect_calls has substituted this Core's coordinates into every axis.
     for (size_t axis = 0; axis < rank; ++axis) {
-      int64_t start = RequireStaticInteger(call->args[2 + 2 * axis],
-                                           "DST GEMM output start");
-      int64_t extent = RequireStaticInteger(call->args[3 + 2 * axis],
-                                            "DST GEMM output extent");
-      int64_t dimension = RequireStaticInteger(tensor->shape[axis],
-                                               "DST GEMM output dimension");
+      PrimExpr origin_expr = call->args[2 + 2 * axis];
+      if (!bindings.empty())
+        origin_expr =
+            arith::Analyzer().Simplify(Substitute(origin_expr, bindings));
+      int64_t start = RequireStaticInteger(origin_expr, "GEMM output start");
+      int64_t extent =
+          RequireStaticInteger(call->args[3 + 2 * axis], "GEMM output extent");
+      int64_t dimension =
+          RequireStaticInteger(tensor->shape[axis], "GEMM output dimension");
       Check(IsTensorSliceInBounds(start, extent, dimension),
-            "DST GEMM output region exceeds Tensor bounds on axis " +
+            "GEMM output region exceeds Tensor bounds on axis " +
                 std::to_string(axis) + " at Core (" +
                 std::to_string(core.first) + ", " +
                 std::to_string(core.second) + ")");
@@ -4321,35 +4369,29 @@ public:
         Check(start % 32 == 0 && extent % 32 == 0 &&
                   is_const_int(dfb->block_shape_in_tiles[axis - (rank - 2)],
                                extent / 32),
-              "DST GEMM requires a full tile-aligned output");
+              "GEMM requires a full tile-aligned output");
       } else {
-        Check(extent == 1, "DST GEMM requires a rank-2 output block");
+        Check(extent == 1, "GEMM requires a rank-2 output block");
       }
       origin.push_back(start);
     }
     for (int64_t row = 0;
-         row < RequireStaticInteger(dfb->block_shape_in_tiles[0], "DST rows");
+         row < RequireStaticInteger(dfb->block_shape_in_tiles[0], "GEMM rows");
          ++row) {
       for (int64_t col = 0;
            col <
-           RequireStaticInteger(dfb->block_shape_in_tiles[1], "DST columns");
+           RequireStaticInteger(dfb->block_shape_in_tiles[1], "GEMM columns");
            ++col) {
         auto tile = origin;
         tile[tile.size() - 2] = tile[tile.size() - 2] / 32 + row;
         tile.back() = tile.back() / 32 + col;
         Check(tiles_.insert(tile).second,
-              "DST GEMM does not support Split-K or overlapping Core outputs");
+              "GEMM does not support Split-K or overlapping output blocks");
       }
     }
   }
 
-  void Verify(size_t cores) const {
-    Check(materialized_.size() == cores && materialized_ == stored_,
-          "DST GEMM must write each accumulator directly to its final Tensor");
-  }
-
-private:
-  std::map<CoreKey, int64_t> materialized_, stored_;
+  std::map<CoreKey, std::pair<int64_t, int64_t>> materialized_, stored_;
   std::set<std::vector<int64_t>> tiles_;
 };
 
@@ -4516,7 +4558,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   // proof as a DST-resident reduction. Only the residency limit differs.
   const bool verify_reduction = streaming_gemm || accumulation == "dst";
   std::map<CoreKey, int64_t> private_partials;
-  DstOutputs dst_outputs;
+  GemmOutputs gemm_outputs;
   if (verify_reduction)
     Check(accumulators.has_value() &&
               accumulators.value().size() ==
@@ -4719,6 +4761,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
           "tt.kernel_order contains duplicate symbols");
   std::unordered_set<std::string> actual_symbols;
   struct LocalLifecycle {
+    int64_t multiplicity{0};
     bool reserved{false};
     bool produced{false};
     bool waited{false};
@@ -5333,7 +5376,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                   block->match_buffers.empty(),
               "tt.gemm_accumulation=dst requires unconditional canonical TRISC "
               "work");
-        VerifyDstReduction(realize->block->body);
+        VerifyGemmReduction(realize->block->body);
       }
       VerifyDomain(domain, launch_grid, "Core work domain");
       for (int64_t x = 0; x < launch_grid->x; ++x) {
@@ -5650,13 +5693,21 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                   "Core-local ID");
             return found->second;
           };
+          int64_t call_count = 0;
           auto state = [&](const LocalKey &key) -> LocalLifecycle & {
             int64_t resource = std::get<2>(key);
             Check(dfb_table.count(resource),
                   "Core work references missing DFB stream " +
                       std::to_string(resource));
             resource_cores[resource].insert({x, y});
-            return lifecycles[key];
+            auto &entry = lifecycles[key];
+            if (verify_reduction) {
+              Check(entry.multiplicity == 0 || entry.multiplicity == call_count,
+                    "GEMM DFB transaction multiplicity mismatch on stream " +
+                        std::to_string(resource));
+              entry.multiplicity = call_count;
+            }
+            return entry;
           };
           auto begin_producer = [&](int64_t resource) {
             auto active = active_producer_transaction.find(resource);
@@ -5866,8 +5917,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                 {call, consumer_key(id(call, local_reduce ? 1 : 0)), output,
                  epoch, dynamic_multiplier});
           };
-          for (size_t call_index = 0; call_index < calls.size(); ++call_index) {
-            const Call &call = calls[call_index];
+          DeviceCallScope repeated_work;
+          for (const auto &call : calls) {
             ++ordinal;
             int64_t event = static_cast<int64_t>(event_successors.size());
             event_successors.emplace_back();
@@ -5878,6 +5929,23 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
             last_slot_event[slot] = event;
             try {
               const auto &scope = event_contexts[event];
+              call_count = scope.multiplicity;
+              if (verify_reduction) {
+                // The compact dependency graph represents one iteration of
+                // nested output/panel loops. Sibling transfer loops can fill
+                // one stream before another required stream is even started.
+                if (scope.multiplicity > 1 &&
+                    (call->op.same_as(dfb_reserve()) ||
+                     call->op.same_as(dfb_wait()))) {
+                  if (repeated_work.Encloses(scope))
+                    repeated_work = scope;
+                  else
+                    Check(scope.Encloses(repeated_work),
+                          "Cannot prove GEMM DFB progress across separate "
+                          "transfer loops in " +
+                              std::string(owner));
+                }
+              }
               verify_communication_call(call, scope.multiplicity);
               if (call->op.same_as(accumulator_init())) {
                 int64_t accumulator = accumulator_id(call, 0);
@@ -5942,6 +6010,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                           dfb_table.at(resource)->storage_format,
                       "Tensor transfer storage_format mismatch");
                 LocalKey key = producer_key(resource);
+                state(key);
                 Check(copy_issues.emplace(CopyKey{key, true}, event).second,
                       "DFB transaction has multiple asynchronous copy issues");
                 ffi::Array<PrimExpr> shape;
@@ -5959,9 +6028,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                           dfb_table.at(resource)->storage_format,
                       "Tensor transfer storage_format mismatch");
                 if (verify_reduction)
-                  dst_outputs.Store({x, y}, resource, tensor_table.at(tensor),
-                                    call, dfb_table.at(resource),
-                                    event_contexts[event].multiplicity);
+                  gemm_outputs.Store({x, y}, resource, tensor_table.at(tensor),
+                                     call, dfb_table.at(resource), scope);
                 use(resource);
                 LocalKey key = consumer_key(resource);
                 Check(copy_issues.emplace(CopyKey{key, false}, event).second,
@@ -6118,7 +6186,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                       "materialization must follow all full-K updates");
                 accumulator_state[accumulator] = 2;
                 if (verify_reduction)
-                  dst_outputs.Materialize({x, y}, id(call, 1));
+                  gemm_outputs.Materialize({x, y}, id(call, 1),
+                                           scope.multiplicity);
                 produce(id(call, 1), event);
               } else if (call->op.same_as(dfb_pipe_send())) {
                 int64_t transfer = id(call, 0);
@@ -6271,7 +6340,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
     });
   }
   if (verify_reduction)
-    dst_outputs.Verify(launch_grid->x * launch_grid->y);
+    gemm_outputs.Verify(launch_grid->x * launch_grid->y);
   if (!compute_values.Enabled())
     for (const auto &[id, accumulator] : current_accumulators)
       Check(accumulator_state[id] == 2,

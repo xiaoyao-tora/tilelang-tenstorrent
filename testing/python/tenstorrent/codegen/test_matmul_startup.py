@@ -43,7 +43,9 @@ def test_single_startup_across_subblocks(arch, kind):
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
 @pytest.mark.parametrize("fused", [False, True])
 def test_loop_reconfigures_operands_without_restarting(arch, fused):
-    program = get_workload("flash_attention.mixed").build() if fused else serial_gemm("bfloat16", accum="bfloat16")
+    # A transposed RHS exercises the generic loop-carried CB path even
+    # when small native BF16 reductions default to resident DST.
+    program = get_workload("flash_attention.mixed").build() if fused else serial_gemm("bfloat16", accum="bfloat16", transpose_rhs=True)
     cpp = _compute(program, arch)
     assert cpp.index("init_sfpu(") < cpp.index("for (") < cpp.index("reconfig_full_operand")
     # The reconfiguration must target the physical inputs of the next MM

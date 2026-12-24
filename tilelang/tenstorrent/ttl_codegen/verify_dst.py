@@ -147,6 +147,13 @@ def verify_dst_gemm(ttl_api, module, plan: DstGemm | BlockGemms):
         logical: checked_cb(index, plan.output_storage if logical == plan.output else plan.storage, sizes[logical])
         for logical, index in indices.items()
     }
+    # Only unit-trip output loops can disappear during canonicalization.
+    outputs = []
+    for extent in plan.output_loops:
+        if extent != 1:
+            loop = seq.take("scf.for", 0, extent, 1)
+            outputs.append(seq)
+            seq = _Block(loop.regions[0].blocks[0])
     if plan.use_l1:
         if plan.private_partial:
             _require(configs[plan.partial_cb].block_count == 1, "expected one FP32 partial block")
@@ -154,6 +161,9 @@ def verify_dst_gemm(ttl_api, module, plan: DstGemm | BlockGemms):
         _verify_l1_transaction(seq, plan, cbs, sizes, partial)
     else:
         _verify_transaction(seq, plan, cbs[plan.lhs], cbs[plan.rhs], cbs[plan.output], cbs, sizes)
+    for parent in reversed(outputs):
+        seq.finish("scf.yield")
+        seq = parent
     seq.finish("func.return")
 
 

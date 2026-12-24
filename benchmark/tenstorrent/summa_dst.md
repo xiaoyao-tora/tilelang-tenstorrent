@@ -1,5 +1,9 @@
 # SUMMA with resident DST on Wormhole B0
 
+The numbers below are historical. Eligible small BF16 reductions now
+select DST by default. The benchmark disables automatic streaming selection
+only for its CB controls and checks for a reload in the resulting TRISC.
+
 On device 0, row/column DST had the lowest median cycle count in all 12 BF16
 cases. Its median reduction across cases was **19.2%** against row/column
 CB and **4.1%** against TT-Lang balanced. The latter comparison includes

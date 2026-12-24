@@ -81,7 +81,14 @@ copy the complete result to a disjoint output block on each core.
 This whole-loop strategy excludes intermediate consumers, fused epilogues,
 transposes, Split-K and dynamic shapes.
 
-The default policy also recognizes two cases requiring FP32 accumulation.
+The default policy recognizes the following schedules. For an eligible
+BF16 reduction it uses DST for up to eight output tiles per block and
+Packer L1 for larger blocks. Compressed or transposed inputs retain the
+ordinary matmul route. The same scheduling rule applies to each independent
+block in a static serial output loop. Keep the clear, K loop and final copy
+together inside that loop. See the [multi-block example](../../testing/python/tenstorrent/e2e/gemm_variation/README.md).
+
+For kernels requiring full-K FP32 accumulation, two schedules are supported.
 
 - A uniform serial or `T.Pipelined` reduction uses DST across K if the
   output fits. Larger blocks use Packer L1 accumulation. Both schedules
