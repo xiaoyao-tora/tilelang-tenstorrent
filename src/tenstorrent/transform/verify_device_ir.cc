@@ -2008,6 +2008,41 @@ void VerifyValueExpression(const Call &call, const DFBTable &dfbs,
       bound_vars, allow_stream_inplace);
 }
 
+// A call's multiplicity counts all executions on one core. An accumulator
+// starts afresh on each iteration of the loops enclosing its initialization.
+struct DeviceCallScope {
+  ffi::Array<For> loops;
+  int64_t multiplicity{1};
+
+  bool Encloses(const DeviceCallScope &use) const {
+    if (loops.size() > use.loops.size())
+      return false;
+    for (size_t i = 0; i < loops.size(); ++i)
+      if (!loops[i].same_as(use.loops[i]))
+        return false;
+    return true;
+  }
+
+  int64_t GemmContribution(const DeviceCallScope &update, int64_t k) const {
+    // Equal trip counts in sibling loops do not imply a common lifetime.
+    // After proving the prefix, only the remaining loops contribute to K.
+    Check(Encloses(update),
+          "GEMM update must execute unconditionally within its accumulator "
+          "initialization loop nest");
+    int64_t updates = update.multiplicity / multiplicity;
+    Check(k > 0 && updates > 0 &&
+              k <= std::numeric_limits<int64_t>::max() / updates,
+          "GEMM loop K contribution overflows");
+    return k * updates;
+  }
+
+  void VerifyMaterialization(const DeviceCallScope &store) const {
+    Check(loops.size() == store.loops.size() && Encloses(store),
+          "GEMM materialization must share its accumulator initialization "
+          "loop nest");
+  }
+};
+
 class ComputeValueVerifier {
 public:
   explicit ComputeValueVerifier(const IRModule &mod) {
@@ -2226,6 +2261,8 @@ public:
       return;
     }
     int64_t previous = current->second;
+    Check(values_.count(value),
+          "loop state references a missing compute value");
     const ComputeValueDescriptor &entry = values_.at(value);
     Check(entry->previous_value_id == previous,
           "loop-state value predecessor disagrees with current state");
@@ -2279,7 +2316,7 @@ public:
       active_dfb_transactions_.erase(active);
   }
   std::set<int64_t> Expression(const Call &call, const DFBTable &dfbs,
-                               int64_t loop_multiplicity = 1) {
+                               const DeviceCallScope &scope = {}) {
     arith::Analyzer analyzer;
     auto static_integer = [&](const PrimExpr &value, const char *label) {
       CoreCoordinateSubstituter bind_core(current_core_x_, current_core_y_);
@@ -2308,7 +2345,9 @@ public:
            Downcast<ffi::Array<PrimExpr>>(inputs.value())) {
         int64_t id = RequireStaticInteger(arith::Analyzer().Simplify(id_expr),
                                           "compute value input ID");
-        Read(id);
+        const auto &input = Read(id);
+        if (!call->op.same_as(compute_value()))
+          VerifyAccumulatorStore(input, scope);
         const auto &borrowed = sources_.at(id);
         sources.insert(borrowed.begin(), borrowed.end());
         const auto &borrowed_transactions = source_transactions_.at(id);
@@ -2352,10 +2391,8 @@ public:
                    (expression.value().as<FloatImmNode>() &&
                     expression.value().as<FloatImmNode>()->value == 0)),
               "accumulator initial value must be a unique zero definition");
-        Check(initialized_.insert(entry->accumulator_id).second,
+        Check(accumulator_scopes_.emplace(entry->accumulator_id, scope).second,
               "accumulator has multiple initial definitions");
-        accumulator_epoch_multiplicity_[entry->accumulator_id] =
-            loop_multiplicity;
         completed_k[entry->accumulator_id] = 0;
       } else {
         bool owns_accumulator =
@@ -2445,7 +2482,7 @@ public:
           "compute value predecessor is not defined");
   }
   std::set<int64_t> Gemm(const Call &call, const DFBTable &dfbs,
-                         int64_t loop_multiplicity = 1) {
+                         const DeviceCallScope &scope = {}) {
     Check(call->args.size() == 6 && call->annotations.empty(),
           "compute_value_gemm requires six IDs/flags without annotations");
     arith::Analyzer analyzer;
@@ -2487,17 +2524,11 @@ public:
               size(b->block_shape_in_tiles[tb ? 0 : 1]) * 32 ==
                   size(value->buffer->shape[1]),
           "value GEMM M/N/K mismatch");
-    Check(loop_multiplicity > 0 &&
-              k <= std::numeric_limits<int64_t>::max() / loop_multiplicity,
-          "value GEMM loop K contribution overflows");
-    int64_t effective_multiplicity =
-        accumulator_epoch_multiplicity_[value->accumulator_id] ==
-                loop_multiplicity
-            ? 1
-            : loop_multiplicity;
-    int64_t contribution = k * effective_multiplicity;
-    Check(k > 0 && k_tiles_[value->accumulator_id] <=
-                       acc->full_k_tiles - contribution,
+    auto init = accumulator_scopes_.find(value->accumulator_id);
+    Check(init != accumulator_scopes_.end(),
+          "value GEMM requires an initialized accumulator");
+    int64_t contribution = init->second.GemmContribution(scope, k);
+    Check(k_tiles_[value->accumulator_id] <= acc->full_k_tiles - contribution,
           "value GEMM updates exceed full K");
     Check(value_k_.at(old).count(value->accumulator_id) &&
               value_k_.at(old).at(value->accumulator_id) ==
@@ -2519,13 +2550,15 @@ public:
     Define(out);
     return sources_.at(out);
   }
-  std::set<int64_t> Store(const Call &call, const DFBTable &dfbs) {
+  std::set<int64_t> Store(const Call &call, const DFBTable &dfbs,
+                          const DeviceCallScope &scope = {}) {
     Check(
         call->args.size() == 2 && call->annotations.empty(),
         "compute_value_store requires a value and DFB ID without annotations");
     arith::Analyzer analyzer;
     auto value = Read(RequireStaticInteger(analyzer.Simplify(call->args[0]),
                                            "stored compute value"));
+    VerifyAccumulatorStore(value, scope);
     int64_t id = RequireStaticInteger(analyzer.Simplify(call->args[1]),
                                       "materialization DFB");
     Check(dfbs.count(id), "compute value store references missing DFB");
@@ -2567,6 +2600,20 @@ public:
 private:
   using DFBTransaction = std::pair<int64_t, int64_t>;
 
+  void VerifyAccumulatorStore(const ComputeValueDescriptor &value,
+                              const DeviceCallScope &scope) const {
+    // A derived value may outlive its source. Only a direct materialization
+    // of the accumulator itself must close the initialization's loop nest.
+    int64_t id = value->accumulator_id;
+    if (id < 0 || !value->buffer.same_as(
+                      accumulators_.at(id)->accumulator_region->buffer))
+      return;
+    auto init = accumulator_scopes_.find(id);
+    Check(init != accumulator_scopes_.end(),
+          "materialization requires an initialized value accumulator");
+    init->second.VerifyMaterialization(scope);
+  }
+
   bool enabled_{false};
   bool current_device_{false};
   int64_t current_core_x_{-1};
@@ -2580,10 +2627,9 @@ private:
   std::map<int64_t, PrimFunc> accumulator_owners_;
   ComputeValueTable values_;
   std::map<int64_t, AccumulatorDescriptor> accumulators_;
-  std::map<int64_t, int64_t> accumulator_epoch_multiplicity_;
+  std::map<int64_t, DeviceCallScope> accumulator_scopes_;
   std::map<int64_t, int64_t> k_tiles_;
   std::set<int64_t> defined_;
-  std::set<int64_t> initialized_;
   std::map<int64_t, std::map<int64_t, int64_t>> value_k_;
   std::map<int64_t, std::set<int64_t>> sources_;
   std::map<int64_t, std::set<DFBTransaction>> source_transactions_;
@@ -4710,12 +4756,11 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   std::map<SlotKey, int64_t> last_slot_event;
   std::map<int64_t, int> accumulator_state;
   std::map<int64_t, int64_t> accumulator_k_tiles;
-  std::map<int64_t, int64_t> accumulator_init_multiplicity;
+  std::map<int64_t, DeviceCallScope> accumulator_scopes;
   std::vector<std::vector<int64_t>> event_successors;
   // A lexical event may run once per iteration of several nested loops.
   // Loop IDs are unique to this concrete Core and slot traversal.
-  struct EventContext {
-    int64_t multiplicity;
+  struct EventContext : DeviceCallScope {
     size_t loop;
     int64_t pipeline_depth{0};
   };
@@ -4757,15 +4802,16 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   bool raw_resource_operand = false;
   const DeviceResourceAliases *current_resource_aliases = nullptr;
   std::function<void(const Stmt &, std::vector<Call> *, size_t, int64_t,
-                     int64_t, const ffi::Map<Var, PrimExpr> &, int64_t)>
+                     int64_t, const ffi::Map<Var, PrimExpr> &,
+                     const DeviceCallScope &)>
       collect_calls = [&](const Stmt &stmt, std::vector<Call> *calls,
                           size_t current_loop, int64_t core_x, int64_t core_y,
                           const ffi::Map<Var, PrimExpr> &bindings,
-                          int64_t multiplier) {
+                          const DeviceCallScope &scope) {
         if (const auto *seq = stmt.as<SeqStmtNode>()) {
           for (const Stmt &child : seq->seq)
             collect_calls(child, calls, current_loop, core_x, core_y, bindings,
-                          multiplier);
+                          scope);
         } else if (const auto *loop = stmt.as<ForNode>()) {
           Check(loop->HasTrivialStep(),
                 "current Device structured loop requires unit step");
@@ -4782,7 +4828,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
               nested.Set(loop->loop_var, iteration);
               collect_calls(
                   Substitute(loop->body, {{loop->loop_var, iteration}}), calls,
-                  current_loop, core_x, core_y, nested, multiplier);
+                  current_loop, core_x, core_y, nested, scope);
             }
           } else {
             int64_t extent =
@@ -4792,10 +4838,13 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
               current_loop = loop_parents.size() - 1;
             }
             size_t first = event_contexts.size();
-            collect_calls(
-                loop->body, calls, current_loop, core_x, core_y, bindings,
-                CheckedProduct(multiplier, extent,
-                               "Device operation dynamic multiplicity"));
+            DeviceCallScope nested = scope;
+            nested.loops.push_back(ffi::GetRef<For>(loop));
+            nested.multiplicity =
+                CheckedProduct(scope.multiplicity, extent,
+                               "Device operation dynamic multiplicity");
+            collect_calls(loop->body, calls, current_loop, core_x, core_y,
+                          bindings, nested);
             if (loop->annotations.count(kPipelineStagesAttr) ||
                 loop->annotations.count("tt.pipeline_wait_policy")) {
               auto stages = loop->annotations.Get(kPipelineStagesAttr);
@@ -4835,18 +4884,18 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
               bind_core.VisitExpr(Substitute(branch->condition, bindings)));
           if (is_one(condition)) {
             collect_calls(branch->then_case, calls, current_loop, core_x,
-                          core_y, bindings, multiplier);
+                          core_y, bindings, scope);
           } else if (is_zero(condition)) {
             if (branch->else_case.has_value())
               collect_calls(branch->else_case.value(), calls, current_loop,
-                            core_x, core_y, bindings, multiplier);
+                            core_x, core_y, bindings, scope);
           } else {
             Fail("Device operation predicate must resolve on each Core "
                  "before counting DFB lifecycle events");
           }
         } else if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
           collect_calls(realize->block->body, calls, current_loop, core_x,
-                        core_y, bindings, multiplier);
+                        core_y, bindings, scope);
         } else if (const auto *evaluate = stmt.as<EvaluateNode>()) {
           if (const auto *call = evaluate->value.as<CallNode>()) {
             CoreCoordinateSubstituter bind_core(core_x, core_y);
@@ -4936,7 +4985,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
             PostOrderVisit(concrete, [&](const ffi::ObjectRef &object) {
               if (const auto *nested = object.as<CallNode>()) {
                 calls->push_back(ffi::GetRef<Call>(nested));
-                event_contexts.push_back({multiplier, current_loop});
+                event_contexts.push_back({scope, current_loop});
               }
             });
           }
@@ -5530,7 +5579,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
             compute_values.EnterCoreInstance(x, y);
           std::vector<Call> calls;
           const size_t first_event = event_successors.size();
-          collect_calls(core_body, &calls, 0, x, y, {}, 1);
+          collect_calls(core_body, &calls, 0, x, y, {}, {});
           Check(event_contexts.size() == first_event + calls.size(),
                 "Device call multiplicity analysis is incomplete");
           // Use the same concrete Core path and loop extents for reservations
@@ -5828,8 +5877,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
               event_successors[previous->second].push_back(event);
             last_slot_event[slot] = event;
             try {
-              verify_communication_call(call,
-                                        event_contexts[event].multiplicity);
+              const auto &scope = event_contexts[event];
+              verify_communication_call(call, scope.multiplicity);
               if (call->op.same_as(accumulator_init())) {
                 int64_t accumulator = accumulator_id(call, 0);
                 Check(current_accumulators.count(accumulator),
@@ -5843,8 +5892,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                 Check(accumulator_state[accumulator] == 0,
                       "accumulator initialized more than once");
                 accumulator_state[accumulator] = 1;
-                accumulator_init_multiplicity[accumulator] =
-                    event_contexts[event].multiplicity;
+                accumulator_scopes.emplace(accumulator, scope);
               } else if (call->op.same_as(dfb_reserve())) {
                 int64_t resource = id(call, 0);
                 LocalKey key = begin_producer(resource);
@@ -6051,13 +6099,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                       "GEMM update K shapes disagree");
                 const AccumulatorDescriptor &descriptor =
                     current_accumulators.at(accumulator);
-                int64_t updates = event_contexts[event].multiplicity;
-                if (accumulator_init_multiplicity[accumulator] == updates)
-                  updates = 1;
-                Check(updates > 0 &&
-                          k <= std::numeric_limits<int64_t>::max() / updates,
-                      "GEMM loop K contribution overflows");
-                int64_t contribution = k * updates;
+                int64_t contribution = accumulator_scopes.at(accumulator)
+                                           .GemmContribution(scope, k);
                 Check(accumulator_k_tiles[accumulator] <=
                           descriptor->full_k_tiles - contribution,
                       "GEMM updates exceed accumulator full-K updates");
@@ -6069,6 +6112,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                 Check(
                     accumulator_state[accumulator] == 1,
                     "materialization requires a live initialized accumulator");
+                accumulator_scopes.at(accumulator).VerifyMaterialization(scope);
                 Check(accumulator_k_tiles[accumulator] ==
                           current_accumulators.at(accumulator)->full_k_tiles,
                       "materialization must follow all full-K updates");
@@ -6192,13 +6236,11 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
               if (compute_values.Enabled()) {
                 if (call->op.same_as(compute_value()) ||
                     call->op.same_as(dfb_compute()))
-                  compute_values.Expression(call, dfb_table,
-                                            event_contexts[event].multiplicity);
+                  compute_values.Expression(call, dfb_table, scope);
                 else if (call->op.same_as(compute_value_gemm()))
-                  compute_values.Gemm(call, dfb_table,
-                                      event_contexts[event].multiplicity);
+                  compute_values.Gemm(call, dfb_table, scope);
                 else if (call->op.same_as(compute_value_store()))
-                  compute_values.Store(call, dfb_table);
+                  compute_values.Store(call, dfb_table, scope);
                 else if (call->op.same_as(compute_value_state_init()) ||
                          call->op.same_as(compute_value_state_input()) ||
                          call->op.same_as(compute_value_state_yield()) ||

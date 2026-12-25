@@ -55,7 +55,7 @@ part of the persisted shared-grid body contract. Each descriptor records:
 - a Core-local `accumulator_id`, independently numbered from DFB IDs;
 - `accumulator_region`, preserving fragment Buffer/data identity;
 - `input_dtype`, `accumulation_dtype`, `output_dtype`;
-- `full_k_tiles`, the sum of K tiles across every update;
+- `full_k_tiles`, the sum of K tiles across all updates in one accumulator lifetime;
 - `source_span`.
 
 Final operations are registered, effectful TileLang intrinsics:
@@ -69,6 +69,17 @@ Final operations are registered, effectful TileLang intrinsics:
 Only TRISC owns these operations. Input DFB waits and output reserve/writer
 ordering remain part of the ordinary verified DFB protocol. A final Tensor copy
 gets an output DFB even if the frontend did not explicitly allocate one.
+
+Each execution of the initializer starts a fresh reduction. The verifier
+checks that the loops enclosing initialization also enclose every update,
+and that direct materialization occurs in the same loop nest as initialization.
+Only the additional loops around an update multiply its K contribution.
+This rule applies to both `gemm_update` and `compute_value_gemm` and preserves
+the full execution counts for DFB and communication operations.
+
+For example, a core computing 5 × 13 output blocks with 32 panels of width
+256 executes 65 initializations and 2,080 GEMMs. Each lifetime covers
+32 × (256 / 32) = 256 K tiles.
 
 ## Final precision requirements
 
