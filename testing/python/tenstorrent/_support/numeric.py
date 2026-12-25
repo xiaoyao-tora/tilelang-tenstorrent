@@ -116,18 +116,24 @@ def mixed_gemm_program(size=64, output_dtype="bfloat16", transpose=False):
     return main
 
 
-def serial_gemm(output_dtype, stages=3, *, m=32, n=64, panel=32, storage="bfloat16", accum="float32"):
+def serial_gemm(output_dtype, stages=3, *, m=32, n=64, panel=32, storage="bfloat16", accum="float32", transpose_rhs=False):
+    rhs_shape = (n, panel * stages) if transpose_rhs else (panel * stages, n)
+    rhs_panel = (n, panel) if transpose_rhs else (panel, n)
+
     @T.prim_func
-    def main(A: T.Tensor((m, panel * stages), storage), B: T.Tensor((panel * stages, n), storage), C: T.Tensor((m, n), output_dtype)):
+    def main(A: T.Tensor((m, panel * stages), storage), B: T.Tensor(rhs_shape, storage), C: T.Tensor((m, n), output_dtype)):
         with T.Kernel(1, 1, threads=1):
             a = T.alloc_shared((m, panel), storage)
-            b = T.alloc_shared((panel, n), storage)
+            b = T.alloc_shared(rhs_panel, storage)
             acc = T.alloc_fragment((m, n), accum)
             T.clear(acc)
             for k in T.serial(stages):
                 T.copy(A[:, k * panel : k * panel + panel], a)
-                T.copy(B[k * panel : k * panel + panel, :], b)
-                T.gemm(a, b, acc, clear_accum=False)
+                if transpose_rhs:
+                    T.copy(B[:, k * panel : k * panel + panel], b)
+                else:
+                    T.copy(B[k * panel : k * panel + panel, :], b)
+                T.gemm(a, b, acc, clear_accum=False, transpose_B=transpose_rhs)
             T.copy(acc, C)
 
     return main

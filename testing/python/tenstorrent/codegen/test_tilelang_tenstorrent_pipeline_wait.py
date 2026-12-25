@@ -259,7 +259,7 @@ def test_serial_gemm_page_indices(start, col_offset, row_offset, accumulation, d
         funcs = {f.sym_name.value: f for f in artifact.body.operations}
         for slot in ("main_ncrisc", "main_trisc"):
             block = funcs[slot].body.blocks[0]
-            if slot == "main_trisc" and accumulation == "dst":
+            if slot == "main_trisc":
                 section = next(op for op in block.operations if op.operation.name == "ttl.dst_section")
                 block = section.body.blocks[0]
             (loop,) = [op for op in block.operations if op.operation.name == "scf.for"]

@@ -27,6 +27,7 @@ class DstGemm:
     waits: tuple[int, int]
     releases: tuple[int, int]
     target_arch: str
+    output_loops: tuple[int, ...] = ()
     # Filled only after TT-Lang has assigned physical indices to ttl.bind_cb.
     physical_cbs: tuple[tuple[int, int], ...] = ()
     partial_cb: int | None = None
@@ -44,15 +45,34 @@ class DstGemm:
         return self.m * self.n
 
 
-def _large_bf16_reduction(mod, loop):
-    # Preserve the generic BF16 path for compressed panels, transposes and
-    # small outputs. It can unpack BFP before the ordinary matmul.
+def _streaming_body(func):
+    """Find the per-output reduction, keeping the independent iteration counts."""
+    body = func.body
+    if isinstance(body, tirx.SBlockRealize) and str(body.block.name_hint) == "root":
+        body = body.block.body
+    items = body.seq if isinstance(body, tirx.SeqStmt) else [body]
+    work = [stmt for stmt in items if not isinstance(stmt, tirx.Bind)]
+    if len(work) != 1 or not isinstance(work[0], tirx.SBlockRealize):
+        return None, ()
+    body = work[0].block.body
+    loops = []
+    while isinstance(body, tirx.For):
+        if body.kind != tirx.ForKind.SERIAL or body.annotations or not isinstance(body.extent, tirx.IntImm):
+            return None, ()
+        loops.append(int(body.extent))
+        body = body.body
+    return body, tuple(loops)
+
+
+def _native_bf16_reduction(mod, loop):
+    # Compressed panels and transposes still use ordinary matmul. Both
+    # resident and subblocked schedules require complete native tiles.
     families = mod.attrs["tt.accumulator_families"]
     if len(families) != 1 or not isinstance(loop.body, tirx.SeqStmt) or len(loop.body.seq) != 5:
         return False
     desc = families[0].prototype
     region = desc.accumulator_region.region
-    if str(desc.accumulation_dtype) != "bfloat16" or len(region) != 2 or int(region[0].extent) * int(region[1].extent) <= 8 * 32 * 32:
+    if str(desc.accumulation_dtype) != "bfloat16" or len(region) != 2 or any(int(axis.extent) % 32 for axis in region):
         return False
     update = loop.body.seq[2]
     if not isinstance(update, tirx.Evaluate) or not isinstance(update.value, tirx.Call) or str(update.value.op.name) != "tl.tt.gemm_update":
@@ -73,30 +93,24 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
         return None
 
     func = next(f for f in mod.functions.values() if str(f.attrs["tt.kernel_slot"]) == "trisc")
-    body = func.body
-    if isinstance(body, tirx.SBlockRealize) and str(body.block.name_hint) == "root":
-        body = body.block.body
-    items = body.seq if isinstance(body, tirx.SeqStmt) else [body]
-    work = [stmt for stmt in items if not isinstance(stmt, tirx.Bind)]
-    uniform = len(work) == 1 and isinstance(work[0], tirx.SBlockRealize)
+    reduction, output_loops = _streaming_body(func)
     if strategy == "default":
         requirements = func.attrs.get("tt.compute_requirements")
-        if not uniform or requirements is None:
+        if requirements is None:
             return None
-        reduction = work[0].block.body
         if not isinstance(reduction, tirx.SeqStmt) or len(reduction.seq) != 4:
             return None
         loop = reduction.seq[1]
         if not isinstance(loop, tirx.For) or loop.kind != tirx.ForKind.SERIAL:
             return None
-        if str(requirements.matmul_full_fp32) != "required" and not _large_bf16_reduction(mod, loop):
+        if str(requirements.matmul_full_fp32) != "required" and not _native_bf16_reduction(mod, loop):
             return None
         transform._verify_streaming_gemm(mod)
 
-    if not uniform:
+    if reduction is None:
         raise ValueError("DST GEMM requires a single uniform TRISC reduction")
     aliases = resource_alias_prologue(func)
-    init, loop, reserve, store = work[0].block.body.seq
+    init, loop, reserve, store = reduction.seq
     wait0, wait1, update, release0, release1 = loop.body.seq
 
     def dfb(stmt, pos=0):
@@ -154,15 +168,33 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
         waits,
         releases,
         str(mod.attrs["tt.target_arch"]),
+        output_loops,
     )
 
 
 def emit_dst_gemm(emitter, plan: DstGemm):
-    """Keep small reductions resident and subblock larger ones per K stage."""
+    """Execute one full reduction in each independent output iteration."""
+    b = emitter.bindings
+    index = emitter.scalar.index_constant
+
+    def emit_block(depth):
+        if depth == len(plan.output_loops):
+            emit = _emit_l1_gemm if plan.use_l1 else _emit_resident_gemm
+            emit(emitter, plan)
+            return
+        # DMA retains the actual slice indices. TRISC only consumes the
+        # ordered stream of panels, so its counters can start at zero.
+        loop = b.scf.ForOp(index(0), index(plan.output_loops[depth]), index(1), [])
+        with b.ir.InsertionPoint(loop.body):
+            emit_block(depth + 1)
+            b.scf.YieldOp([])
+
+    emit_block(0)
+
+
+def _emit_resident_gemm(emitter, plan):
     from ttl.dialects.builtin import unrealized_conversion_cast
 
-    if plan.use_l1:
-        return _emit_l1_gemm(emitter, plan)
     b = emitter.bindings
     ttl, ir = b.ttl, b.ir
     output = emitter.cbs[plan.output]

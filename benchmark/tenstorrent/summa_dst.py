@@ -160,6 +160,7 @@ def run(args):
     import ttnn
     import ttl
     from ttl import ttl_api
+    from tilelang.tenstorrent.ttl_codegen import artifact
     from examples.tenstorrent.summa import make_summa
     from testing.python.tenstorrent.hardware.utils import compile_kernel, open_device, to_device, from_device
 
@@ -213,7 +214,13 @@ def run(args):
 
         with patch.object(ttl_api, "_compile_ttnn_kernel", observe):
             for current in names:
-                if current != "balanced":
+                if current.endswith("_cb"):
+                    # Default BF16 now selects the resident path for these cases.
+                    # Keep the historical generic state-CB baseline benchmark-only.
+                    with patch.object(artifact, "analyze_dst_gemm", return_value=None):
+                        functions[current] = compile_kernel(functions[current], "wormhole_b0")
+                    assert "copy_tile(" in (folder / f"{current}_trisc.cpp").read_text()
+                elif current != "balanced":
                     functions[current] = compile_kernel(functions[current], "wormhole_b0")
                 invoke(current, False)
         for name in reversed(names):

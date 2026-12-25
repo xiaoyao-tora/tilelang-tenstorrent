@@ -1,5 +1,9 @@
 # SUMMA with resident DST on Wormhole B0
 
+The numbers below are historical. Eligible small BF16 reductions now
+select DST by default. The benchmark disables automatic streaming selection
+only for its CB controls and checks for a reload in the resulting TRISC.
+
 On device 0, row/column DST had the lowest median cycle count in all 12 BF16
 cases. Its median reduction across cases was **19.2%** against row/column
 CB and **4.1%** against TT-Lang balanced. The latter comparison includes
@@ -144,3 +148,33 @@ Each output directory holds the three generated C++ kernels per variant,
 `config.json`, `result.json`, `cycles.csv` and the raw
 `.logs/profile_log_device.csv`. The local archive
 `build/summa_dst_wormhole.tar.gz` also contains the numerical test metrics.
+
+## Checking the automatic BF16 schedule
+
+A wheel without Tracy cannot collect device kernel zones. For a
+synchronized launch comparison use the sampling helper in
+[performance/benchmark.py](../../testing/python/tenstorrent/performance/benchmark.py).
+Time the public call and device synchronization together. These times
+include host dispatch and should be compared within each row only.
+
+The following check used Wormhole B0 device 0, TT-Lang `4ca4b89d` light,
+TTNN 0.77.0 and SFPI 7.69.0. Both kernels used BF16, a 2 × 2 grid,
+`row_col`, K = 256 and BK = 64. The one-output case used `make_summa`.
+The other rows used [make_balanced_gemm](../../testing/python/tenstorrent/e2e/gemm_variation/kernel.py)
+with M = 4 × BM and N = 6 × BN, giving each core six independent outputs.
+
+| Block | Outputs per core | State CB (µs) | Automatic (µs) | Automatic schedule |
+| --- | ---: | ---: | ---: | --- |
+| 64 × 64 | 1 | 360.3 | 350.5 | DST |
+| 64 × 64 | 6 | 864.5 | 821.2 | DST |
+| 96 × 96 | 6 | 895.2 | 825.0 | Packer L1 |
+| 128 × 128 | 6 | 520.7 | 422.8 | Packer L1 |
+
+For each pair, use the same input tensors and two preallocated outputs.
+Compile distinct kernel symbols, disabling `artifact.analyze_dst_gemm` only
+for the state-CB control during compilation, as in [summa_dst.py](summa_dst.py).
+Verify the selected schedule in the generated compute source. Alternate
+the order of the calls, discard six warmups per kernel and report the median
+of 40 synchronized samples per kernel. On the sampled inputs the two resident
+cases matched the control exactly. Check L1 results against a floating-point
+reference because BF16 panel grouping changes rounding.
