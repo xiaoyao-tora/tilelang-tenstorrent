@@ -2098,14 +2098,21 @@ private:
         decl_buffer(buffer->shape, buffer->dtype,
                     buffer->name + "_materialized_" + std::to_string(site_id),
                     "shared", std::nullopt, span);
+    // Source cores may allocate extra transport DFBs. The same Tensor
+    // export must still have a uniform logical identity on every core.
+    std::string identity = "compute.materialization." + std::to_string(id);
+    if (backing.has_value()) {
+      int64_t tensor = backing.value()->global_arg_index;
+      identity = "compute.export." + std::to_string(tensor) + "." +
+                 std::to_string(export_occurrences_[tensor]++);
+    }
     // The storage retains the compute value's logical domain, including
     // singleton reduction axes. Consumers still validate that domain.
     TTBufferMetadata metadata = InferTenstorrentBufferLayout(
-        TTBufferMetadata("compute.materialization." + std::to_string(id),
-                         storage, "logical_dfb_candidate", std::nullopt, {}, {},
-                         "", std::nullopt, Integer(1), std::nullopt,
-                         std::nullopt, "unset", "inferred", "unset", "unset",
-                         span),
+        TTBufferMetadata(identity, storage, "logical_dfb_candidate",
+                         std::nullopt, {}, {}, "", std::nullopt, Integer(1),
+                         std::nullopt, std::nullopt, "unset", "inferred",
+                         "unset", "unset", span),
         TileCoveragePolicy::kSingletonAxes);
     resources_.push_back({metadata, "trisc", "", backing});
     resources_.back().storage_identity = storage_identity;
@@ -3684,6 +3691,7 @@ private:
   std::unordered_map<Var, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       current_values_;
   std::map<std::string, int64_t> materialization_sites_;
+  std::map<int64_t, int64_t> export_occurrences_;
   std::unordered_map<int64_t, int64_t> materialized_values_;
   std::vector<AccumulatorLifetime> accumulators_;
   std::unordered_map<Buffer, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>

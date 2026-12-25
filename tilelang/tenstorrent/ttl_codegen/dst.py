@@ -8,6 +8,7 @@ from tvm import tirx
 
 from .. import transform
 from .block_gemm import emit_fp32_subblocks
+from .gemm_epilogue import GemmEpilogue, analyze_epilogue, emit_epilogue, forward_terminal_copy, matches_epilogue
 from .resources import resource_alias_prologue, resolve_resource_operand
 
 
@@ -28,6 +29,7 @@ class DstGemm:
     releases: tuple[int, int]
     target_arch: str
     output_loops: tuple[int, ...] = ()
+    epilogue: GemmEpilogue | None = None
     # Filled only after TT-Lang has assigned physical indices to ttl.bind_cb.
     physical_cbs: tuple[tuple[int, int], ...] = ()
     partial_cb: int | None = None
@@ -39,6 +41,15 @@ class DstGemm:
     @property
     def private_partial(self):
         return self.use_l1 and self.fp32 and self.output_storage == "bfloat16"
+
+    @property
+    def buffer_tiles(self):
+        sizes = {self.lhs: self.m * self.k, self.rhs: self.k * self.n, self.output: self.slots}
+        if self.epilogue:
+            for _, dfb, _ in self.epilogue.events:
+                if dfb is not None:
+                    sizes.setdefault(dfb, self.slots)
+        return sizes
 
     @property
     def slots(self):
@@ -94,24 +105,24 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
 
     func = next(f for f in mod.functions.values() if str(f.attrs["tt.kernel_slot"]) == "trisc")
     reduction, output_loops = _streaming_body(func)
+    with_epilogue = matches_epilogue(reduction, mod)
     if strategy == "default":
         requirements = func.attrs.get("tt.compute_requirements")
         if requirements is None:
             return None
-        if not isinstance(reduction, tirx.SeqStmt) or len(reduction.seq) != 4:
-            return None
-        loop = reduction.seq[1]
-        if not isinstance(loop, tirx.For) or loop.kind != tirx.ForKind.SERIAL:
-            return None
-        if str(requirements.matmul_full_fp32) != "required" and not _native_bf16_reduction(mod, loop):
-            return None
+        if not with_epilogue:
+            if not isinstance(reduction, tirx.SeqStmt) or len(reduction.seq) != 4:
+                return None
+            loop = reduction.seq[1]
+            if not isinstance(loop, tirx.For) or loop.kind != tirx.ForKind.SERIAL:
+                return None
+            if str(requirements.matmul_full_fp32) != "required" and not _native_bf16_reduction(mod, loop):
+                return None
         transform._verify_streaming_gemm(mod)
 
-    if reduction is None:
+    if not isinstance(reduction, tirx.SeqStmt):
         raise ValueError("DST GEMM requires a single uniform TRISC reduction")
     aliases = resource_alias_prologue(func)
-    init, loop, reserve, store = reduction.seq
-    wait0, wait1, update, release0, release1 = loop.body.seq
 
     def dfb(stmt, pos=0):
         return resolve_resource_operand(stmt.value.args[pos], aliases, "tl.tt.dfb_stream_ref").identifier
@@ -119,9 +130,22 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
     def acc(stmt, pos=0):
         return resolve_resource_operand(stmt.value.args[pos], aliases, "tl.tt.accumulator_ref").identifier
 
-    lhs, rhs, output = dfb(update), dfb(update, 1), dfb(store, 1)
-    if not (acc(init) == acc(update, 2) == acc(store)):
-        raise ValueError("DST GEMM requires a single accumulator")
+    epilogue = None
+    if with_epilogue:
+        epilogue = analyze_epilogue(reduction, aliases)
+        loop = reduction.seq[2]
+        _, wait0, wait1, update, _, release0, release1 = loop.body.seq
+        lhs, rhs, output = dfb(update, 1), dfb(update, 2), epilogue.output
+    else:
+        if len(reduction.seq) != 4:
+            raise ValueError("Unsupported streaming GEMM epilogue")
+        init, loop, reserve, store = reduction.seq
+        wait0, wait1, update, release0, release1 = loop.body.seq
+        lhs, rhs, output = dfb(update), dfb(update, 1), dfb(store, 1)
+        if not (acc(init) == acc(update, 2) == acc(store)):
+            raise ValueError("DST GEMM requires a single accumulator")
+        if dfb(reserve) != output:
+            raise ValueError("DST GEMM must reserve its materialized output")
     waits = (dfb(wait0), dfb(wait1))
     releases = (dfb(release0), dfb(release1))
     # The verifier fixes the two waits before the GEMM and the two releases
@@ -129,7 +153,7 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
     panels = {lhs, rhs}
     if lhs == rhs or set(waits) != panels or set(releases) != panels:
         raise ValueError("DST GEMM requires one wait and one release per distinct input panel")
-    if dfb(reserve) != output or output in panels:
+    if output in panels:
         raise ValueError("DST GEMM requires a separate reservation for the materialized output")
     groups = {int(group.storage_group_id): group for group in mod.attrs["tt.dfb_storage_groups"]}
     a, b, c = (groups[i] for i in (lhs, rhs, output))
@@ -169,6 +193,7 @@ def analyze_dst_gemm(mod) -> DstGemm | None:
         releases,
         str(mod.attrs["tt.target_arch"]),
         output_loops,
+        epilogue,
     )
 
 
@@ -177,10 +202,23 @@ def emit_dst_gemm(emitter, plan: DstGemm):
     b = emitter.bindings
     index = emitter.scalar.index_constant
 
+    destination = emitter.cbs[plan.output]
+    tail = ()
+    if plan.epilogue:
+        body, _ = _streaming_body(emitter.function)
+        tail = body.seq[4:]
+        if plan.epilogue.elided is not None:
+            tail, _, _ = forward_terminal_copy(tail, emitter.aliases)
+        typ = emitter.type_converter.block_type(emitter.groups[plan.output])
+        destination = emitter.bind_private_cb(typ, block_count=1)
+        destination.owner.attributes["tilelang.l1_partial"] = b.ir.UnitAttr.get()
+
     def emit_block(depth):
         if depth == len(plan.output_loops):
             emit = _emit_l1_gemm if plan.use_l1 else _emit_resident_gemm
-            emit(emitter, plan)
+            emit(emitter, plan, destination)
+            if plan.epilogue:
+                emit_epilogue(emitter, plan, destination, tail)
             return
         # DMA retains the actual slice indices. TRISC only consumes the
         # ordered stream of panels, so its counters can start at zero.
@@ -192,12 +230,11 @@ def emit_dst_gemm(emitter, plan: DstGemm):
     emit_block(0)
 
 
-def _emit_resident_gemm(emitter, plan):
+def _emit_resident_gemm(emitter, plan, output):
     from ttl.dialects.builtin import unrealized_conversion_cast
 
     b = emitter.bindings
     ttl, ir = b.ttl, b.ir
-    output = emitter.cbs[plan.output]
     out_type = emitter.type_converter.block_type(emitter.groups[plan.output])
     index = emitter.scalar.index_constant
     reserved = ttl.cb_reserve(out_type, output)
@@ -219,12 +256,11 @@ def _emit_resident_gemm(emitter, plan):
     ttl.cb_push(output)
 
 
-def _emit_l1_gemm(emitter, plan):
+def _emit_l1_gemm(emitter, plan, output):
     """Reserve once. The first panel overwrites and the rest accumulate in L1."""
     b = emitter.bindings
     ttl, ir = b.ttl, b.ir
     index = emitter.scalar.index_constant
-    output = emitter.cbs[plan.output]
     out_type = emitter.type_converter.block_type(emitter.groups[plan.output])
     cb, acc_type = output, out_type
     if plan.private_partial:

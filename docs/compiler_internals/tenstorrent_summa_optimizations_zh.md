@@ -122,7 +122,7 @@ for k in 0..3                       for k in 0..3
 2. [DST 分析与发射](../../tilelang/tenstorrent/ttl_codegen/dst.py) 将整段计算放入一个 `ttl.dst_section`。A、B 的角色由 GEMM 操作数决定。先加载 B 或先释放 B，仍要计算 `A @ B`。
 3. [TT-Lang 适配器](../../tilelang/tenstorrent/ttlang_adapter.py) 在物理 CB 分配后记录逻辑 DFB 映射。[TTKernel 校验](../../tilelang/tenstorrent/ttl_codegen/verify_dst.py) 在 EmitC 前检查实际位宽、两层 K 迭代、输入身份、DST 生命周期和最终 pack 的每个槽位。显式请求 `dst` 但校验失败时停止编译。
 
-这条路径目前不支持转置、Split-K、中途读取部分和或融合后处理。双缓冲 DST 每次可用 8 个 BF16 或 4 个 FP32 输出 tile。**容量按每核的输出计算**，所需槽数为 `(BM // 32) × (BN // 32)`。减小 BK 只会缩小输入面板。显式指定 `dst` 时，超过容量仍会拒绝编译。
+这条路径目前不支持转置、Split-K 或中途读取部分和。串行 BF16 归约完成后可在同一个 TRISC 中执行[同形逐元素后处理](../../testing/python/tenstorrent/e2e/gemm_variation/README.md#bf16-pointwise-consumers)。双缓冲 DST 每次可用 8 个 BF16 或 4 个 FP32 输出 tile。**容量按每核的输出计算**，所需槽数为 `(BM // 32) × (BN // 32)`。减小 BK 只会缩小输入面板。显式指定 `dst` 时，超过容量仍会拒绝编译。
 
 ### 流式 K 的大输出块
 

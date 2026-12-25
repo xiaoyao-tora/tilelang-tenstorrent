@@ -3,6 +3,8 @@
 import pytest
 
 from examples.tenstorrent.summa import make_summa
+from testing.python.tenstorrent._support.reference import _core_statements, _with_core_statements
+from testing.python.tenstorrent.e2e.gemm_variation.epilogue import make_gemm_epilogue
 from testing.python.tenstorrent.e2e.gemm_variation.kernel import make_balanced_gemm
 from tilelang import tvm
 from tilelang.tenstorrent import codegen, lower_tenstorrent_ir, transform
@@ -185,3 +187,56 @@ def test_streaming_gemm_checks_every_output_iteration(schedule, fault):
     _rewrite(mod, writer, "tirx.Call", shift)
     with pytest.raises(ValueError, match=fault):
         codegen.build_ttl_without_compile(mod, _TARGET)
+
+
+@pytest.mark.parametrize("schedule", ["endpoint", "row_col"])
+@pytest.mark.parametrize("block", [64, 96])
+@pytest.mark.parametrize("order", ["one_ahead", "all_ahead", "conditional", "extra_wait"])
+def test_gemm_side_input_progress(schedule, block, order):
+    program = make_gemm_epilogue(
+        "silu_native_residual", block_m=block, block_n=block, dm_schedule=schedule, core_m=1, core_n=1, blocks_m=2, blocks_n=3
+    )
+    mod = lower_tenstorrent_ir(tvm.IRModule({"main": program}), _TARGET)
+    if order == "extra_wait":
+
+        def double_wait(stmt):
+            if isinstance(stmt.value, tirx.Call) and stmt.value.op.name == "tl.tt.dfb_copy_wait":
+                return tirx.For(tirx.Var("repeat", "int32"), 0, 2, tirx.ForKind.SERIAL, stmt)
+
+        _rewrite(mod, "main_ncrisc", "tirx.Evaluate", double_wait)
+        with pytest.raises(ValueError, match="copy completion multiplicity"):
+            transform._verify_streaming_gemm(mod)
+        return
+
+    func = mod["main_ncrisc"]
+    (mi,) = _core_statements(func)
+    ni = mi.body
+    panels, *rest = ni.body.seq
+    side, stores = rest[:3], rest[3:]
+    assert [s.value.op.name for s in side] == ["tl.tt.dfb_reserve", "tl.tt.tensor_to_dfb_nd", "tl.tt.dfb_copy_wait"]
+
+    def nest(body):
+        return tirx.For(mi.loop_var, mi.min, mi.extent, mi.kind, tirx.For(ni.loop_var, ni.min, ni.extent, ni.kind, body))
+
+    if order == "conditional":
+        # Four publications for six consumers.
+        partial = tirx.IfThenElse(ni.loop_var < 2, tirx.SeqStmt(side), None)
+        work = [nest(tirx.SeqStmt([panels, partial, *stores]))]
+    elif order == "all_ahead":
+        # Counts match, but the producer can never reach the first panel
+        # because TRISC needs it before releasing the first depth-one side CB.
+        i, j = tirx.Var("i", "int32"), tirx.Var("j", "int32")
+        load = side[1].value
+        attrs = dict(load.annotations)
+        attrs["tt.starts"] = [tirx.stmt_functor.substitute(v, {mi.loop_var: i, ni.loop_var: j}) for v in attrs["tt.starts"]]
+        side[1] = tirx.Evaluate(tirx.Call(load.dtype, load.op, load.args, attrs, load.span))
+        prefetch = tirx.For(i, 0, mi.extent, mi.kind, tirx.For(j, 0, ni.extent, ni.kind, tirx.SeqStmt(side)))
+        work = [prefetch, nest(tirx.SeqStmt([panels, *stores]) if stores else panels)]
+    else:
+        work = [nest(tirx.SeqStmt([*side, panels, *stores]))]
+    mod.update_func(mod.get_global_var("main_ncrisc"), _with_core_statements(func, work))
+    if order == "one_ahead":
+        transform._verify_streaming_gemm(mod)
+    else:
+        with pytest.raises(ValueError, match="predicate must resolve on each Core|separate transfer loops"):
+            transform._verify_streaming_gemm(mod)

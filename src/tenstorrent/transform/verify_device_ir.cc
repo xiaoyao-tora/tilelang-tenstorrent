@@ -2290,6 +2290,69 @@ public:
   }
   bool Enabled() const { return enabled_; }
   const ComputeValueTable &Values() const { return values_; }
+  // Only a completed accumulator and values derived from it can feed
+  // this epilogue. A definition can be used more than once.
+  void VerifyGemmEpilogue(const Call &call, int64_t result,
+                          const DFBTable &dfbs,
+                          std::map<int64_t, bool> &uses) const {
+    auto inputs = call->annotations.Get("tt.value_inputs");
+    Check(inputs.has_value(), "GEMM epilogue must consume a completed value");
+    auto ids = Downcast<ffi::Array<PrimExpr>>(inputs.value());
+    Check(!ids.empty(), "GEMM epilogue must consume a completed value");
+    const auto &roots = value_k_.at(result);
+    Check(roots.size() == 1, "GEMM epilogue requires one accumulator source");
+    const auto &[root, count] = *roots.begin();
+    const auto &acc = accumulators_.at(root);
+    const auto &shape = acc->accumulator_region->buffer->shape;
+    for (const PrimExpr &ref : ids) {
+      int64_t id = RequireStaticInteger(ref, "GEMM epilogue value");
+      Check(
+          uses.count(id) != 0,
+          "GEMM epilogue must consume a value derived from its full-K result");
+      const auto &input = Read(id);
+      Check(acc->core_domain->begin->x == current_core_x_ &&
+                acc->core_domain->begin->y == current_core_y_ &&
+                count == acc->full_k_tiles && value_k_.at(id) == roots &&
+                input->buffer->dtype == DataType::BFloat(16) &&
+                ffi::StructuralEqual()(input->buffer->shape, shape),
+            "GEMM epilogue requires a complete same-shaped BF16 accumulator "
+            "result");
+      uses.at(id) = true;
+    }
+    if (call->op.same_as(compute_value())) {
+      uses.emplace(RequireStaticInteger(call->args[0], "GEMM epilogue output"),
+                   false);
+    } else {
+      Check(std::all_of(uses.begin(), uses.end(),
+                        [](const auto &entry) { return entry.second; }),
+            "GEMM epilogue must consume all intermediate results");
+    }
+    if (auto shapes = call->annotations.Get("tt.input_shapes"))
+      for (const auto &side :
+           CheckedShapes(shapes.value(), "GEMM epilogue input"))
+        Check(ffi::StructuralEqual()(side, shape),
+              "GEMM epilogue inputs must match its output shape");
+    if (auto expression = call->annotations.Get("tt.expression"))
+      PostOrderVisit(Downcast<PrimExpr>(expression.value()),
+                     [](const ffi::ObjectRef &object) {
+                       const auto *node = object.as<CallNode>();
+                       Check(
+                           !object.as<CastNode>() &&
+                               !(node && node->op.same_as(compute_broadcast())),
+                           "GEMM epilogue requires pointwise BF16 operations");
+                     });
+    for (size_t i = call->op.same_as(compute_value()) ? 1 : 0;
+         i < call->args.size(); ++i) {
+      int64_t id = RequireStaticInteger(call->args[i], "GEMM epilogue DFB");
+      Check(dfbs.count(id), "GEMM epilogue references a missing DFB");
+      const auto &dfb = dfbs.at(id);
+      Check(dfb->element_dtype == DataType::BFloat(16) &&
+                dfb->storage_format.empty(),
+            "GEMM epilogue requires native BF16 blocks");
+      VerifyTileGrid(shape, dfb->block_shape_in_tiles, "GEMM epilogue DFB");
+    }
+  }
+
   const ComputeValueDescriptor &Read(int64_t id) const {
     Check(values_.count(id) && defined_.count(id),
           "compute value use is not dominated by its definition");
@@ -4242,7 +4305,7 @@ void AddPipeScheduleEdges(const std::vector<PipeScheduleEvent> &before,
 
 // Each independent output iteration owns a complete streaming reduction.
 // Keep the outer loops separate from the K loop and its pipeline policy.
-void VerifyGemmReduction(Stmt body) {
+void VerifyGemmReduction(Stmt body, bool value_mode) {
   while (const auto *loop = body.as<ForNode>()) {
     Check(loop->kind == ForKind::kSerial && !loop->thread_binding &&
               loop->annotations.empty() && loop->HasTrivialStep() &&
@@ -4257,34 +4320,77 @@ void VerifyGemmReduction(Stmt body) {
     return call && call->op.same_as(op);
   };
   const auto *outer = body.as<SeqStmtNode>();
-  Check(outer && outer->seq.size() == 4 &&
-            is_call(outer->seq[0], accumulator_init()) &&
-            is_call(outer->seq[2], dfb_reserve()) &&
-            is_call(outer->seq[3], accumulator_materialize()),
-        "Streaming GEMM requires one zero initialization, a static "
-        "K loop and one final output without intermediate consumers");
-  const auto *loop = outer->seq[1].as<ForNode>();
+  Check(outer && outer->seq.size() >= 4,
+        "Streaming GEMM requires a complete serial reduction");
+  const auto &ops = outer->seq;
+  if (value_mode) {
+    Check(is_call(ops[0], compute_value()) &&
+              is_call(ops[1], compute_value_state_init()) &&
+              is_call(ops[3], compute_value_state_result()),
+          "Streaming GEMM epilogue requires a BF16 accumulator and a serial K "
+          "loop");
+    Call init = Downcast<Call>(Downcast<Evaluate>(ops[0])->value);
+    Check(init->args.size() == 1 &&
+              !init->annotations.count("tt.value_inputs") &&
+              ComputeString(init, "tt.compute_kind") == "fill",
+          "GEMM epilogue requires a zero accumulator initializer");
+  } else {
+    Check(ops.size() == 4 && is_call(ops[0], accumulator_init()) &&
+              is_call(ops[2], dfb_reserve()) &&
+              is_call(ops[3], accumulator_materialize()),
+          "Streaming GEMM requires one zero initialization, a static K loop "
+          "and one final materialization without intermediate consumers");
+  }
+  const auto *loop = ops[value_mode ? 2 : 1].as<ForNode>();
   // Pipelining changes how the DMA slot feeds the two input FIFOs. TRISC
   // still consumes one ordered pair per K iteration. The common verifier
   // checks depth, policy, matching loop bounds and DFB capacity across slots.
-  Check(loop && loop->kind == ForKind::kSerial && loop->HasTrivialStep() &&
-            !loop->thread_binding &&
+  Check(loop && loop->kind == ForKind::kSerial && !loop->thread_binding &&
+            loop->HasTrivialStep() &&
             (loop->annotations.empty() ||
-             (loop->annotations.size() == 2 &&
+             (!value_mode && loop->annotations.size() == 2 &&
               loop->annotations.count(kPipelineStagesAttr) &&
               loop->annotations.count("tt.pipeline_wait_policy"))) &&
             as_const_int(loop->min) && as_const_int(loop->extent) &&
             *as_const_int(loop->extent) > 0,
-        "Streaming GEMM requires a positive static serial or "
+        "GEMM accumulation requires a positive static serial or "
         "pipelined K loop");
   const auto *stage = loop->body.as<SeqStmtNode>();
-  Check(stage && stage->seq.size() == 5 && is_call(stage->seq[0], dfb_wait()) &&
-            is_call(stage->seq[1], dfb_wait()) &&
-            is_call(stage->seq[2], gemm_update()) &&
-            is_call(stage->seq[3], dfb_release()) &&
-            is_call(stage->seq[4], dfb_release()),
-        "Streaming GEMM requires exactly one GEMM update from "
+  const size_t first = value_mode ? 1 : 0;
+  const size_t release = value_mode ? 5 : 3;
+  Check(stage && stage->seq.size() == release + 2 &&
+            is_call(stage->seq[first], dfb_wait()) &&
+            is_call(stage->seq[first + 1], dfb_wait()) &&
+            is_call(stage->seq[first + 2],
+                    value_mode ? compute_value_gemm() : gemm_update()) &&
+            is_call(stage->seq[release], dfb_release()) &&
+            is_call(stage->seq[release + 1], dfb_release()),
+        "Streaming GEMM accumulation requires exactly one GEMM update from "
         "two DFB panels per K stage");
+  if (!value_mode)
+    return;
+  Check(is_call(stage->seq[0], compute_value_state_input()) &&
+            is_call(stage->seq[4], compute_value_state_yield()),
+        "GEMM update requires one loop-carried state input and yield");
+  size_t stores = 0;
+  for (size_t i = 4; i < ops.size(); ++i) {
+    const Stmt &stmt = ops[i];
+    if (is_call(stmt, dfb_wait()) || is_call(stmt, dfb_reserve()) ||
+        is_call(stmt, dfb_release()))
+      continue;
+    bool store = is_call(stmt, dfb_compute());
+    Check(store || is_call(stmt, compute_value()),
+          "GEMM epilogue requires straight-line pointwise operations");
+    Call call = Downcast<Call>(Downcast<Evaluate>(stmt)->value);
+    auto kind = ComputeString(call, "tt.compute_kind");
+    Check(stores == 0 ? kind == "elementwise" &&
+                            call->annotations.count("tt.value_inputs")
+                      : store && stores == 1 && kind == "copy" &&
+                            !call->annotations.count("tt.value_inputs"),
+          "GEMM epilogue requires a value chain and one optional output copy");
+    stores += store;
+  }
+  Check(stores > 0, "GEMM epilogue is missing a final output");
 }
 
 // Subtract only after proving the extent fits, so a malformed start cannot
@@ -4301,6 +4407,25 @@ public:
   void Materialize(CoreKey core, int64_t resource, int64_t count) {
     Check(materialized_.emplace(core, std::make_pair(resource, count)).second,
           "GEMM requires a single materialization per output block");
+  }
+
+  void ForwardExport(CoreKey core, const Call &call, const DFBTable &dfbs) {
+    auto result = materialized_.find(core);
+    Check(result != materialized_.end() && call->args.size() == 2 &&
+              ComputeString(call, "tt.compute_kind") == "copy" &&
+              RequireStaticInteger(call->args[1], "GEMM export input") ==
+                  result->second.first,
+          "GEMM export must copy the epilogue result");
+    int64_t output = RequireStaticInteger(call->args[0], "GEMM export output");
+    const auto &src = dfbs.at(result->second.first);
+    const auto &dst = dfbs.at(output);
+    Check(src->element_dtype == dst->element_dtype &&
+              dst->storage_format.empty() &&
+              ffi::StructuralEqual()(src->block_shape_in_tiles,
+                                     dst->block_shape_in_tiles) &&
+              ffi::StructuralEqual()(src->tile_shape, dst->tile_shape),
+          "GEMM export must preserve shape and format");
+    result->second.first = output;
   }
 
   void Store(CoreKey core, int64_t resource, const TensorDescriptor &tensor,
@@ -4613,6 +4738,17 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
           Check(slots <= capacity,
                 "tt.gemm_accumulation=dst requires " + std::to_string(slots) +
                     " DST tiles, available " + std::to_string(capacity));
+        }
+        if (mod->attrs->dict.count(kComputeValueTableAttr)) {
+          Check(accumulator->input_dtype == DataType::BFloat(16) &&
+                    accumulator->accumulation_dtype == DataType::BFloat(16) &&
+                    accumulator->output_dtype == DataType::BFloat(16),
+                "Streaming GEMM epilogue requires BF16 inputs, accumulation "
+                "and output");
+          // The writer's CB holds the final result. The full sum is live
+          // in a separate, single-block CB until the consumer has packed.
+          private_partials[CoreOf(accumulator->core_domain)] =
+              CheckedProduct(slots, 32 * 32 * 2, "BF16 epilogue partial");
         } else if (slots > capacity &&
                    accumulator->accumulation_dtype == DataType::Float(32) &&
                    accumulator->output_dtype != DataType::Float(32)) {
@@ -5376,7 +5512,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                   block->match_buffers.empty(),
               "tt.gemm_accumulation=dst requires unconditional canonical TRISC "
               "work");
-        VerifyGemmReduction(realize->block->body);
+        VerifyGemmReduction(realize->block->body, compute_values.Enabled());
       }
       VerifyDomain(domain, launch_grid, "Core work domain");
       for (int64_t x = 0; x < launch_grid->x; ++x) {
@@ -5917,6 +6053,8 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                 {call, consumer_key(id(call, local_reduce ? 1 : 0)), output,
                  epoch, dynamic_multiplier});
           };
+          int64_t gemm_value = -1;
+          std::map<int64_t, bool> epilogue_uses;
           DeviceCallScope repeated_work;
           for (const auto &call : calls) {
             ++ordinal;
@@ -6303,6 +6441,28 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                 use(id(call, 0));
               }
               if (compute_values.Enabled()) {
+                if (verify_reduction && owner == "trisc") {
+                  if (call->op.same_as(compute_value_gemm())) {
+                    Check(!id(call, 4) && !id(call, 5),
+                          "Streaming GEMM accumulation does not support "
+                          "transposes");
+                  } else if (call->op.same_as(compute_value_state_result())) {
+                    gemm_value = id(call, 0);
+                    epilogue_uses.emplace(gemm_value, false);
+                  } else if (gemm_value >= 0 &&
+                             (call->op.same_as(compute_value()) ||
+                              call->op.same_as(dfb_compute()))) {
+                    compute_values.VerifyGemmEpilogue(call, gemm_value,
+                                                      dfb_table, epilogue_uses);
+                    if (call->op.same_as(dfb_compute())) {
+                      gemm_outputs.Materialize({x, y}, id(call, 0),
+                                               scope.multiplicity);
+                      gemm_value = -1;
+                    }
+                  } else if (call->op.same_as(dfb_compute())) {
+                    gemm_outputs.ForwardExport({x, y}, call, dfb_table);
+                  }
+                }
                 if (call->op.same_as(compute_value()) ||
                     call->op.same_as(dfb_compute()))
                   compute_values.Expression(call, dfb_table, scope);

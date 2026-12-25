@@ -163,6 +163,25 @@ conversion and verifies the K loops, operands, DST precision and final
 pack after affine lowering. This supports multiple serial K stages and
 FP32 accumulation with BF16 storage. A failed check stops compilation.
 
+A streaming reduction with a pointwise consumer uses one private BF16
+block for the complete sum. The Device verifier checks the accumulator
+lifetime and includes this extra block in the per-core L1 budget. The
+compiler reserves the block inside each output iteration. A small reduction
+packs it once from DST. For a larger reduction the first panel overwrites
+the block and later panels accumulate into it.
+
+After publication and any Packer L1 reset, [the emitter](gemm_epilogue.py)
+binds the acquired block to the original `compute_value_state_result` and
+replays the Device statements with the ordinary statement emitter. A side
+buffer can have several mathematical uses during the same wait/pop interval.
+[The TTKernel check](verify_epilogue.py) therefore follows the ordered value
+operands and tile offsets independently of the synchronization order.
+
+This optimization targets straight-line, same-shape BF16 consumers of a
+serial K loop. Casts, masks, broadcasts and explicit accumulator-to-shared
+copies retain ordinary lowering under the default policy. See the
+[examples](../../../testing/python/tenstorrent/e2e/gemm_variation/README.md#bf16-pointwise-consumers).
+
 The default strategy can use verified DST and Packer L1 plans on both
 targets. If no plan matches, Wormhole B0 also supports an all-FP32 fragment
 on one or more cores.
