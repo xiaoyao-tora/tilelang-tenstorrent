@@ -74,6 +74,26 @@ def test_loop_scalar_in_tile_expression(arch, start, policy, monkeypatch):
     assert source.count(".wait_front(") == source.count(".pop_front(") == 4
 
 
+def test_single_iteration_fragment_reaches_outer_store():
+    @T.prim_func
+    def program(a: T.Tensor((32, 32), "bfloat16"), out: T.Tensor((32, 32), "bfloat16")):
+        with T.Kernel(1, 1, threads=1):
+            x = T.alloc_shared((32, 32), "bfloat16")
+            y = T.alloc_fragment((32, 32), "bfloat16")
+            T.copy(a, x)
+            for k in T.serial(3, 4):
+                for i, j in T.Tiles(y):
+                    y[i, j] = x[i, j] + T.Cast("bfloat16", k)
+            T.copy(y, out)
+
+    artifact = _build(program, "wormhole_b0")
+    with artifact.context:
+        assert artifact.operation.verify()
+        compute = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_trisc"))
+        (fill,) = [op for op in compute.body.blocks[0].operations if op.operation.name == "ttl.fill"]
+        assert fill.value.value == 3
+
+
 @pytest.mark.parametrize("extent", [1, 5, 513])
 def test_repeated_bfloat16_loop_scalar(extent, monkeypatch):
     start = -256 if extent == 513 else -1

@@ -216,8 +216,11 @@ FP32 accumulation with BF16 storage. A failed check stops compilation.
 
 A streaming reduction with a pointwise consumer uses one private BF16
 block for the complete sum. The Device verifier checks the accumulator
-lifetime and includes this extra block in the per-core L1 budget. The
-compiler reserves the block inside each output iteration. A small reduction
+lifetime and includes this block in the per-core L1 budget. When a terminal
+copy forwards a private epilogue result directly into the writer CB, the
+streaming budget excludes the eliminated temporary. The serialized
+`tt.l1_payload_bytes` still covers every original Device storage group.
+The compiler reserves the sum inside each output iteration. A small reduction
 packs it once from DST. For a larger reduction the first panel overwrites
 the block and later panels accumulate into it.
 
@@ -227,6 +230,11 @@ replays the Device statements with the ordinary statement emitter. A side
 buffer can have several mathematical uses during the same wait/pop interval.
 [The TTKernel check](verify_epilogue.py) therefore follows the ordered value
 operands and tile offsets independently of the synchronization order.
+It compares tile-fill literals by their FP32 bits. For a DST-resident
+reduction with `subblock_sync=True`, the outer reserve checks space for
+the complete output. Each inner reserve and push must cover the same
+contiguous set of tiles. Pack offsets are relative to that subblock,
+while input offsets still address the complete sum.
 
 This optimization targets straight-line, same-shape BF16 consumers of a
 serial K loop. Casts, masks, broadcasts and explicit accumulator-to-shared

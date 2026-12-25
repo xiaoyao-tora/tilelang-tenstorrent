@@ -30,6 +30,9 @@ An explicit `tt.gemm_accumulation="dst"` still requires a complete block
 to fit in DST.
 
 Run the [codegen checks](../../codegen/test_streaming_outputs.py) without a device.
+The [hardware runner](runner.py) launches each kernel twice with the same
+output allocation. It fills the allocation with NaNs before each launch
+and checks that both outputs are finite and identical.
 For numerical tests on hardware, run the following from the checkout.
 
 ```bash

@@ -1755,13 +1755,52 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
   }
 }
 
+// A call's multiplicity counts all executions on one core. An accumulator
+// starts afresh on each iteration of the loops enclosing its initialization.
+struct DeviceCallScope {
+  ffi::Array<For> loops;
+  int64_t multiplicity{1};
+
+  bool Encloses(const DeviceCallScope &use) const {
+    if (loops.size() > use.loops.size())
+      return false;
+    for (size_t i = 0; i < loops.size(); ++i)
+      if (!loops[i].same_as(use.loops[i]))
+        return false;
+    return true;
+  }
+
+  bool SameNest(const DeviceCallScope &other) const {
+    return loops.size() == other.loops.size() && Encloses(other);
+  }
+
+  int64_t GemmContribution(const DeviceCallScope &update, int64_t k) const {
+    // Equal trip counts in sibling loops do not imply a common lifetime.
+    // After proving the prefix, only the remaining loops contribute to K.
+    Check(Encloses(update),
+          "GEMM update must execute unconditionally within its accumulator "
+          "initialization loop nest");
+    int64_t updates = update.multiplicity / multiplicity;
+    Check(k > 0 && updates > 0 &&
+              k <= std::numeric_limits<int64_t>::max() / updates,
+          "GEMM loop K contribution overflows");
+    return k * updates;
+  }
+
+  void VerifyMaterialization(const DeviceCallScope &store) const {
+    Check(SameNest(store),
+          "GEMM materialization must share its accumulator initialization "
+          "loop nest");
+  }
+};
+
 // Reuse the expression/geometry verifier with temporary descriptor IDs. These
 // descriptors are local proof objects, never storage allocations in Device IR.
 using ComputeValueTable = std::map<int64_t, ComputeValueDescriptor>;
 
 void VerifyValueExpression(const Call &call, const DFBTable &dfbs,
                            const ComputeValueTable &values,
-                           const std::set<int64_t> &defined,
+                           const std::map<int64_t, DeviceCallScope> &defined,
                            const BoundVars *bound_vars = nullptr,
                            int64_t core_x = -1, int64_t core_y = -1,
                            bool allow_stream_inplace = false) {
@@ -2008,41 +2047,6 @@ void VerifyValueExpression(const Call &call, const DFBTable &dfbs,
       bound_vars, allow_stream_inplace);
 }
 
-// A call's multiplicity counts all executions on one core. An accumulator
-// starts afresh on each iteration of the loops enclosing its initialization.
-struct DeviceCallScope {
-  ffi::Array<For> loops;
-  int64_t multiplicity{1};
-
-  bool Encloses(const DeviceCallScope &use) const {
-    if (loops.size() > use.loops.size())
-      return false;
-    for (size_t i = 0; i < loops.size(); ++i)
-      if (!loops[i].same_as(use.loops[i]))
-        return false;
-    return true;
-  }
-
-  int64_t GemmContribution(const DeviceCallScope &update, int64_t k) const {
-    // Equal trip counts in sibling loops do not imply a common lifetime.
-    // After proving the prefix, only the remaining loops contribute to K.
-    Check(Encloses(update),
-          "GEMM update must execute unconditionally within its accumulator "
-          "initialization loop nest");
-    int64_t updates = update.multiplicity / multiplicity;
-    Check(k > 0 && updates > 0 &&
-              k <= std::numeric_limits<int64_t>::max() / updates,
-          "GEMM loop K contribution overflows");
-    return k * updates;
-  }
-
-  void VerifyMaterialization(const DeviceCallScope &store) const {
-    Check(loops.size() == store.loops.size() && Encloses(store),
-          "GEMM materialization must share its accumulator initialization "
-          "loop nest");
-  }
-};
-
 class ComputeValueVerifier {
 public:
   explicit ComputeValueVerifier(const IRModule &mod) {
@@ -2201,7 +2205,7 @@ public:
     active_dfb_transactions_.clear();
     published_dfb_transactions_.clear();
     released_dfb_transactions_.clear();
-    loop_states_.clear();
+    Check(loop_states_.empty(), "loop state is missing its result");
     current_core_x_ = x;
     current_core_y_ = y;
     for (const auto &[id, value] : values_) {
@@ -2229,7 +2233,7 @@ public:
     Check(mode == 0 || mode == 1, "compute precision mode must be 0 or 1");
     ++precision_epoch_;
   }
-  void LoopState(const Call &call) {
+  void LoopState(const Call &call, const DeviceCallScope &scope) {
     Check(current_device_ && call->args.size() == 2 &&
               call->annotations.empty(),
           "compute-value loop state requires current Device IR and two "
@@ -2247,20 +2251,35 @@ public:
     int64_t value = integer(init || yield ? 1 : 0, "loop state value ID");
     Check(state >= 0, "loop state ID must be nonnegative");
     if (init) {
-      Read(value);
-      Check(loop_states_.emplace(state, value).second,
+      Read(value, scope);
+      Check(loop_states_.emplace(state, LoopCarry{value, scope}).second,
             "loop state initialized more than once");
       return;
     }
     auto current = loop_states_.find(state);
     Check(current != loop_states_.end(),
           "loop state used before initialization");
-    if (yield) {
-      Read(value);
-      current->second = value;
+    // Only an explicit input/yield pair can carry a value across a loop
+    // boundary. The result belongs to the original enclosing scope.
+    auto &carry = current->second;
+    if (input) {
+      Check(carry.body.loops.empty() && carry.outer.Encloses(scope) &&
+                scope.loops.size() == carry.outer.loops.size() + 1,
+            "loop state input must enter one child loop");
+      carry.body = scope;
+    } else if (yield) {
+      Check(!carry.body.loops.empty() && carry.body.SameNest(scope) &&
+                !carry.yielded,
+            "loop state yield must share its input loop");
+      Read(value, scope);
+      carry.value = value;
+      carry.yielded = true;
       return;
+    } else {
+      Check(carry.yielded && carry.outer.SameNest(scope),
+            "loop state result must return to its initialization scope");
     }
-    int64_t previous = current->second;
+    int64_t previous = carry.value;
     Check(values_.count(value),
           "loop state references a missing compute value");
     const ComputeValueDescriptor &entry = values_.at(value);
@@ -2269,8 +2288,8 @@ public:
     value_k_[value] = value_k_.at(previous);
     sources_[value] = {};
     source_transactions_[value] = {};
-    Define(value);
-    current->second = value;
+    Define(value, scope);
+    carry.value = value;
     if (result)
       loop_states_.erase(current);
   }
@@ -2293,8 +2312,8 @@ public:
   // Only a completed accumulator and values derived from it can feed
   // this epilogue. A definition can be used more than once.
   void VerifyGemmEpilogue(const Call &call, int64_t result,
-                          const DFBTable &dfbs,
-                          std::map<int64_t, bool> &uses) const {
+                          const DFBTable &dfbs, std::map<int64_t, bool> &uses,
+                          const DeviceCallScope &scope) const {
     auto inputs = call->annotations.Get("tt.value_inputs");
     Check(inputs.has_value(), "GEMM epilogue must consume a completed value");
     auto ids = Downcast<ffi::Array<PrimExpr>>(inputs.value());
@@ -2309,7 +2328,7 @@ public:
       Check(
           uses.count(id) != 0,
           "GEMM epilogue must consume a value derived from its full-K result");
-      const auto &input = Read(id);
+      const auto &input = Read(id, scope);
       Check(acc->core_domain->begin->x == current_core_x_ &&
                 acc->core_domain->begin->y == current_core_y_ &&
                 count == acc->full_k_tiles && value_k_.at(id) == roots &&
@@ -2353,10 +2372,16 @@ public:
     }
   }
 
-  const ComputeValueDescriptor &Read(int64_t id) const {
+  const ComputeValueDescriptor &Read(int64_t id,
+                                     const DeviceCallScope &scope = {},
+                                     bool materialize = false) const {
     Check(values_.count(id) && defined_.count(id),
           "compute value use is not dominated by its definition");
     CheckOwner(id);
+    if (materialize)
+      VerifyAccumulatorStore(values_.at(id), scope);
+    Check(defined_.at(id).Encloses(scope),
+          "compute value use is not dominated by its definition loop nest");
     Check(!precision_regions_ || value_epochs_.at(id) == precision_epoch_,
           "compute value crosses precision region without exact-dtype DFB "
           "snapshot");
@@ -2408,9 +2433,7 @@ public:
            Downcast<ffi::Array<PrimExpr>>(inputs.value())) {
         int64_t id = RequireStaticInteger(arith::Analyzer().Simplify(id_expr),
                                           "compute value input ID");
-        const auto &input = Read(id);
-        if (!call->op.same_as(compute_value()))
-          VerifyAccumulatorStore(input, scope);
+        Read(id, scope, !call->op.same_as(compute_value()));
         const auto &borrowed = sources_.at(id);
         sources.insert(borrowed.begin(), borrowed.end());
         const auto &borrowed_transactions = source_transactions_.at(id);
@@ -2525,7 +2548,7 @@ public:
       value_k_[id] = completed_k;
       sources_[id] = sources;
       source_transactions_[id] = source_transactions;
-      Define(id);
+      Define(id, scope);
     }
     if (!call->op.same_as(compute_value())) {
       int64_t output = static_integer(call->args[0], "DFB provenance output");
@@ -2543,11 +2566,11 @@ public:
     }
     return sources;
   }
-  void Define(int64_t id) {
+  void Define(int64_t id, const DeviceCallScope &scope) {
     CheckOwner(id);
     Check(!precision_regions_ || precision_epoch_ > 0,
           "v8 computation requires an explicit precision region");
-    Check(values_.count(id) && defined_.insert(id).second,
+    Check(values_.count(id) && defined_.emplace(id, scope).second,
           "compute value definition missing or duplicated");
     const auto &entry = values_.at(id);
     value_epochs_[id] = precision_epoch_;
@@ -2575,9 +2598,12 @@ public:
     Check(value->buffer.same_as(acc->accumulator_region->buffer) &&
               value->buffer->dtype == acc->accumulation_dtype,
           "value GEMM accumulator identity or dtype mismatch");
-    Check(old >= 0 && Read(old)->buffer.same_as(value->buffer) &&
+    Check(old >= 0,
+          "value GEMM update must consume its previous accumulator version");
+    const auto &previous = Read(old, scope);
+    Check(previous->buffer.same_as(value->buffer) &&
               value->previous_value_id == old &&
-              Read(old)->accumulator_id == value->accumulator_id,
+              previous->accumulator_id == value->accumulator_id,
           "value GEMM update must consume its previous accumulator version");
     auto a = dfbs.at(lhs), b = dfbs.at(rhs);
     Check(a->element_dtype == acc->input_dtype &&
@@ -2621,7 +2647,7 @@ public:
       source_transactions_[out].insert(
           {input, active_dfb_transactions_.at(input)});
     }
-    Define(out);
+    Define(out, scope);
     return sources_.at(out);
   }
   std::set<int64_t> Store(const Call &call, const DFBTable &dfbs,
@@ -2631,8 +2657,8 @@ public:
         "compute_value_store requires a value and DFB ID without annotations");
     arith::Analyzer analyzer;
     auto value = Read(RequireStaticInteger(analyzer.Simplify(call->args[0]),
-                                           "stored compute value"));
-    VerifyAccumulatorStore(value, scope);
+                                           "stored compute value"),
+                      scope, /*materialize=*/true);
     int64_t id = RequireStaticInteger(analyzer.Simplify(call->args[1]),
                                       "materialization DFB");
     Check(dfbs.count(id), "compute value store references missing DFB");
@@ -2662,6 +2688,7 @@ public:
   void Finish() const {
     if (!enabled_)
       return;
+    Check(loop_states_.empty(), "loop state is missing its result");
     Check(defined_.size() == values_.size(),
           "unused or undefined compute value descriptor");
     for (const auto &[id, acc] : accumulators_) {
@@ -2703,13 +2730,19 @@ private:
   std::map<int64_t, AccumulatorDescriptor> accumulators_;
   std::map<int64_t, DeviceCallScope> accumulator_scopes_;
   std::map<int64_t, int64_t> k_tiles_;
-  std::set<int64_t> defined_;
+  std::map<int64_t, DeviceCallScope> defined_;
   std::map<int64_t, std::map<int64_t, int64_t>> value_k_;
   std::map<int64_t, std::set<int64_t>> sources_;
   std::map<int64_t, std::set<DFBTransaction>> source_transactions_;
   std::map<DFBTransaction, std::set<int64_t>> dfb_roots_;
   std::map<int64_t, int64_t> active_dfb_transactions_;
-  std::map<int64_t, int64_t> loop_states_;
+  struct LoopCarry {
+    int64_t value;
+    DeviceCallScope outer;
+    DeviceCallScope body{};
+    bool yielded{false};
+  };
+  std::map<int64_t, LoopCarry> loop_states_;
   std::map<int64_t, int64_t> published_dfb_transactions_;
   std::set<DFBTransaction> released_dfb_transactions_;
   std::map<int64_t, int64_t> pipeline_iterations_;
@@ -3538,7 +3571,8 @@ CurrentStoragePlan VerifyCurrentStoragePlan(const IRModule &mod,
 void VerifyCurrentL1Budget(
     const IRModule &mod, const DFBTable &dfbs,
     const std::map<int64_t, std::set<CoreKey>> &resource_cores,
-    const CurrentStoragePlan &storage, std::map<CoreKey, int64_t> payload) {
+    const CurrentStoragePlan &storage, std::map<CoreKey, int64_t> payload,
+    const std::map<CoreKey, int64_t> &forwarded) {
   // Private partials count against the per-Core budget, but are not
   // Device storage groups in the serialized tt.l1_payload_bytes.
   int64_t total_payload = 0;
@@ -3562,6 +3596,12 @@ void VerifyCurrentL1Budget(
           "current Device L1 payload byte sum overflows");
     total_payload += bytes;
     for (const CoreKey &core : cores) {
+      // Streaming forwards a terminal copy directly into the writer CB.
+      // Keep the serialized payload intact, but omit its private temporary
+      // from the plan that already includes the compiler-owned partial.
+      auto elided = forwarded.find(core);
+      if (elided != forwarded.end() && elided->second == group_id)
+        continue;
       Check(payload[core] <= std::numeric_limits<int64_t>::max() - bytes,
             "current Device per-Core L1 payload byte sum overflows");
       payload[core] += bytes;
@@ -4420,7 +4460,7 @@ public:
           "GEMM requires a single materialization per output block");
   }
 
-  void ForwardExport(CoreKey core, const Call &call, const DFBTable &dfbs) {
+  int64_t ForwardExport(CoreKey core, const Call &call, const DFBTable &dfbs) {
     auto result = materialized_.find(core);
     Check(result != materialized_.end() && call->args.size() == 2 &&
               ComputeString(call, "tt.compute_kind") == "copy" &&
@@ -4436,7 +4476,10 @@ public:
                                      dst->block_shape_in_tiles) &&
               ffi::StructuralEqual()(src->tile_shape, dst->tile_shape),
           "GEMM export must preserve shape and format");
-    result->second.first = output;
+    Check(src->producer_slot == "trisc" && src->consumer_slot == "trisc" &&
+              result->second.first != output,
+          "GEMM export must forward a private epilogue result");
+    return std::exchange(result->second.first, output);
   }
 
   void Store(CoreKey core, int64_t resource, const TensorDescriptor &tensor,
@@ -4693,7 +4736,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
   // The Packer L1 path needs the same full-K, ownership and panel lifetime
   // proof as a DST-resident reduction. Only the residency limit differs.
   const bool verify_reduction = streaming_gemm || accumulation == "dst";
-  std::map<CoreKey, int64_t> private_partials;
+  std::map<CoreKey, int64_t> private_partials, forwarded_exports;
   GemmOutputs gemm_outputs;
   if (verify_reduction)
     Check(accumulators.has_value() &&
@@ -6463,15 +6506,16 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                   } else if (gemm_value >= 0 &&
                              (call->op.same_as(compute_value()) ||
                               call->op.same_as(dfb_compute()))) {
-                    compute_values.VerifyGemmEpilogue(call, gemm_value,
-                                                      dfb_table, epilogue_uses);
+                    compute_values.VerifyGemmEpilogue(
+                        call, gemm_value, dfb_table, epilogue_uses, scope);
                     if (call->op.same_as(dfb_compute())) {
                       gemm_outputs.Materialize({x, y}, id(call, 0),
                                                scope.multiplicity);
                       gemm_value = -1;
                     }
                   } else if (call->op.same_as(dfb_compute())) {
-                    gemm_outputs.ForwardExport({x, y}, call, dfb_table);
+                    forwarded_exports[{x, y}] =
+                        gemm_outputs.ForwardExport({x, y}, call, dfb_table);
                   }
                 }
                 if (call->op.same_as(compute_value()) ||
@@ -6485,7 +6529,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                          call->op.same_as(compute_value_state_input()) ||
                          call->op.same_as(compute_value_state_yield()) ||
                          call->op.same_as(compute_value_state_result()))
-                  compute_values.LoopState(call);
+                  compute_values.LoopState(call, scope);
                 else if (call->op.same_as(dfb_to_tensor_nd())) {
                   int64_t resource = id(call, 0);
                   int64_t tensor = RequireStaticInteger(
@@ -6875,6 +6919,26 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
                          event_contexts[release_events.at(key)].multiplicity,
                          event_contexts[reserve_events.at(key)].multiplicity);
   }
+  // A Tensor copy must complete in the iteration that acquired its side
+  // of the DFB. Equal trip counts in sibling loops do not pair transactions.
+  // Never compare loop identities across the producer and consumer slots.
+  for (const auto &[copy, issue] : copy_issues) {
+    const auto &[key, load] = copy;
+    const auto &scope = event_contexts[issue];
+    auto same_iteration = [&](int64_t event) {
+      Check(scope.SameNest(event_contexts[event]),
+            "Tensor copy and its DFB transaction must share a loop nest");
+    };
+    same_iteration(copy_completions.at(copy));
+    if (load) {
+      same_iteration(reserve_events.at(key));
+    } else {
+      same_iteration(release_events.at(key));
+      if (auto waits = wait_events.find(key); waits != wait_events.end())
+        for (int64_t wait : waits->second)
+          same_iteration(wait);
+    }
+  }
   // Check pipeline membership after verifying the lexical lifecycle. A
   // missing wait or release must keep its own diagnostic.
   if (std::get<0>(pipeline_contract)) {
@@ -6899,7 +6963,7 @@ IRModule VerifyCurrentDeviceModule(IRModule mod, bool streaming_gemm = false) {
     }
   }
   VerifyCurrentL1Budget(mod, dfb_table, resource_cores, storage,
-                        std::move(private_partials));
+                        std::move(private_partials), forwarded_exports);
   compute_values.Finish();
   for (const auto &[resource, dtype] : value_exports)
     compute_values.Export(resource, dtype);

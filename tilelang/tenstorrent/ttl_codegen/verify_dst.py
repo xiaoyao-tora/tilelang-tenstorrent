@@ -432,8 +432,7 @@ class _Panel(_Block):
                 nested = _Panel(body, {**self.indices, body.arguments[0]: i})
                 yield from nested.subblocks(remaining // len(trips), depth + 1)
                 nested.finish("scf.yield")
-        while self.name == "ttkernel.tile_regs_acquire":
-            self.take("ttkernel.tile_regs_acquire")
+        while self.name == "ttkernel.tile_regs_acquire" or (depth and self.name == "ttkernel.cb_reserve_back"):
             yield self
 
 
@@ -464,6 +463,7 @@ def _verify_l1_transaction(seq, plan, cbs, sizes, partial):
             block.take("ttkernel.cb_wait_front", cbs[i], sizes[i])
         covered = set()
         for sub in _Panel.consume(block, plan.slots):
+            sub.take("ttkernel.tile_regs_acquire")
             width, height = sub.offsets("ttkernel.mm_block_init_short", 3, 4)
             _require((width, height) in layouts, "missing L1 matmul initialization")
             dims = (0, width, height, plan.k)
@@ -512,6 +512,7 @@ def _verify_l1_transaction(seq, plan, cbs, sizes, partial):
     seq.take("ttkernel.init_sfpu", partial, output)
     converted = set()
     for sub in _Panel.consume(seq, plan.slots):
+        sub.take("ttkernel.tile_regs_acquire")
         sub.take("ttkernel.copy_tile_init", partial)
         offsets = []
         while sub.name == "ttkernel.copy_tile":

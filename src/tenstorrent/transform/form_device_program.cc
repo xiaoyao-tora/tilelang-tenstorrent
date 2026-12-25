@@ -1097,8 +1097,22 @@ private:
                  std::move(sequence), std::nullopt, annotations, source->step,
                  source->span);
     };
-    if (!scope.compute.empty())
+    // A single iteration of pure fragment definitions can supply an outer
+    // use without a loop-carried input. Emit those definitions directly in
+    // the enclosing scope so their SSA values dominate subsequent reads.
+    auto pure_value = [](const Stmt &stmt) {
+      const auto *eval = stmt.as<EvaluateNode>();
+      const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+      return call && call->op.same_as(tenstorrent::compute_value());
+    };
+    if (annotations.empty() && is_one(source->extent) &&
+        std::all_of(scope.compute.begin(), scope.compute.end(), pure_value)) {
+      for (const Stmt &stmt : scope.compute)
+        ComputeStatements()->push_back(
+            Substitute(stmt, {{source->loop_var, source->min}}));
+    } else if (!scope.compute.empty()) {
       ComputeStatements()->push_back(wrap(std::move(scope.compute)));
+    }
     if (!scope.transfer.empty())
       TransferStatements()->push_back(wrap(std::move(scope.transfer)));
     if (!scope.pipe.empty())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import struct
 
 from tvm import tirx
 
@@ -18,6 +19,11 @@ class GemmEpilogue:
     # Device-side trace used only for checking the lowered instructions.
     # A missing DFB ID denotes the compiler-owned sum buffer.
     events: tuple[tuple[str, int | None, tuple | None], ...]
+
+
+def fill_literal(value):
+    """Compare fill operands at the exact FP32 precision used by TTKernel."""
+    return ("literal", struct.pack("<f", float(value)))
 
 
 def _pointwise(expr):
@@ -147,7 +153,7 @@ def analyze_epilogue(body, aliases):
 
     def expression(expr, call):
         if isinstance(expr, tirx.FloatImm):
-            return ("literal", float(expr.value))
+            return fill_literal(expr.value)
         if type(expr) in _BINARY:
             return (_BINARY[type(expr)], expression(expr.a, call), expression(expr.b, call))
         if isinstance(expr, tirx.Call):

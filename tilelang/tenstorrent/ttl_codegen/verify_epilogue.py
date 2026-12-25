@@ -4,6 +4,7 @@ import math
 import struct
 
 from .expression import _UNARY
+from .gemm_epilogue import fill_literal
 from .verify_dst import _Panel, _constant, _require
 
 
@@ -29,13 +30,13 @@ def _describe_value(expr):
     if name == "cb":
         return "completed sum" if args[0] is None else f"CB[{args[0]}]"
     if name == "literal":
-        return repr(args[0])
+        return repr(struct.unpack("<f", args[0])[0])
     if name == "silu":
         name = "SiLU"
     return f"{name}({', '.join(map(_describe_value, args))})"
 
 
-def _verify_pointwise(seq, inputs, output, slots, expected):
+def _verify_pointwise(seq, inputs, output, plan, expected):
     """Replay the value currently in each slot, including overwrites and copies."""
     common = None
     if seq.name == "ttkernel.binary_op_init_common":
@@ -46,9 +47,11 @@ def _verify_pointwise(seq, inputs, output, slots, expected):
         init = seq.pop("ttkernel.init_sfpu")
         _require(init.operands[0] in inputs and init.operands[1] == output, "incorrect epilogue SFPU configuration")
 
+    slots = plan.slots
     covered = set()
 
-    def verify_subblock(block):
+    def verify_subblock(block, base, count):
+        block.take("ttkernel.tile_regs_acquire")
         values = {}
         initialized = None
         first_binary = True
@@ -108,7 +111,7 @@ def _verify_pointwise(seq, inputs, output, slots, expected):
             elif name == "fill_tile":
                 dst, scalar = op.operands
                 _require(getattr(scalar.owner, "name", None) == "arith.constant", "expected a constant tile fill")
-                values[slot(dst)] = ("literal", float(scalar.owner.attributes["value"].value)), None
+                values[slot(dst)] = fill_literal(scalar.owner.attributes["value"].value), None
             elif name in _CB_BINARY_TILES:
                 a, b, i, j, dst = op.operands
                 _require(initialized[1] == (a, b), "incorrect GEMM epilogue operands")
@@ -133,8 +136,8 @@ def _verify_pointwise(seq, inputs, output, slots, expected):
         block.take("ttkernel.tile_regs_commit")
         block.take("ttkernel.tile_regs_wait")
         if block.name == "ttkernel.pack_tile_block":
-            block.take("ttkernel.pack_tile_block", 0, output, slots)
-            packs = [(i, i) for i in range(slots)]
+            block.take("ttkernel.pack_tile_block", 0, output, count)
+            packs = [(i, i) for i in range(count)]
         else:
             packs = []
             while block.name == "ttkernel.pack_tile":
@@ -143,16 +146,34 @@ def _verify_pointwise(seq, inputs, output, slots, expected):
                 packs.append((slot(op.operands[0]), block.integer(op.operands[2])))
         block.take("ttkernel.tile_regs_release")
         _require(0 < len(packs) <= 8, "invalid GEMM epilogue pack count")
-        for src, offset in packs:
+        for src, local in packs:
+            offset = base + local
+            _require(0 <= local < count and offset not in covered, "overlapping or out-of-bounds epilogue pack")
             if values.get(src) != (expected, offset):
                 _require(False, f"incorrect GEMM epilogue value in DST[{src}], expected {_describe_value(expected)} at tile {offset}")
-            _require(0 <= offset < slots and offset not in covered, "overlapping or out-of-bounds epilogue pack")
             covered.add(offset)
 
+    # The outer reserve checks space without moving the CB pointer. With
+    # subblock sync, each push advances the base of the next local pack.
+    per_subblock = None
     for block in _Panel.consume(seq, slots):
-        verify_subblock(block)
+        reserved = block.name == "ttkernel.cb_reserve_back"
+        _require(per_subblock is None or reserved == per_subblock, "mixed epilogue synchronization")
+        per_subblock = reserved
+        if reserved:
+            _require(plan.subblock_sync and not plan.use_l1, "unexpected epilogue subblock reserve")
+            base = len(covered)
+            (count,) = block.offsets("ttkernel.cb_reserve_back", 1)
+            _require(0 < count <= slots - base, "invalid epilogue subblock reservation")
+            block.take("ttkernel.cb_reserve_back", output, count)
+            verify_subblock(block, base, count)
+            _require(len(covered) == base + count, "incomplete epilogue subblock pack")
+            block.take("ttkernel.cb_push_back", output, count)
+        else:
+            verify_subblock(block, 0, slots)
     _require(len(covered) == slots, "incomplete epilogue pack")
-    seq.take("ttkernel.cb_push_back", output, slots)
+    if not per_subblock:
+        seq.take("ttkernel.cb_push_back", output, slots)
 
 
 def verify_gemm_epilogue(seq, plan, cbs):
@@ -162,7 +183,7 @@ def verify_gemm_epilogue(seq, plan, cbs):
     for name, ident, expected in plan.epilogue.events:
         cb = cbs[ident]
         if name == "tl.tt.dfb_compute":
-            _verify_pointwise(seq, inputs, cb, plan.slots, expected)
+            _verify_pointwise(seq, inputs, cb, plan, expected)
         else:
             _require(name in sync, f"invalid epilogue DFB operation {name}")
             seq.take(f"ttkernel.{sync[name]}", cb, plan.slots)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from functools import lru_cache
 import hashlib
 import importlib
@@ -335,6 +335,8 @@ def _compile_prebuilt_module(
             raise RuntimeError("TT-Lang pipeline is missing the DST GEMM allocation boundary")
         run(passes[:boundary])
         bound_gemm = bind_dst_gemm(module, dst_gemm)
+        if isinstance(bound_gemm, DstGemm) and compiler_options.subblock_sync:
+            bound_gemm = replace(bound_gemm, subblock_sync=True)
         run(passes[boundary + 1 :])
     else:
         backup = None

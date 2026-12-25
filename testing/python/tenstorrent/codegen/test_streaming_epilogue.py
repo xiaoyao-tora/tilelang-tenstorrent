@@ -18,7 +18,7 @@ def _lower(kind, arch="wormhole_b0", **options):
     return _lower_program(make_gemm_epilogue(kind, **options), arch)
 
 
-def _compile(monkeypatch, device):
+def _compile(monkeypatch, device, *, compiler_options=None):
     api = pytest.importorskip("ttl.ttl_api")
     captured = []
 
@@ -27,7 +27,7 @@ def _compile(monkeypatch, device):
 
     monkeypatch.setattr(api, "_compile_ttnn_kernel", inspect)
     artifact = codegen.build_ttl_without_compile(*device)
-    ttlang_adapter.compile_ttl_module(artifact)
+    ttlang_adapter.compile_ttl_module(artifact, compiler_options=compiler_options)
     (result,) = captured
     return artifact.metadata.dst_gemm, *result
 
@@ -189,6 +189,100 @@ def test_explicit_shared_boundary_uses_ordinary_path(monkeypatch):
     assert plan is None and "silu_tile(" in cpp
 
 
+@pytest.mark.parametrize("operation,blocks", [(lambda x, r: T.silu(x), 4), (lambda x, r: x + r, 5)])
+def test_forwarded_export_l1_budget(operation, blocks):
+    pytest.importorskip("ttl")
+    pytest.importorskip("ttnn")
+    from ttl import ir
+    from ttl.compiler_options import CompilerOptions
+
+    mod, target = _lower_program(_shared_consumer(operation))
+    # A, B, the private sum, the final output and optionally the residual.
+    budget = blocks * 64 * 64 * 2
+    exact = mod.with_attr("tt.l1_capacity_bytes", budget)
+    transform.VerifyTenstorrentDeviceIR()(exact)
+    artifact = codegen.build_ttl_without_compile(exact, target)
+    assert artifact.metadata.dst_gemm.epilogue.elided is not None
+    package = ttlang_adapter.compile_ttl_module(artifact, compiler_options=CompilerOptions(l1_budget=budget))
+    assert sum(cb.page_size * cb.num_tiles * cb.block_count for cb in package.cb_configs) == budget
+    with pytest.raises(ValueError, match=rf"L1 logical payload lower bound {budget} bytes exceeds"):
+        build_module_metadata(mod.with_attr("tt.l1_capacity_bytes", budget - 1))
+    with pytest.raises(ValueError, match="tt.l1_payload_bytes disagrees"):
+        transform._verify_streaming_gemm(exact.with_attr("tt.l1_payload_bytes", budget - 8192))
+    with pytest.raises(ir.MLIRError, match=rf"requires {budget} L1 bytes"):
+        ttlang_adapter.compile_ttl_module(
+            codegen.build_ttl_without_compile(exact, target), compiler_options=CompilerOptions(l1_budget=budget - 1)
+        )
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("operation", [lambda x, r: x + T.bfloat16(0.1), lambda x, r: x * T.bfloat16(0.01)])
+def test_fill_rounds_to_fp32(monkeypatch, arch, operation):
+    plan, cpp, _ = _compile(monkeypatch, _lower_program(_shared_consumer(operation), arch))
+    assert plan.epilogue is not None and "fill_tile(" in cpp
+
+
+def _subblock_program(kind, arch="wormhole_b0"):
+    return _lower(kind, arch, core_m=1, core_n=1, block_m=64, block_n=128, k_stages=2, blocks_m=2, dm_schedule="endpoint")
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+@pytest.mark.parametrize("kind", ["silu_native_residual", "affine", "reuse_residual", "silu_mul"])
+def test_epilogue_subblock_sync(monkeypatch, arch, kind):
+    options = pytest.importorskip("ttl.compiler_options").CompilerOptions(subblock_sync=True)
+    plan, cpp, _ = _compile(monkeypatch, _subblock_program(kind, arch), compiler_options=options)
+    assert not plan.use_l1 and plan.epilogue is not None
+    # A full-block space check plus a reserve and push inside the subblock loop.
+    post = cpp[cpp.index(".push_back(") :]
+    assert post.count(".reserve_back(") == 2 and post.count(".push_back(") == 2
+
+
+def _compute_ops(fn, ir):
+    ops = []
+
+    def collect(op):
+        ops.append(op)
+        return ir.WalkResult.ADVANCE
+
+    fn.operation.walk(collect, ir.WalkOrder.PRE_ORDER)
+    return ops
+
+
+@pytest.mark.parametrize("fault", ["reserve_cb", "reserve_count", "missing_push", "push_count", "pack_offset", "input_offset"])
+def test_epilogue_subblock_protocol(monkeypatch, fault):
+    options = pytest.importorskip("ttl.compiler_options").CompilerOptions(subblock_sync=True)
+    from ttl import ir
+
+    verify = ttlang_adapter.verify_dst_gemm
+
+    def corrupt(api, module, plan):
+        with module.context, ir.Location.unknown(module.context):
+            fn = next(f for f in module.body.operations if f.attributes["sym_name"].value == plan.symbol)
+            ops = _compute_ops(fn, ir)
+            outer, inner = [op for op in ops if op.name == "ttkernel.cb_reserve_back"][-2:]
+            push = next(op for op in reversed(ops) if op.name == "ttkernel.cb_push_back")
+            packs = [op for op in ops if op.name == "ttkernel.pack_tile"]
+            copies = [op for op in ops if op.name == "ttkernel.copy_tile"]
+            if fault == "reserve_cb":
+                inner.operands[0] = copies[0].operands[0]
+            elif fault == "reserve_count":
+                inner.operands[1] = outer.operands[1]
+            elif fault == "missing_push":
+                push.erase()
+            elif fault == "push_count":
+                push.operands[1] = outer.operands[1]
+            elif fault == "pack_offset":
+                packs[-1].operands[2] = packs[-2].operands[2]
+            else:
+                copies[-1].operands[1] = copies[-2].operands[1]
+            module.operation.verify()
+            return verify(api, module, plan)
+
+    monkeypatch.setattr(ttlang_adapter, "verify_dst_gemm", corrupt)
+    with pytest.raises(RuntimeError, match="TTKernel DST GEMM verification failed"):
+        _compile(monkeypatch, _subblock_program("silu_native_residual"), compiler_options=options)
+
+
 @pytest.mark.parametrize(
     "operation,instruction",
     [
@@ -213,7 +307,7 @@ def test_streaming_operands_are_independent_of_waits(monkeypatch, operation, ins
     assert instruction + "(" in cpp[cpp.index(".push_back(") :]
 
 
-@pytest.mark.parametrize("fault", ["reverse_div", "wrong_sign", "missing_exp", "overwrite", "wrong_op"])
+@pytest.mark.parametrize("fault", ["reverse_div", "wrong_sign", "one_ulp", "missing_exp", "overwrite", "wrong_op"])
 def test_streaming_checks_value_at_pack(monkeypatch, fault):
     pytest.importorskip("ttl")
     from ttl import ir
@@ -224,13 +318,7 @@ def test_streaming_checks_value_at_pack(monkeypatch, fault):
     def corrupt(api, module, plan):
         with module.context, ir.Location.unknown(module.context):
             fn = next(f for f in module.body.operations if f.attributes["sym_name"].value == plan.symbol)
-            ops = []
-
-            def collect(op):
-                ops.append(op)
-                return ir.WalkResult.ADVANCE
-
-            fn.operation.walk(collect, ir.WalkOrder.PRE_ORDER)
+            ops = _compute_ops(fn, ir)
             if fault == "reverse_div":
                 div = next(op for op in ops if op.name == "ttkernel.div_binary_tile")
                 div.operands[0], div.operands[1] = div.operands[1], div.operands[0]
@@ -238,6 +326,11 @@ def test_streaming_checks_value_at_pack(monkeypatch, fault):
                 fills = [op for op in ops if op.name == "ttkernel.fill_tile"]
                 neg, pos = [next(op for op in fills if float(op.operands[1].owner.attributes["value"].value) == n) for n in (-1, 1)]
                 neg.operands[1] = pos.operands[1]
+            elif fault == "one_ulp":
+                scalar = next(
+                    op.operands[1] for op in ops if op.name == "ttkernel.fill_tile" and op.operands[1].owner.attributes["value"].value == 1
+                )
+                scalar.owner.attributes["value"] = ir.FloatAttr.get(scalar.type, 1.0 + 2**-23)
             elif fault == "missing_exp":
                 next(op for op in ops if op.name == "ttkernel.exp_tile").erase()
             elif fault == "overwrite":
@@ -272,13 +365,7 @@ def test_l1_result_handoff(monkeypatch, fault):
     def corrupt(api, module, plan):
         with module.context, ir.Location.unknown(module.context):
             fn = next(f for f in module.body.operations if f.attributes["sym_name"].value == plan.symbol)
-            ops = []
-
-            def collect(op):
-                ops.append(op)
-                return ir.WalkResult.ADVANCE
-
-            fn.operation.walk(collect, ir.WalkOrder.PRE_ORDER)
+            ops = _compute_ops(fn, ir)
             reset = next(op for op in reversed(ops) if op.name == "ttkernel.pack_reconfig_l1_acc")
             tail = ops[ops.index(reset) + 1 :]
             wait = next(op for op in tail if op.name == "ttkernel.cb_wait_front")

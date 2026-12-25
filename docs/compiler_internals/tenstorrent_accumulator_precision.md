@@ -70,6 +70,12 @@ Only TRISC owns these operations. Input DFB waits and output reserve/writer
 ordering remain part of the ordinary verified DFB protocol. A final Tensor copy
 gets an output DFB even if the frontend did not explicitly allocate one.
 
+Within the data movement slot, a Tensor load shares its loop nest with
+the reservation and copy completion. A Tensor store shares its loop nest
+with the wait, copy completion and release. Equal trip counts in sibling
+loops cannot establish this ordering. Producer and consumer slots have
+independent loop trees.
+
 Each execution of the initializer starts a fresh reduction. The verifier
 checks that the loops enclosing initialization also enclose every update,
 and that direct materialization occurs in the same loop nest as initialization.

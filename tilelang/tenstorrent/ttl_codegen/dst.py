@@ -33,6 +33,7 @@ class DstGemm:
     # Filled only after TT-Lang has assigned physical indices to ttl.bind_cb.
     physical_cbs: tuple[tuple[int, int], ...] = ()
     partial_cb: int | None = None
+    subblock_sync: bool = False
 
     @property
     def use_l1(self):
