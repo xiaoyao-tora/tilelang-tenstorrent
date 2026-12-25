@@ -8,9 +8,13 @@ from .block_gemm import BlockGemms
 from .dst import DstGemm
 
 
+class _ScheduleMismatch(RuntimeError):
+    pass
+
+
 def _require(condition, message):
     if not condition:
-        raise RuntimeError(f"TTKernel DST GEMM verification failed: {message}")
+        raise _ScheduleMismatch(f"TTKernel DST GEMM verification failed: {message}")
 
 
 def _constant(value):
@@ -264,8 +268,11 @@ def _verify_blocks(seq, plan, checked_cb):
                 lhs = checked_cb(x, gemm.storage, gemm.m * gemm.k)
                 rhs = checked_cb(y, gemm.storage, gemm.k * gemm.n)
                 output = checked_cb(out, "float32", gemm.slots)
-                buffers.check_panel(lhs, gemm.m * gemm.k, gemm.panel_reuse[0])
-                buffers.check_panel(rhs, gemm.k * gemm.n, gemm.panel_reuse[1])
+                if gemm.stages:
+                    _require(buffers.owner(lhs) is None and buffers.owner(rhs) is None, "streamed panel already live")
+                else:
+                    buffers.check_panel(lhs, gemm.m * gemm.k, gemm.panel_reuse[0])
+                    buffers.check_panel(rhs, gemm.k * gemm.n, gemm.panel_reuse[1])
                 _require(
                     buffers.owner(output) is None,
                     "GEMM result overwrites a live CB",
@@ -314,7 +321,14 @@ def _verify_blocks(seq, plan, checked_cb):
 
 def _verify_transaction(seq, plan, lhs, rhs, output, cbs=None, sizes=None):
     seq.take("ttkernel.cb_reserve_back", output, plan.slots)
-    if isinstance(plan, DstGemm):
+    if plan.stages:
+        if not isinstance(plan, DstGemm):
+            _require(0 < plan.slots <= 4 and plan.stages > 1 and not plan.transpose_rhs, "invalid streamed GEMM")
+            cbs = {plan.lhs: lhs, plan.rhs: rhs}
+            _require(
+                len(plan.waits) == len(plan.releases) == 2 and set(plan.waits) == set(plan.releases) == cbs.keys(), "invalid panel lifetime"
+            )
+            sizes = {plan.lhs: plan.m * plan.k, plan.rhs: plan.n * plan.k}
         _verify_section(seq, plan, lhs, rhs, output, 0, 0, plan.m, plan.n, cbs, sizes)
     else:
         covered = 0
@@ -357,7 +371,7 @@ def _verify_section(seq, plan, lhs, rhs, output, row, col, height, width, cbs=No
         for i in plan.releases:
             block.take("ttkernel.cb_pop_front", cbs[i], sizes[i])
 
-    if isinstance(plan, DstGemm):
+    if plan.stages:
         seq.reduction(plan.stages, stage)
     else:
         seq.reduction(plan.k, matmul)
@@ -505,15 +519,162 @@ def _verify_l1_transaction(seq, plan, cbs, sizes, partial):
             sub.take("ttkernel.copy_tile", partial, offset, len(offsets))
             offsets.append(offset)
         _require(0 < len(offsets) <= capacity, "invalid narrowing subblock")
-        casts = [sub.take("ttkernel.typecast_tile_init")]
-        casts.extend(sub.take("ttkernel.typecast_tile", i) for i in range(len(offsets)))
-        for op in casts:
-            _require(
-                str(op.attributes["in_dtype"]) == "#ttcore.supportedDataTypes<f32>"
-                and str(op.attributes["out_dtype"]) == "#ttcore.supportedDataTypes<bf16>",
-                "unexpected narrowing",
-            )
+        _narrowing_casts(sub, len(offsets))
         pack(sub, output, offsets, converted)
     _require(len(converted) == plan.slots, "incomplete final narrowing")
     seq.take("ttkernel.cb_push_back", output, plan.slots)
     seq.take("ttkernel.cb_pop_front", partial, plan.slots)
+
+
+def _narrowing_casts(seq, slots):
+    casts = [seq.take("ttkernel.typecast_tile_init")]
+    casts.extend(seq.take("ttkernel.typecast_tile", i) for i in range(slots))
+    for op in casts:
+        _require(
+            str(op.attributes["in_dtype"]) == "#ttcore.supportedDataTypes<f32>"
+            and str(op.attributes["out_dtype"]) == "#ttcore.supportedDataTypes<bf16>",
+            "unexpected narrowing",
+        )
+    return casts
+
+
+def _reuse_binary_config(seq, output, slots, configs):
+    """Reuse the native BF16 configuration for a final, pointwise add or subtract."""
+    prefix = seq.ops[seq.pos : seq.pos + 6]
+    if len(prefix) != 6 or prefix[3].name != "ttkernel.binary_op_init_common":
+        return
+    first, _, _, common, _, init = prefix
+    if init.name not in ("ttkernel.add_tiles_init", "ttkernel.sub_tiles_init"):
+        return
+    lhs, rhs, dst = common.operands
+    if output not in (lhs, rhs) or len({lhs, rhs, dst}) != 3:
+        return
+    for cb in (lhs, rhs, dst):
+        if getattr(cb.owner, "name", None) != "ttkernel.get_compile_time_arg_val":
+            return
+        cfg = configs.get(int(cb.owner.attributes["arg_index"]))
+        if cfg is None or cfg.data_format != "bfloat16" or cfg.tile != (32, 32) or cfg.num_tiles != slots:
+            return
+
+    def inputs(name):
+        # Release order may differ from wait order. Keep both unchanged.
+        pending = {lhs, rhs}
+        while pending:
+            _require(seq.name == name, f"expected {name} on both inputs")
+            cb = seq.ops[seq.pos].operands[0]
+            _require(cb in pending, f"duplicate or unexpected {name}")
+            seq.take(name, cb, slots)
+            pending.remove(cb)
+
+    try:
+        inputs("ttkernel.cb_wait_front")
+        seq.take("ttkernel.cb_reserve_back", dst, slots)
+        seq.take(common.name, lhs, rhs, dst)
+        seq.take("ttkernel.tile_regs_acquire")
+        seq.take(init.name, lhs, rhs)
+        for i in range(slots):
+            seq.take(init.name.removesuffix("_init"), lhs, rhs, i, i, i)
+        seq.take("ttkernel.tile_regs_commit")
+        seq.take("ttkernel.tile_regs_wait")
+        seq.take("ttkernel.pack_tile_block", 0, dst, slots)
+        seq.take("ttkernel.tile_regs_release")
+        inputs("ttkernel.cb_pop_front")
+        seq.take("ttkernel.cb_push_back", dst, slots)
+        seq.finish("scf.yield")
+    except _ScheduleMismatch:
+        return
+    # The operation-specific init configures both unpack and math. It uses
+    # CB descriptors only. No tile may be read before both waits complete.
+    init.move_before(first)
+    common.erase()
+
+
+def _fold_narrowing(block, plan, configs):
+    """Recognize one full-K transaction followed by a one-to-one DST reload."""
+    seq = _Block(block)
+    if len(seq.ops) < 16 or plan.slots > 4 or plan.loops or plan.storage != "bfloat16":
+        return
+    inputs = 0 if plan.stages else 2
+    if [op.name for op in seq.ops[: inputs + 2]] != ["ttkernel.cb_wait_front"] * inputs + [
+        "ttkernel.cb_reserve_back",
+        "ttkernel.mm_block_init",
+    ]:
+        return
+    reserve, init, _, short_init = seq.ops[inputs : inputs + 4]
+    lhs, rhs, partial = init.operands[:3]
+    if tuple(int(x.owner.attributes["arg_index"]) for x in (lhs, rhs, partial)) != plan.physical_cbs:
+        return
+    panels = {lhs: plan.m * plan.k, rhs: plan.k * plan.n}
+    if not plan.stages:
+        seq.take("ttkernel.cb_wait_front", lhs, panels[lhs])
+        seq.take("ttkernel.cb_wait_front", rhs, panels[rhs])
+    _verify_transaction(seq, plan, lhs, rhs, partial)
+    publish = seq.ops[seq.pos - 1]
+    pack = seq.ops[seq.pos - 3]
+    if pack.name != "ttkernel.pack_tile_block":
+        return
+    commit = seq.ops[seq.pos - 5]
+    if commit.name != "ttkernel.tile_regs_commit":
+        return
+    wait = seq.take("ttkernel.cb_wait_front", partial, plan.slots)
+    if not plan.stages:
+        seq.take("ttkernel.cb_pop_front", lhs, panels[lhs])
+        seq.take("ttkernel.cb_pop_front", rhs, panels[rhs])
+    if seq.name != "ttkernel.cb_reserve_back":
+        return
+    start = seq.pos
+    output = seq.ops[start].operands[0]
+    if output in (lhs, rhs, partial):
+        return
+    cfg = configs[int(output.owner.attributes["arg_index"])]
+    if cfg.data_format != "bfloat16" or cfg.tile != (32, 32) or cfg.num_tiles != plan.slots:
+        return
+    seq.take("ttkernel.cb_reserve_back", output, plan.slots)
+    seq.take("ttkernel.pack_reconfig_data_format", output)
+    seq.take("ttkernel.init_sfpu", partial, output)
+    seq.take("ttkernel.tile_regs_acquire")
+    seq.take("ttkernel.copy_tile_init", partial)
+    for slot in range(plan.slots):
+        seq.take("ttkernel.copy_tile", partial, slot, slot)
+    casts = _narrowing_casts(seq, plan.slots)
+    seq.take("ttkernel.tile_regs_commit")
+    seq.take("ttkernel.tile_regs_wait")
+    seq.take("ttkernel.pack_tile_block", 0, output, plan.slots)
+    seq.take("ttkernel.tile_regs_release")
+    seq.take("ttkernel.cb_pop_front", partial, plan.slots)
+    stop = seq.pos
+    seq.take("ttkernel.cb_push_back", output, plan.slots)
+    # Both paths have identical slots and ordering. Retain every SFPU
+    # round-to-nearest-even operation after the full reduction, before pack.
+    reserve.operands[0] = init.operands[2] = pack.operands[1] = output
+    for op in casts:
+        op.move_before(commit)
+    # _verify_section matched long init, acquire and short init with
+    # identical operands and dimensions. The long init already emits
+    # matmul_block_init and acquire changes only DST ownership.
+    for op in [short_init, publish, wait, *seq.ops[start:stop]]:
+        if op not in casts:
+            op.erase()
+    _reuse_binary_config(seq, output, plan.slots, configs)
+    return casts[1:]
+
+
+def fold_guarded_narrowing(ttl_api, module, plan):
+    """Run only after verifying every original GEMM and private CB lifetime."""
+    if not isinstance(plan, BlockGemms):
+        return
+    func = next(op for op in module.body.operations if op.attributes["sym_name"].value == plan.symbol)
+    branches = [op for op in func.body.blocks[0].operations if op.operation.name == "scf.if"]
+    if len(branches) != len(plan.blocks):
+        return
+    configs = {cfg.dfb_index: cfg for cfg in ttl_api._resolve_dfb_configs(module)}
+    groups = []
+    for branch, gemm in zip(branches, plan.blocks, strict=True):
+        try:
+            casts = _fold_narrowing(branch.then_block, gemm, configs)
+            if casts:
+                groups.append(casts)
+        except _ScheduleMismatch:
+            # The epilogue is optional. Keep the verified unfused schedule.
+            continue
+    return groups

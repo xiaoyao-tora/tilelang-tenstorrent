@@ -128,10 +128,18 @@ digest. Normal compilation passes this object directly to the TT-Lang adapter.
 TTL text is available through `inspect_source()` for debugging only; the
 production handoff does not serialize and parse the module.
 
-On Wormhole B0, including kernels with verified DST GEMMs, the adapter runs
-the checks and rewrites in
-[`ttkernel_passes.py`](../ttkernel_passes.py) after TT-Lang schedules TTKernel
-operations and before affine lowering. Before enabling FP32 transpose unpack,
+On Wormhole B0, [broadcast reuse](broadcast.py) runs on the initial TTL
+module before TT-Lang schedules compute. For a 16-bit DST, a BF16 exponential
+computed on a single 32×32 tile can also feed a row or column broadcast
+spanning at least four tiles. The two expressions must use identical
+operations, constants and SSA inputs with the same broadcast axes. Each
+chain must lead to one store in a straight-line core branch. Scratch CBs
+are shared only after both stores have consumed their previous value.
+The adapter keeps a copy of the original module and retries without this
+optimization if the physical DFB count or L1 budget is exceeded.
+
+Before affine lowering, [the Wormhole passes](../ttkernel_passes.py)
+check FP32 unpack and reconfigure packing. Before enabling FP32 transpose unpack,
 the adapter checks every use of the physical input CB in the compute kernel.
 A GEMM or FPU operation can write the transpose input. Reading that same CB
 through SrcA/B conflicts with `UnpackToDestFp32` and stops compilation.
@@ -153,6 +161,15 @@ format change after pending FP32 writes. The pass only matches transitions
 within a single block. Between the push and initialization it allows CB
 waits, pops, reservations and a Packer L1 reset.
 
+After affine lowering, the adapter shares common TRISC instructions
+across disjoint equality guards on one logical core coordinate. It
+compares physical CB operands, constants, attributes and loop bodies.
+An OR of the original predicates guards each shared prefix. Each core
+keeps its own operation order and suffix. This runs after CB scheduling
+so a wait and its consumers can share a prefix without exposing partially
+resolved DFB lifetimes to the TTL allocation passes. Strided transposed
+RHS expansion still runs on the resulting TTKernel program.
+
 The TileLang TT-Lang adapter verifies the received module and drives the pinned
 `ttl-to-ttkernel-pipeline` with the verifier enabled. It then uses the pinned
 TT-Lang Python compiler ABI to translate final TTKernel functions to C++,
@@ -169,6 +186,27 @@ its own shape-specific matmul init. On a loop backedge, a guarded path or a
 change of physical operands, the pass restores the input and packer
 configuration at the original site before that init. The pass operates on
 MLIR calls before C++ translation.
+
+For Wormhole B0 matmul kernels with broadcasts, the adapter also checks
+the resolved physical CBs, DST width and Compute API calls. When every
+CB holds native 32×32 BF16 tiles and DST is 16-bit, a single startup
+covers both operand formats and the packer. The short broadcast overload
+sets up the unpack and math instructions. A separate copy, fill, reduction
+or binary initializer can also replace the corresponding full setup in
+the same block. The pass keeps CB operations, DST fences, reduction masks
+and arithmetic in place. It preserves the math thread's source-zero mode
+for unary copies and restores the operand default for broadcasts and
+binary operations. This matters for signed zero.
+
+The short overload and zero-mode helpers require the checked TTNN 0.77.0
+headers. Their availability participates in the cache key. Unknown calls,
+FP32 unpack, mixed formats, nonstandard tiles and runtime overrides keep
+the original path. A loop can drop the outer SFPU setup only for a
+statically nonempty subblock that starts with DST acquisition and a
+matching broadcast initializer. A guarded single-use BF16 export can
+also pack directly to the final CB when the local CB has no other uses
+on this path. The adapter checks this after receiving the initial TTL
+and before running the TT-Lang allocation pipeline.
 
 Explicit `tt.gemm_accumulation="dst"` takes precedence on Wormhole B0 and
 Blackhole. The adapter records physical CB bindings before TTKernel
@@ -271,6 +309,112 @@ Pass `compile_flags=["--tt-math-fidelity=HiFi4"]` to the TTNN backend or
 `math_fidelity="HiFi4"` to `compile_ttl_module`. The pinned TT-Lang runtime
 validates LoFi, HiFi2, HiFi3 and HiFi4. Each explicit choice participates in
 the program hash. Omitting it preserves the TT-Lang default.
+
+### BF16 broadcasts and SFPU replay on Wormhole B0
+
+The native BF16 startup checks below restrict these EmitC transformations
+to uniform 32×32 BF16 tiles with 16-bit DST. They run after optional FPU
+column broadcast selection and leave the CB schedule unchanged.
+
+Consecutive broadcasts of the same CB tile along the same axis may
+share the last loaded DST slot. The pass follows each earlier slot to
+its first overwrite or release. Binary operations read both inputs before
+writing the output. An intervening write to the retained slot, a pack
+of a removed value, a dynamic index or an unknown operation blocks the
+rewrite while the old values are live.
+
+After the corresponding initializer, up to four adjacent default-mode
+`add_binary_tile` or `sub_binary_tile` calls of the same kind can share
+one traversal. Each vector loads the left operands into separate local
+registers and loads each distinct right operand once. The pass rejects
+a group if a result would overwrite a later input or result. Subtraction
+uses the LLK operand order, multiplying the right operand by negative
+one and adding the left. A single operation needs one delay instruction
+before its store. Larger groups use independent arithmetic to cover the
+delay. Only the final store advances DST. Explicit rounding templates,
+dynamic addresses and nonstandard calls stay on the ordinary path.
+
+A run of two to eight `fill_tile` calls can store one finite FP32 constant
+to distinct slots in the same traversal. The helper loads both halves
+of that constant into one register and records the stores. It requires
+a binary SFPU operation in the kernel to supply the LLK traversal header.
+Both rewrites retain the original calls for host and non-math threads.
+
+Consecutive ordinary `mul_binary_tile` calls on static DST slots 0 through
+7 share setup after a standard `mul_binary_tile_init`. The math thread sets
+address modifier 6 for a two-row increment, loads the bit mask into L4 and
+configures a load macro once per group. Each product finishes its entire
+DST traversal before the next one starts. The macro control is reset at
+the group boundary, including before a nonstandard call. Other threads,
+builds without `TT_SFPLOADMACRO` and builds with `DISABLE_SFPLOADMACRO`
+keep the original calls.
+
+Each product records 11 instructions in SFPU replay slots 0 through 10,
+below the matmul region starting at slot 16. The LLK traverses four faces
+with eight vectors each. Each vector starts with `0x00007fff` in L1.
+The first load schedules a nonzero test alongside the multiply. The second
+test runs while the product becomes available. For nonzero lanes the first
+integer add accumulates the product bits from L0 into L1. The shift can
+now overwrite L0 to extract bit 16 of the original product. The second add
+applies that bit to L1 for round-to-nearest-even. Masked lanes still hold
+`0x00007fff`. Re-enabling all lanes and storing only the upper 16 bits
+writes positive zero for those lanes, as required by the LLK.
+
+If a run of fills supplies a normal nonzero constant to the right side of
+in-place products, the math thread can load its upper FP32 half directly
+into L2. The original fill would truncate the literal on its way to BF16
+DST. Each source must be at the same nonnegative offset from its result.
+The check tracks which slots still contain the constant until register
+release. A later read of those slots, an unknown operation or an unproven
+index keeps the ordinary fill and product. The ten-instruction replay
+retains the left-zero test and the same integer rounding rule.
+
+After a standard `exp2_tile_init`, static `exp2_tile` calls share the three
+FP32 coefficients of the installed BF16 polynomial. The math thread
+records the load and 15 arithmetic instructions in slots 0 through 15.
+Extracting the exponent during the first multiply-add keeps the order of
+the polynomial intact. The store remains outside replay so the recording
+ends before the matmul region. Scaling and exponentiation retain their
+intermediate BF16 store and load.
+
+Two adjacent `div_binary_tile` calls can share one FP32 reciprocal if
+they read the same denominator slot, have distinct numerator and output
+slots within their respective pairs, and the first result overwrites
+neither the second numerator nor the divisor. Both quotients use the
+original two Newton iterations, zero-denominator handling and independent
+BF16 rounding. The final integer bias still includes bit 16 for ties.
+The BF16 store discards the low half directly. An FP32 destination would
+require a separate mask. Unpaired operations keep the standard call.
+
+Only the math thread uses the helpers. Other threads and host traces see
+the original arithmetic calls. The adapter checks the TTNN version and
+Wormhole operation, instruction and traversal headers. Product replay
+also requires the pinned address modifier definition. Division requires
+the pinned reciprocal implementation. Runtime path overrides or header
+mismatches disable the affected helpers. The program hash records
+`wormhole_bf16_mul_replay`, `wormhole_bf16_group_replay`,
+`wormhole_bf16_exp_replay` and `wormhole_bf16_div_pair`. Group replay
+checks the bundled fill API and implementation. Exponentiation checks the
+unary traversal, compute API and polynomial implementation independently.
+
+### Optional column broadcast multiplication
+
+Pass `compile_flags=["--tt-fpu-broadcast-mul"]` to the TTNN backend or
+`fpu_broadcast_mul=True` to `compile_ttl_module` to allow a different
+BF16 multiplication path. The option defaults to false and participates
+in the program hash. FPU multiplication can round differently from the
+SFPU software rounding sequence, including for finite inputs. Check
+the output against the application's tolerances before using this flag.
+
+For an eligible Wormhole B0 kernel with default fidelity or HiFi4, the
+adapter can replace separate CB copies, column broadcasts and SFPU
+multiplies with `mul_tiles_bcast_cols`. The FPU reads each pair of CBs
+directly. The pass checks the entire DST transaction, including later
+reads and packs. Each load must have a single matching multiply, each
+product needs a fresh slot, and no CB operation may interrupt the group.
+The original indices, subblock step, subsequent math and DST fences
+stay in place. Other broadcast axes, mixed precision, unsupported
+consumers and `--no-ttl-fpu-binary-ops` retain the original arithmetic.
 
 ## Physical tiles
 
@@ -425,12 +569,70 @@ Query this subset with `shape_class="static_tail"` in `lower_capability`.
 
 A zero-initialized FP32 fragment accepts BF16 input panels with a BF16 or
 FP32 final output. FP32 input panels require FP32 output. A full-K block
-product can transpose the right panel. The product is stored from DST to an
-FP32 circular buffer before an optional conversion to BF16. A uniform
+product can transpose the right panel. The initial TTL plan stores the
+product from DST to an FP32 circular buffer before an optional conversion
+to BF16. A uniform
 serial or pipelined K loop can instead keep its accumulator in DST across
 updates and pack the final result directly to its output format. This path
 requires two input waits, one update and two releases on each iteration.
 The adapter verifies each physical CB against its own storage type.
+
+A guarded core may also stream its reduction through an explicit DST
+section. The zero-initialized accumulator must be updated by one static
+serial loop starting at zero, with one wait per distinct input, one
+non-transposed GEMM and one release per input at each iteration. This
+requires native 32×32 tiles and at most four FP32 output tiles.
+The stage count times the panel depth must equal the declared full K.
+The verifier checks physical CBs, loop bounds, tile offsets and both
+panel lifetimes before allowing a single final pack. No intermediate
+panel product is converted to BF16. The uniform DST path and this
+guarded case share the same resident loop emitter.
+See the [panel schedule tests](../../../testing/python/tenstorrent/codegen/test_guarded_panel_gemm.py).
+
+For guarded full-K products on Wormhole B0, the adapter can pack a
+single-use BF16 result directly into the final send or output CB. FPU
+binary operations are permitted with 32-bit DST when every eligible
+operand is already a BF16 CB read. An FP32 operand retains the SFPU path.
+After verifying the original full-K schedule, a single DST section
+followed by a one-to-one reload and BF16 conversion can keep the result
+in its original slots. Each SFPU rounding instruction runs after the
+complete K reduction and before the first pack. The original allocation
+budget still includes the private FP32 CB. Unsupported epilogues retain
+the separate conversion. See the [guarded compute tests](../../../testing/python/tenstorrent/codegen/test_wormhole_guarded_compute.py).
+
+For this folded transaction, the pinned TT-Lang lowering expands both
+the long and short block initializers into the same shape setup. The
+verified long initializer covers the setup across DST acquisition.
+Wormhole B0 keeps the long initializer and any required operand or pack
+reconfiguration at the branch boundary.
+
+If the narrowed result immediately feeds a final pointwise add or
+subtract on distinct, equally sized native BF16 buffers, the existing
+hardware configuration also covers that binary section. The verifier
+checks both inputs, every tile index, the output pack and the entire
+sequence through the branch exit. In this case the adapter omits
+`binary_op_init_common` and moves the operation-specific initializer
+before the input waits. This initializer reads CB descriptors only.
+The waits, reservations, DST synchronization and releases stay in order.
+Unsupported consumers keep the original binary initialization.
+
+For a verified group of two to four consecutive DST slots, the Wormhole
+math thread records seven instructions per FP32-to-BF16 conversion
+and replays them eight times per face. A register shift by −16 takes
+bit 16 from the same vector used for the rounding bias. This saves a
+second load from DST. The final AND with `0xffff0000` remains necessary
+for the FP32 store. The adapter retains the original typecast initialization,
+face traversal, register fences and pack. The SFPU uses replay slots 0
+through 6. Matmul starts at slot 16. This optimization runs after TTKernel verification,
+so it leaves the initial TTL and both data movement threads unchanged.
+
+The instruction count depends on the LLK implementation. The adapter
+requires TTNN 0.77.0 and checks the bundled Wormhole typecast, SFPU
+instruction and unary traversal header digests. A missing or different header, a TT-Metal root override
+(`TT_METAL_HOME` or `TT_METAL_RUNTIME_ROOT`) or another target keeps
+the standard conversion. The capability is part of the program cache
+key. Host traces and threads without the math replay macro keep the
+typed TT-Metal calls as well.
 
 These plans require native 32×32 tiles. Each DST section holds at most
 four FP32 output tiles. When both full K panels are available, codegen

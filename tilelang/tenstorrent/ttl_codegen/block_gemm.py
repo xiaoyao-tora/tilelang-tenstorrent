@@ -24,6 +24,10 @@ class BlockGemm:
     # How many enclosing loops reuse each panel from an earlier wait.
     panel_reuse: tuple[int, int]
     physical_cbs: tuple[int, ...] = ()
+    # Nonzero only for a verified, loop-carried K reduction.
+    stages: int = 0
+    waits: tuple[int, ...] = ()
+    releases: tuple[int, ...] = ()
 
     @property
     def slots(self):
@@ -52,12 +56,35 @@ class BlockGemms:
         return True
 
 
+def panel_update(loop):
+    """Match a closed wait/update/release transaction with fixed streams."""
+    if (
+        loop.kind != tirx.ForKind.SERIAL
+        or "tt.pipeline_stages" in loop.annotations
+        or not isinstance(loop.min, tirx.IntImm)
+        or int(loop.min) != 0
+        or not isinstance(loop.extent, tirx.IntImm)
+        or int(loop.extent) < 2
+        or not isinstance(loop.body, tirx.SeqStmt)
+        or len(loop.body.seq) != 5
+    ):
+        return None
+    expected = ("dfb_wait", "dfb_wait", "gemm_update", "dfb_release", "dfb_release")
+    for stmt, name in zip(loop.body.seq, expected, strict=True):
+        if not isinstance(stmt, tirx.Evaluate) or not isinstance(stmt.value, tirx.Call) or str(stmt.value.op.name) != "tl.tt." + name:
+            return None
+        streams = stmt.value.args[:2] if name == "gemm_update" else stmt.value.args[:1]
+        if any(stream_selector(x) is not None for x in streams):
+            return None
+    return loop.body.seq[2].value
+
+
 def analyze_block_gemms(mod) -> BlockGemms | None:
     """Prove that each update covers an entire zero-initialized accumulator.
 
-    Within a serial loop only accept independent compute values initialized
-    in the same iteration. A loop-carried accumulator needs a separate proof
-    spanning its entire reduction, even if its initial value was zero.
+    A top-level panel loop counts as one update when every iteration consumes
+    exactly one pair and the complete reduction fits in DST. Other serial
+    loops must initialize their independent products in the same iteration.
     """
     if not mod.attrs.get("tt.accumulator_families"):
         return None
@@ -110,6 +137,7 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
         for stmt in body.seq if isinstance(body, tirx.SeqStmt) else [body]:
             if (
                 isinstance(stmt, tirx.For)
+                and (loops or panel_update(stmt) is None)
                 and stmt.kind == tirx.ForKind.SERIAL
                 and "tt.pipeline_stages" not in stmt.annotations
                 and isinstance(stmt.min, tirx.IntImm)
@@ -126,9 +154,18 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
         initialized, updated, covered = set(), set(), set()
         waits = {}
         for stmt, loops, zeros in statements(body):
-            if not isinstance(stmt, tirx.Evaluate) or not isinstance(stmt.value, tirx.Call):
+            stages, consumes, releases = 0, (), ()
+            if isinstance(stmt, tirx.For):
+                call = panel_update(stmt)
+                if call is None or loops:
+                    return None
+                stages = int(stmt.extent)
+                consumes = tuple(resource(x.value.args[0], "dfb_stream") for x in stmt.body.seq[:2])
+                releases = tuple(resource(x.value.args[0], "dfb_stream") for x in stmt.body.seq[3:])
+            elif isinstance(stmt, tirx.Evaluate) and isinstance(stmt.value, tirx.Call):
+                call = stmt.value
+            else:
                 return None
-            call = stmt.value
             name, args = str(call.op.name), call.args
             kind = call.annotations.get("tt.compute_kind")
             kind = str(getattr(kind, "value", kind))
@@ -199,7 +236,7 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
             if transpose_rhs:
                 r, n = n, r
             shape = (32 * m, 32 * n)
-            if r != k or k != int(desc.full_k_tiles) or min(m, n) <= 0:
+            if r != k or k * (stages or 1) != int(desc.full_k_tiles) or min(m, n) <= 0:
                 return None
             if tuple(int(d.extent) for d in desc.accumulator_region.region) != shape:
                 return None
@@ -210,6 +247,12 @@ def analyze_block_gemms(mod) -> BlockGemms | None:
                 return None
             if str(desc.accumulation_dtype) != "float32":
                 return None
+            if stages:
+                panels = {lhs, rhs}
+                if transpose_rhs or m * n > 4 or set(consumes) != panels or set(releases) != panels or panels.intersection(waits):
+                    return None
+                blocks.append(BlockGemm(lhs, rhs, m, n, k, storage, False, (), (0, 0), stages=stages, waits=consumes, releases=releases))
+                continue
             if any(i not in waits or bounds[: len(waits[i])] != waits[i] for i in (lhs, rhs)):
                 return None
             reuse = (len(bounds) - len(waits[lhs]), len(bounds) - len(waits[rhs]))
@@ -226,7 +269,8 @@ def emit_block_gemm(emitter, a, b):
     emitter.block_index += 1
     if (emitter.dfb_id(a), emitter.dfb_id(b)) != (plan.lhs, plan.rhs):
         raise ValueError("full-K GEMM operands disagree with the verified plan")
-    lhs, rhs = emitter.value_for_dfb_operand(a), emitter.value_for_dfb_operand(b)
+    if not plan.stages:
+        lhs, rhs = emitter.value_for_dfb_operand(a), emitter.value_for_dfb_operand(b)
     ttl, ir = emitter.bindings.ttl, emitter.bindings.ir
     typ = ir.RankedTensorType.get([plan.m, plan.n], emitter.type_converter.tile_type("float32", (32, 32)))
     cb = emitter.bind_private_cb(typ, block_count=1)
@@ -234,7 +278,10 @@ def emit_block_gemm(emitter, a, b):
     cb.owner.attributes["tilelang.gemm_result"] = ir.IntegerAttr.get(ir.IndexType.get(), ordinal)
     reserved = ttl.cb_reserve(typ, cb)
 
-    emit_fp32_subblocks(emitter, plan, lhs, rhs, reserved, typ, transpose_rhs=plan.transpose_rhs)
+    if plan.stages:
+        emit_resident_product(emitter, plan, reserved, typ)
+    else:
+        emit_fp32_subblocks(emitter, plan, lhs, rhs, reserved, typ, transpose_rhs=plan.transpose_rhs)
     ttl.cb_push(cb)
     return ttl.attach_cb(typ, ttl.cb_wait(typ, cb), cb)
 
@@ -264,3 +311,27 @@ def emit_fp32_subblocks(emitter, plan, lhs, rhs, reserved, typ, *, transpose_rhs
             for slot in range(height * width):
                 ttl.tile_store(tile, reserved, [index(row + slot // width), index(col + slot % width)], index(slot))
             ttl.yield_([])
+
+
+def emit_resident_product(emitter, plan, reserved, out_type):
+    """Stream all K panels through a single acquisition of the DST slots."""
+    from ttl.dialects.builtin import unrealized_conversion_cast
+
+    b = emitter.bindings
+    ttl, ir = b.ttl, b.ir
+    index = emitter.scalar.index_constant
+    section = ttl.dst_section()
+    with ir.InsertionPoint(ir.Block.create_at_start(section.body, [])):
+        loop = b.scf.ForOp(index(0), index(plan.stages), index(1), [])
+        with ir.InsertionPoint(loop.body):
+            panels = {i: ttl.cb_wait(emitter.type_converter.block_type(emitter.groups[i]), emitter.cbs[i]) for i in plan.waits}
+            ttl.tile_matmul_block(panels[plan.lhs].type.element_type, panels[plan.lhs], panels[plan.rhs], index(0))
+            for i in plan.releases:
+                ttl.cb_pop(emitter.cbs[i])
+            b.scf.YieldOp([])
+        # Follow TT-Lang ConvertTTLComputeToSCF for reductions. The result
+        # lives in the explicit DST slot across the SCF region boundary.
+        tile = unrealized_conversion_cast([out_type.element_type], [])
+        for slot in range(plan.slots):
+            ttl.tile_store(tile, reserved, [index(slot // plan.n), index(slot % plan.n)], index(slot))
+        ttl.yield_([])

@@ -7,15 +7,27 @@ from functools import lru_cache
 import hashlib
 import importlib
 import json
+import os
 from importlib import metadata as package_metadata
 from pathlib import Path
 
 from .contracts import PrecisionPolicy, destination_width_enabled, validate_matmul_precision
-from .ttkernel_passes import lower_repack_layouts, lower_strided_rhs_blocks, normalize_matmul_startup, run_wormhole_passes
-from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
+from .ttkernel_passes import (
+    factor_compute_prefix,
+    lower_repack_layouts,
+    lower_strided_rhs_blocks,
+    normalize_matmul_startup,
+    replay_bf16_rounding,
+    reuse_bf16_startup,
+    run_wormhole_passes,
+)
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
+from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
+from .ttl_codegen.block_gemm import BlockGemms
+from .ttl_codegen.broadcast import share_broadcast_expressions
 from .ttl_codegen.dst import DstGemm
-from .ttl_codegen.verify_dst import bind_dst_gemm, verify_dst_gemm
+from .ttl_codegen.precision import bf16_binary_inputs, forward_terminal_copies
+from .ttl_codegen.verify_dst import bind_dst_gemm, fold_guarded_narrowing, verify_dst_gemm
 
 
 _REQUIRED_TTL_API = (
@@ -38,6 +50,7 @@ def stable_program_hash(
     *,
     compiler_options=None,
     math_fidelity: str | None = None,
+    fpu_broadcast_mul: bool = False,
 ) -> int:
     metadata = artifact.metadata
     payload = {
@@ -55,6 +68,8 @@ def stable_program_hash(
     }
     if math_fidelity is not None:
         payload["math_fidelity"] = math_fidelity
+    if fpu_broadcast_mul:
+        payload["fpu_broadcast_mul"] = True
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     return int(digest[:16], 16)
 
@@ -66,7 +81,7 @@ def _package_version(name: str) -> str:
         return "source"
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _binary_digest(path: Path, stamp: tuple[int, ...]) -> str:
     # The stamp invalidates the local memoization only. Identical builds in
     # different installation directories must have identical program hashes.
@@ -77,9 +92,121 @@ def _binary_digest(path: Path, stamp: tuple[int, ...]) -> str:
         return digest.hexdigest()
 
 
+# The recorded instruction count belongs to the pinned Wormhole LLK. Reject
+# overrides or replacement headers even if the TTNN package version matches.
+_CAST_HEADER = "tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_typecast.h"
+_CAST_DIGEST = "22926b3a8a5158032949dee413c041742ae1e247e26f52b34b89c34192551f62"
+
+
+# The short broadcast overload and source-zero state tracker are specific
+# to this TT-Metal / Wormhole LLK interface.
+_BF16_INIT_HEADERS = {
+    "tt_metal/hw/inc/api/compute/bcast.h": "c1962e8063dc47a6d8ed9ba71bc67d611e0b88c1643a48be4ff6128a067e56cc",
+    "tt_metal/hw/inc/api/compute/eltwise_unary/eltwise_unary.h": "c26ad70eec08a108a44e5387feddb0f2b05ef06f5675882e4591d3baee7b52bd",
+    "tt_metal/hw/inc/api/compute/eltwise_binary.h": "f53dc9b4089586b0b3506b5f3f3e3adf52afd5f83b710193ea7668710b427a91",
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/cmath_common.h": "61ee838eef64df992aa329f2d65e27d8221c7960a104cec1229f91f360ff9207",
+}
+
+
+_SFPU_HEADERS = {
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_addrmod.h": "273f5a453f44bdebbb44e84a1eaeac21e47ba14648dfb9fb0d43f6cee81cfd2e",
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_instr_params.h": "5e91a7841ed3b25c20a379e98ce823dc8b9e43cf9dc115b0ca3213203700767e",
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/ckernel_ops.h": "5ca458469e6fb68bc5712eccd0bf6bd5293c0b858b80d85c8f27e9b95ec7d900",
+    "runtime/sfpi/include/sfpi_constants.h": "795fde1e629337dd8c8696f8ab2aba064eb45e97137b0bc9158d32ab3c696205",
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_sfpu_common.h": "4fbe9da3efa62b07ec33b252e701966614ae6c9daaaeb07bbf20247e9b928c2a",
+}
+
+_UNARY_HEADERS = {
+    **_SFPU_HEADERS,
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_unary_sfpu.h": "bdf6d49550503f61db7e1d1c028b2a13b65a90edb9e146a40d17690636ac5fd1",
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_unary_sfpu_params.h": "3963477600a6692eff31fa22da4fd85c3532f036260f5d5acbde458c9b744008",
+}
+
+_CAST_API_HEADERS = {
+    **_UNARY_HEADERS,
+    "tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h": "d79a7e796e82ff3a8515efbd11ea05528c1138b3efd06057a264d3313447e973",
+}
+
+# The multiply replay encodes the LLK binary operation and its face traversal.
+_BF16_MUL_HEADERS = {
+    **_SFPU_HEADERS,
+    "tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h": "361500d1df1b86cf0b8dc90ac2f5c2dd161fb9c6366b475c6489e249a6977d49",
+    "tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_binary.h": "a2dc236785fc9d4f84b59e1c38b419983960886e263b3850239d5f2d561af1b4",
+    "tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_conversions.h": "c1320ed1fead8117c47986ee3f732830a58016ca5628a9f34c10d30c5e35a693",
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary_sfpu.h": "bde1894f8a043ab6d43e71f3289cfb5376b5e7553adcd9f584e2c3bb44bcdd88",
+    "tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_eltwise_binary_sfpu_params.h": "d8bd39a80167608a2241b4802fea2bf4cd509cebde26bf719dc39f2ce67c784e",
+}
+
+
+def _matches_wormhole_headers(headers):
+    if _package_version("ttnn") != "0.77.0" or os.getenv("TT_METAL_HOME") or os.getenv("TT_METAL_RUNTIME_ROOT"):
+        return False
+    spec = importlib.util.find_spec("ttnn")
+    if spec is None or not spec.origin:
+        return False
+    try:
+        for name, digest in headers.items():
+            path = Path(spec.origin).parent / name
+            stat = path.stat()
+            if _binary_digest(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)) != digest:
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def _has_wormhole_replay():
+    return _matches_wormhole_headers({**_CAST_API_HEADERS, _CAST_HEADER: _CAST_DIGEST})
+
+
+def _has_bf16_startup():
+    return _matches_wormhole_headers(_BF16_INIT_HEADERS)
+
+
+def _has_bf16_mul_replay():
+    return _matches_wormhole_headers(_BF16_MUL_HEADERS)
+
+
+def _has_bf16_group_replay():
+    return _matches_wormhole_headers(
+        {
+            **_BF16_MUL_HEADERS,
+            "tt_metal/hw/inc/api/compute/eltwise_unary/fill.h": "e65b17d76e898a162e1967d9967fefc3a84879989a3a5747f166cfdb84d6aef6",
+            "tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/ckernel_sfpu_fill.h": "0d21c682b8634424807a6e1d5bff89ffa708347498853d93ca370a29b7af96e7",
+        }
+    )
+
+
+def _has_bf16_exp_replay():
+    return _matches_wormhole_headers(
+        {
+            **_UNARY_HEADERS,
+            "tt_metal/hw/inc/api/compute/compute_kernel_api.h": "7672a24134bf0ea6734b2e32bb0b8849663ef230e5384e189ab6ad0ba1410181",
+            "tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_exp2.h": "7b79c692603b6df3e745eb4b8a716d0098347aa0bf4549138a6934988eed3ae1",
+            "tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h": "3ba0039ccd929203da799681956a56408b32f92aba9fa094cc3b7bf9e41a7308",
+            "tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/ckernel_sfpu_polyval.h": "70e7034e3c503a40c7035ab53b20d3bbcf8544e3ceed7c7b7aa0332d3f6e56f5",
+        }
+    )
+
+
+def _has_bf16_div_pair():
+    return _matches_wormhole_headers(
+        {
+            **_BF16_MUL_HEADERS,
+            "tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_recip.h": "2dc9550c11359bf1a031e3b4dc3fc722c35b85d2c443fa604a865a6fda40c3c1",
+        }
+    )
+
+
 def compiler_builds() -> dict:
     """Identify both the Metal revision used by TT-Lang and the installed runtime."""
     builds = {name: _package_version(name) for name in ("tt-lang", "ttnn")}
+    builds["wormhole_bf16_replay"] = _has_wormhole_replay()
+    builds["wormhole_bf16_startup"] = _has_bf16_startup()
+    builds["wormhole_bf16_mul_replay"] = _has_bf16_mul_replay()
+    builds["wormhole_bf16_group_replay"] = _has_bf16_group_replay()
+    builds["wormhole_bf16_exp_replay"] = _has_bf16_exp_replay()
+    builds["wormhole_bf16_div_pair"] = _has_bf16_div_pair()
     for package, patterns in (
         ("ttl", ("_mlir_libs/libTTLangPythonCAPI.so",)),
         ("ttnn", ("_ttnn*.so", "build/lib/libtt_metal.so")),
@@ -131,6 +258,7 @@ def _compile_prebuilt_module(
     compiler_options,
     bindings,
     math_fidelity=None,
+    fpu_broadcast_mul=False,
     precision_policy=(),
     dst_gemm=None,
     full_fp32_k_tiles=None,
@@ -157,6 +285,10 @@ def _compile_prebuilt_module(
     # Let TT-Lang plan register allocation and unpack-to-DST for the SFPU
     # before it decides which compute expressions can be fused.
     full_width_binary = target_arch == "wormhole_b0" and any(p.destination_width == "bits32_required" for p in precision_policy)
+    # Full-K GEMMs can still have an entirely BF16 epilogue. Check every
+    # strategy-dependent binary because the switch applies to the whole module.
+    if full_width_binary and isinstance(dst_gemm, BlockGemms) and bf16_binary_inputs(module, bindings):
+        full_width_binary = False
     options = {
         "lower-to-emitc": False,
         "maximize-dst": compiler_options.maximize_dst,
@@ -205,7 +337,22 @@ def _compile_prebuilt_module(
         bound_gemm = bind_dst_gemm(module, dst_gemm)
         run(passes[boundary + 1 :])
     else:
-        run(lower)
+        backup = None
+        if target_arch == "wormhole_b0":
+            for function in module.body.operations:
+                if "fp32_dest_acc_en" in function.attributes and not function.attributes["fp32_dest_acc_en"].value:
+                    forward_terminal_copies(function, bindings)
+            backup = share_broadcast_expressions(module, bindings)
+        if backup is None:
+            run(lower)
+        else:
+            try:
+                run(lower)
+            except bindings.ir.MLIRError as exc:
+                if "DFB allocation needs" not in str(exc) and "L1 budget" not in str(exc):
+                    raise
+                module = backup
+                run(lower)
 
     if repacks:
         lower_repack_layouts(module, bindings, repacks)
@@ -220,17 +367,35 @@ def _compile_prebuilt_module(
         run("lower-affine")
         if dst_gemm is not None:
             verify_dst_gemm(ttl_api, module, bound_gemm)
+            if target_arch == "wormhole_b0":
+                groups = fold_guarded_narrowing(ttl_api, module, bound_gemm)
+                if groups and _has_wormhole_replay():
+                    for group in groups:
+                        replay_bf16_rounding(group, bindings.ir)
         if target_arch == "wormhole_b0":
+            factor_compute_prefix(module, bindings)
             lower_strided_rhs_blocks(module, bindings)
         run(emit)
     else:
         run(f"lower-affine,{emit}")
 
     kernel_info = list(ttl_api.get_ttkernel_names(module))
+    configs = ttl_api._resolve_dfb_configs(module)
     compute_kernels = [name for name, thread_type in kernel_info if thread_type == "compute"]
     for function in module.body.operations:
         if function.attributes["sym_name"].value in compute_kernels:
             normalize_matmul_startup(function, bindings.ir)
+            if target_arch == "wormhole_b0" and _has_bf16_startup():
+                reuse_bf16_startup(
+                    function,
+                    bindings.ir,
+                    configs,
+                    replay_mul=_has_bf16_mul_replay(),
+                    pair_div=_has_bf16_div_pair(),
+                    replay_groups=_has_bf16_group_replay(),
+                    replay_exp=_has_bf16_exp_replay(),
+                    fpu_broadcast_mul=fpu_broadcast_mul and options["enable-fpu-binary-ops"] and math_fidelity in (None, "HiFi4"),
+                )
     for policy in precision_policy:
         destination_width = policy.destination_width
         expected_width = destination_width_enabled(destination_width)
@@ -255,7 +420,7 @@ def _compile_prebuilt_module(
         tuple(map(int, grid)),
         sum(str(entry.effect) in ("output", "inout") for entry in tensor_abi),
         thread_tensor_indices,
-        ttl_api._resolve_dfb_configs(module),
+        configs,
         program_hash=program_hash,
         num_pipe_sync_semaphores=pipe_sync_semaphore_count,
         num_dfb_resets=ttl_api._extract_dfb_reset_count(module),
@@ -273,6 +438,7 @@ def compile_ttl_module(
     *,
     compiler_options=None,
     math_fidelity: str | None = None,
+    fpu_broadcast_mul: bool = False,
     program_hash: int | None = None,
     verbose: bool = False,
 ):
@@ -291,6 +457,10 @@ def compile_ttl_module(
         importlib.import_module("ttl.constants").validate_math_fidelity(math_fidelity)
         if program_hash is not None:
             raise ValueError("math_fidelity requires a configuration-derived program hash")
+    if not isinstance(fpu_broadcast_mul, bool):
+        raise TypeError("fpu_broadcast_mul must be a bool")
+    if fpu_broadcast_mul and program_hash is not None:
+        raise ValueError("fpu_broadcast_mul requires a configuration-derived program hash")
     if compiler_options is None:
         compiler_options = importlib.import_module("ttl.compiler_options").CompilerOptions()
     if program_hash is None:
@@ -298,6 +468,7 @@ def compile_ttl_module(
             artifact,
             compiler_options=compiler_options,
             math_fidelity=math_fidelity,
+            fpu_broadcast_mul=fpu_broadcast_mul,
         )
     with artifact.exclusive_mutation() as module:
         compiled = _compile_prebuilt_module(
@@ -308,6 +479,7 @@ def compile_ttl_module(
             target_arch=metadata.target_arch,
             compiler_options=compiler_options,
             math_fidelity=math_fidelity,
+            fpu_broadcast_mul=fpu_broadcast_mul,
             precision_policy=metadata.precision_policy,
             dst_gemm=metadata.dst_gemm,
             full_fp32_k_tiles=metadata.full_fp32_k_tiles,

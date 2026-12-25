@@ -8,11 +8,11 @@ from tvm import tirx
 
 from .attributes import attach_function_attributes
 from .bindings import ensure_tensor_dialect
-from .block_gemm import BlockGemms, emit_block_gemm
+from .block_gemm import BlockGemms, emit_block_gemm, panel_update
 from .dst import DstGemm, emit_dst_gemm
 from .expression import ExpressionEmitter
 from .layout import plan_tensor_slice
-from .precision import separate_compute_consumers
+from .precision import forward_terminal_copies, separate_compute_consumers
 from .records import RecordResolutionError, build_pipenet_bindings, resolve_row_broadcast_sources
 from .repack import emit_repack
 from .resources import (
@@ -123,6 +123,8 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
             self.bindings.func.ReturnOp([])
         if slot == "trisc":
             separate_compute_consumers(self, operation)
+            if self.block_gemms and str(self.device_mod.attrs["tt.target_arch"]) == "wormhole_b0":
+                forward_terminal_copies(operation, self.bindings)
         return operation
 
     def _cast_to_fp32(self, value):
@@ -550,6 +552,16 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         if old >= 0:
             result = self.bindings.ttl.add(self.compute_values[old], result)
         self.compute_values[output] = result
+
+    def emit_for(self, statement) -> None:
+        if self.block_gemms:
+            update = panel_update(statement)
+            if update is not None:
+                if self.block_gemms.blocks[self.block_index].stages != int(statement.extent):
+                    raise ValueError("panel count disagrees with the verified full-K plan")
+                self.emit_gemm_update(update)
+                return
+        super().emit_for(statement)
 
     def emit_accumulator_init(self, call) -> None:
         if self.block_gemms:

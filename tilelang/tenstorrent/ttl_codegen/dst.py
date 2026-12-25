@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from tvm import tirx
 
 from .. import transform
-from .block_gemm import emit_fp32_subblocks
+from .block_gemm import emit_fp32_subblocks, emit_resident_product
 from .gemm_epilogue import GemmEpilogue, analyze_epilogue, emit_epilogue, forward_terminal_copy, matches_epilogue
 from .resources import resource_alias_prologue, resolve_resource_operand
 
@@ -231,28 +231,10 @@ def emit_dst_gemm(emitter, plan: DstGemm):
 
 
 def _emit_resident_gemm(emitter, plan, output):
-    from ttl.dialects.builtin import unrealized_conversion_cast
-
-    b = emitter.bindings
-    ttl, ir = b.ttl, b.ir
+    ttl = emitter.bindings.ttl
     out_type = emitter.type_converter.block_type(emitter.groups[plan.output])
-    index = emitter.scalar.index_constant
     reserved = ttl.cb_reserve(out_type, output)
-    section = ttl.dst_section()
-    with ir.InsertionPoint(ir.Block.create_at_start(section.body, [])):
-        loop = b.scf.ForOp(index(0), index(plan.stages), index(1), [])
-        with ir.InsertionPoint(loop.body):
-            panels = {i: ttl.cb_wait(emitter.type_converter.block_type(emitter.groups[i]), emitter.cbs[i]) for i in plan.waits}
-            ttl.tile_matmul_block(panels[plan.lhs].type.element_type, panels[plan.lhs], panels[plan.rhs], index(0))
-            for i in plan.releases:
-                ttl.cb_pop(emitter.cbs[i])
-            b.scf.YieldOp([])
-        # Follow TT-Lang ConvertTTLComputeToSCF for reductions. The result
-        # lives in the explicit DST slot across the SCF region boundary.
-        tile = unrealized_conversion_cast([out_type.element_type], [])
-        for slot in range(plan.slots):
-            ttl.tile_store(tile, reserved, [index(slot // plan.n), index(slot % plan.n)], index(slot))
-        ttl.yield_([])
+    emit_resident_product(emitter, plan, reserved, out_type)
     ttl.cb_push(output)
 
 
