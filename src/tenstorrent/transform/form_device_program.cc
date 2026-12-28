@@ -812,8 +812,8 @@ public:
 
   // In both formation modes a collective result depends on its local
   // contribution as well as the DFBs delivered by the transport.
-  void CollectDFBInputs(
-      std::unordered_map<int64_t, std::vector<int64_t>> &inputs) {
+  void
+  CollectDFBInputs(std::unordered_map<int64_t, std::vector<int64_t>> &inputs) {
     VisitComputeProducers([&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(tenstorrent::dfb_compute())) {
