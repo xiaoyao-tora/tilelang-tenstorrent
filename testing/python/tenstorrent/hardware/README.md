@@ -73,6 +73,13 @@ The four pipelined K blocks contribute 512, 1, −512 and 3/512. Full FP32
 accumulation followed by a single BF16 conversion yields 1 + 1/128. Rounding
 after each update yields only 3/512. Both tensor-parallel cases compare every
 rank against the sum or ordered column concatenation of the FP32 products.
+On Wormhole even HiFi4 with FP32 DST can lose small terms within one
+matrix instruction. The full-K linear workloads partition finite weights
+at 1/256 of each column's peak magnitude. They accumulate both parts in
+separate FP32 products and add them before communication. This doubles
+the contraction work and uses additional shared buffers. It preserves
+the exact cancellation witnesses without guaranteeing IEEE FP32 accuracy
+for arbitrary inputs.
 
 Five GEMM cases require exact equality. SiLU uses provisional relative and
 absolute tolerances of 0.02 and 0.002. The RMSNorm cases use seed 23 and
@@ -134,7 +141,9 @@ errors and row reduction fallback warnings separately for each architecture.
 The 17 [Wormhole B0 regressions](test_device_wormhole.py) cover exact FP32
 transpose and copy, BF16 and FP32 GEMM, a scaled FP32 fragment across one,
 two or four cores, and fused versus two-stage BF16 bias addition. The
-two-stage reference rounds the product to BF16 before scaling. The
+standalone BF16 GEMM accumulates in FP32 and rounds once to BF16, matching
+the reference. The two-stage epilogue uses this same rounded product before
+scaling. Native BF16 destination selection remains covered separately. The
 [offline checks](../codegen/test_wormhole_regressions.py) verify DST width
 and the FP32 buffer that holds the full-K product for the epilogue.
 Run the [timings](../performance/README.md#wormhole-b0-transpose-and-gemm)

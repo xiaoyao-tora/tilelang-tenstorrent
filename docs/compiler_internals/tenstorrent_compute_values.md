@@ -57,7 +57,16 @@ The TRISC body owns the definitions and actual dependencies:
 | `compute_value(output, dfb_inputs...)` | Define a typed pure elementwise/fill/typecast value through refs |
 | `compute_value_operand(index)` | Pure expression reference through `tt.value_inputs[index]` |
 | `compute_value_gemm(output, lhs_dfb, rhs_dfb, old)` | Produce a new accumulator version; Boolean `tt.transpose_a/b` are named annotations |
+| `compute_value_state_init(state, entry)` | Initialize a carried value in the enclosing scope |
+| `compute_value_state_input(input, state)` | Define the iteration input inside the child loop |
+| `compute_value_state_yield(state, value)` | Supply the next value in that same child loop |
+| `compute_value_state_result(result, state)` | Define the final value back in the initialization scope |
 | `compute_value_store(value, output_dfb)` | Exact-dtype compute store to a reserved DFB |
+
+A definition is visible at subsequent uses in its loop nest and nested
+loops. This applies equally to the complete GEMM result and values derived
+from it. A sibling loop can read a value exported through explicit loop
+state or a materialized buffer.
 
 The output `ComputeValueDescriptor` is authoritative for logical domain, dtype
 and tile geometry. Current Device calls do not repeat those fields or

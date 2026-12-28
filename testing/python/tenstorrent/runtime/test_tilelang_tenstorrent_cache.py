@@ -217,3 +217,15 @@ def test_math_fidelity_forwarding_and_cache(compiler_cache, monkeypatch):
         _compile(flags=["--tt-math-fidelity=HiFi1"])
     with pytest.raises(ValueError, match="only once"):
         _compile(flags=["--tt-math-fidelity=LoFi", "--tt-math-fidelity=HiFi2"])
+
+
+def test_fpu_broadcast_mul_cache_and_flags(compiler_cache):
+    flag = "--tt-fpu-broadcast-mul"
+    base = _compile(flags=["--tt-math-fidelity=HiFi4"])
+    flags = [flag, "--tt-math-fidelity=HiFi4"]
+    fast = _compile(flags=flags)
+    assert _compile(flags=flags) is fast
+    assert base.adapter.compiled_kernel.program_hash != fast.adapter.compiled_kernel.program_hash
+    for invalid in [[flag, flag], [flag + "=false"]]:
+        with pytest.raises(ValueError, match="tt-fpu-broadcast-mul"):
+            _compile(flags=invalid)

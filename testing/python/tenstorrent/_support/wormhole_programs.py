@@ -48,17 +48,21 @@ def copy_fp32(rows: int, cols: int):
     return wormhole_copy
 
 
-def gemm_kernel(m, n, k):
+def gemm_kernel(m, n, k, *, accum_dtype="float32"):
+    """Use one BF16 rounding at the output of the full contraction."""
+
     @T.prim_func
     def wormhole_gemm(A: T.Tensor((m, k), _DTYPE), B: T.Tensor((k, n), _DTYPE), Y: T.Tensor((m, n), _DTYPE)):
         with T.Kernel(1, 1, threads=1):
             a = T.alloc_shared((m, k), _DTYPE, annotations=_DFB_ANNOTATIONS)
             b = T.alloc_shared((k, n), _DTYPE, annotations=_DFB_ANNOTATIONS)
-            accum = T.alloc_fragment((m, n), _DTYPE)
+            accum = T.alloc_fragment((m, n), accum_dtype)
             T.copy(A, a)
             T.copy(B, b)
             T.gemm(a, b, accum, clear_accum=True)
-            T.copy(accum, Y)
+            result = T.alloc_shared((m, n), _DTYPE, annotations=_DFB_ANNOTATIONS)
+            T.copy(accum, result)
+            T.copy(result, Y)
 
     return wormhole_gemm
 

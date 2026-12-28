@@ -810,23 +810,18 @@ public:
     });
   }
 
-  void EliminateDeadWrites() {
-    if (compute_value_mode_) {
-      EliminateDeadValueWrites();
-      return;
-    }
-    std::unordered_set<int64_t> live;
-    std::unordered_map<int64_t, std::vector<int64_t>> inputs;
+  // In both formation modes a collective result depends on its local
+  // contribution as well as the DFBs delivered by the transport.
+  void
+  CollectDFBInputs(std::unordered_map<int64_t, std::vector<int64_t>> &inputs) {
     VisitComputeProducers([&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(tenstorrent::dfb_compute())) {
         int64_t output = *as_const_int(call->args[0]);
         for (size_t i = 1; i < call->args.size(); ++i)
           inputs[output].push_back(*as_const_int(call->args[i]));
-      } else if (call->op.same_as(tenstorrent::dfb_local_copy())) {
-        inputs[*as_const_int(call->args[1])].push_back(
-            *as_const_int(call->args[0]));
-      } else if (call->op.same_as(tenstorrent::dfb_gather_copy())) {
+      } else if (call->op.same_as(tenstorrent::dfb_local_copy()) ||
+                 call->op.same_as(tenstorrent::dfb_gather_copy())) {
         inputs[*as_const_int(call->args[1])].push_back(
             *as_const_int(call->args[0]));
       } else if (call->op.same_as(tenstorrent::dfb_collective_reduce())) {
@@ -835,6 +830,16 @@ public:
         inputs[output].push_back(*as_const_int(call->args[1]));
       }
     });
+  }
+
+  void EliminateDeadWrites() {
+    if (compute_value_mode_) {
+      EliminateDeadValueWrites();
+      return;
+    }
+    std::unordered_set<int64_t> live;
+    std::unordered_map<int64_t, std::vector<int64_t>> inputs;
+    CollectDFBInputs(inputs);
     for (const auto &state : accumulators_) {
       if (state.output_id < 0)
         ThrowMalformed("accumulator has no final materialization");
@@ -1092,8 +1097,22 @@ private:
                  std::move(sequence), std::nullopt, annotations, source->step,
                  source->span);
     };
-    if (!scope.compute.empty())
+    // A single iteration of pure fragment definitions can supply an outer
+    // use without a loop-carried input. Emit those definitions directly in
+    // the enclosing scope so their SSA values dominate subsequent reads.
+    auto pure_value = [](const Stmt &stmt) {
+      const auto *eval = stmt.as<EvaluateNode>();
+      const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+      return call && call->op.same_as(tenstorrent::compute_value());
+    };
+    if (annotations.empty() && is_one(source->extent) &&
+        std::all_of(scope.compute.begin(), scope.compute.end(), pure_value)) {
+      for (const Stmt &stmt : scope.compute)
+        ComputeStatements()->push_back(
+            Substitute(stmt, {{source->loop_var, source->min}}));
+    } else if (!scope.compute.empty()) {
       ComputeStatements()->push_back(wrap(std::move(scope.compute)));
+    }
     if (!scope.transfer.empty())
       TransferStatements()->push_back(wrap(std::move(scope.transfer)));
     if (!scope.pipe.empty())
@@ -2120,6 +2139,54 @@ private:
     return id;
   }
 
+  // Record a lossless fragment copy by value ID, not by buffer name. A
+  // reduction may use it only while the same shared generation is current.
+  void RecordFragmentCopy(const Call &call, int64_t value, int64_t output) {
+    const auto &dst = resources_[output].metadata;
+    const Buffer &src = values_[value]->buffer;
+    if (IsPipeline() || structured_loop_depth_ != 0 ||
+        src->dtype != DataType::BFloat(16) ||
+        src->dtype != dst->buffer->dtype || !dst->storage_format.empty() ||
+        !IsDefaultTile(dst->tile_shape) ||
+        !ffi::StructuralEqual()(src->shape, dst->buffer->shape))
+      return;
+    // Tail padding can require a separate BRISC transaction.
+    for (const PrimExpr &extent : src->shape) {
+      const int64_t *size = as_const_int(extent);
+      if (!size || *size % 32 != 0)
+        return;
+    }
+    auto input = NormalizeToAccessRegion(call->args[1], kAccessRead).region;
+    if (ffi::StructuralEqual()(input, BufferRegion::FullRegion(input->buffer)))
+      copied_values_[value] = output;
+  }
+
+  std::optional<int64_t> StoredOperand(int64_t value, const ffi::String &kind) {
+    if (IsPipeline() || structured_loop_depth_ != 0 ||
+        values_[value]->buffer->dtype != DataType::BFloat(16))
+      return std::nullopt;
+    if (kind == "elementwise") {
+      // DFB-only results already have an identity load. Redirect only the
+      // stored producers that would otherwise be replayed after a reduction.
+      auto found = materialized_values_.find(value);
+      if (found != materialized_values_.end() &&
+          !value_dfb_sources_[value].count(found->second) &&
+          resources_[found->second].consumer == "trisc" &&
+          resources_[found->second].loop_depth == 0)
+        return found->second;
+    }
+    if (kind == "reduce" && copied_values_.count(value)) {
+      int64_t id = copied_values_.at(value);
+      const auto &resource = resources_[id];
+      const Buffer &buffer = resource.metadata->buffer;
+      auto current = current_.find(buffer->data);
+      if (current != current_.end() && current->second == id &&
+          (resource.consumer.empty() || resource.consumer == "trisc"))
+        return Read(buffer, "trisc");
+    }
+    return std::nullopt;
+  }
+
   int64_t MaterializeValue(int64_t value, const Span &span) {
     auto found = materialized_values_.find(value);
     if (found != materialized_values_.end())
@@ -2386,8 +2453,10 @@ private:
       ffi::Array<PrimExpr> input_shape;
       for (const Range &range : input->region)
         input_shape.push_back(range->extent);
-      if (input->buffer.scope() == "local.fragment" && !dfb_only) {
-        int64_t value = ReadValue(input->buffer, call->span);
+      bool fragment = input->buffer.scope() == "local.fragment";
+      int64_t value = fragment ? ReadValue(input->buffer, call->span) : -1;
+      auto stored = fragment ? StoredOperand(value, kind) : std::nullopt;
+      if (fragment && !dfb_only && !stored) {
         local_inputs.emplace(input->buffer, value);
         value_inputs.push_back(Integer(value));
         value_shapes.push_back(input_shape);
@@ -2395,8 +2464,10 @@ private:
         dfb_sources.insert(value_dfb_sources_[value].begin(),
                            value_dfb_sources_[value].end());
       } else {
-        int64_t id = PrepareOperand(call, index,
-                                    ReadDFBOperand(input->buffer, call->span));
+        int64_t id = stored     ? *stored
+                     : fragment ? MaterializeValue(value, call->span)
+                                : Read(input->buffer, "trisc");
+        id = PrepareOperand(call, index, id);
         dfb_inputs.emplace(input->buffer, id);
         dfb_args.push_back(Integer(id));
         dfb_shapes.push_back(input_shape);
@@ -2482,6 +2553,8 @@ private:
       ExportTensor(output_id, tensor, output, call->span);
     } else {
       output_id = Write(output->buffer, "trisc");
+      if (kind == "copy" && value_inputs.size() == 1)
+        RecordFragmentCopy(call, value_inputs[0]->value, output_id);
     }
     dfb_roots_[output_id] = roots;
     ffi::Array<PrimExpr> args{Integer(output_id)};
@@ -2497,14 +2570,7 @@ private:
       inputs[seed].push_back(feedback);
     // Compute values are immutable definitions. Retain their predecessor chains
     // and all input lifetimes even when a value only feeds another fragment.
-    VisitComputeProducers([&](const Call &typed) {
-      const CallNode *call = typed.get();
-      if (call->op.same_as(dfb_compute())) {
-        int64_t out = *as_const_int(call->args[0]);
-        for (size_t i = 1; i < call->args.size(); ++i)
-          inputs[out].push_back(*as_const_int(call->args[i]));
-      }
-    });
+    CollectDFBInputs(inputs);
     std::function<void(int64_t)> mark = [&](int64_t id) {
       if (!live.insert(id).second)
         return;
@@ -2524,6 +2590,8 @@ private:
     VisitTensorExports(mark);
     for (const PipeEndpoint &endpoint : endpoints_)
       mark(endpoint.dfb_id);
+    for (int64_t id : observable_resources_)
+      mark(id);
     auto keep = [&](const Call &typed) {
       const CallNode *call = typed.get();
       if (call->op.same_as(compute_value()) ||
@@ -2934,13 +3002,18 @@ private:
                        {Integer(id), Integer(output_id)}, call->span));
   }
 
-  // The writer can consume an unchanged BFP load without unpacking it.
+  // The writer can consume an unchanged Tensor load without unpacking it.
   // Count uses across the entire kernel, including later readers and other
   // branches. A shared consumer still requires an immutable export snapshot.
-  bool CanForwardBFP(const TTBufferMetadata &src,
-                     const TTBufferMetadata &dst) const {
-    if (src->storage_format.empty() ||
-        src->storage_format != dst->storage_format)
+  bool CanForwardTensorLoad(const TTBufferMetadata &src,
+                            const TTBufferMetadata &dst) const {
+    if (src->storage_format != dst->storage_format)
+      return false;
+    // Preserve existing native loop snapshots and non-default tile handling.
+    if (src->storage_format.empty() &&
+        (IsPipeline() || structured_loop_depth_ != 0 ||
+         src->buffer->dtype != DataType::BFloat(16) ||
+         !IsDefaultTile(src->tile_shape) || !IsDefaultTile(dst->tile_shape)))
       return false;
     const Var &data = src->buffer->data;
     auto current = current_.find(data);
@@ -3050,7 +3123,7 @@ private:
       if (copy->src->dtype == DataType::UInt(8) ||
           !SupportsElementwiseTile(src->tile_shape) ||
           (!IsDefaultTile(src->tile_shape) && !src->storage_format.empty()) ||
-          CanForwardBFP(src, dst)) {
+          CanForwardTensorLoad(src, dst)) {
         int64_t input = Read(copy->src, "brisc");
         if (!tensor_load_args_.count(input))
           ThrowUnsupported(
@@ -3693,6 +3766,7 @@ private:
   std::map<std::string, int64_t> materialization_sites_;
   std::map<int64_t, int64_t> export_occurrences_;
   std::unordered_map<int64_t, int64_t> materialized_values_;
+  std::unordered_map<int64_t, int64_t> copied_values_;
   std::vector<AccumulatorLifetime> accumulators_;
   std::unordered_map<Buffer, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       accumulator_ids_;

@@ -36,10 +36,16 @@ def _serialized_call(lock):
 def _ttnn_flags(flags):
     tokens = shlex.split(flags if isinstance(flags, str) else " ".join(flags or ()))
     fidelity = None
+    fpu_broadcast_mul = False
     options = []
     args = iter(tokens)
     for token in args:
         key, separator, value = token.partition("=")
+        if key == "--tt-fpu-broadcast-mul":
+            if separator or fpu_broadcast_mul:
+                raise ValueError("--tt-fpu-broadcast-mul takes no value and may be specified only once")
+            fpu_broadcast_mul = True
+            continue
         if key != "--tt-math-fidelity":
             options.append(token)
             continue
@@ -48,7 +54,7 @@ def _ttnn_flags(flags):
         fidelity = value if separator else next(args, "")
         if not fidelity:
             raise ValueError("--tt-math-fidelity requires a value")
-    return fidelity, options
+    return fidelity, fpu_broadcast_mul, options
 
 
 class TTNNKernelAdapter(BaseKernelAdapter):
@@ -83,13 +89,14 @@ class TTNNKernelAdapter(BaseKernelAdapter):
             )
         self.verbose = verbose
         self._ttnn = importlib.import_module("ttnn")
-        fidelity, compile_flags = _ttnn_flags(compile_flags)
+        fidelity, fpu_broadcast_mul, compile_flags = _ttnn_flags(compile_flags)
         if compiler_options is None and compile_flags:
             compiler_options = importlib.import_module("ttl").CompilerOptions.from_string(shlex.join(compile_flags))
         self.compiled_kernel = compile_ttl_module(
             device_artifact,
             compiler_options=compiler_options,
             math_fidelity=fidelity,
+            fpu_broadcast_mul=fpu_broadcast_mul,
             verbose=verbose,
         )
         if self.compiled_kernel is None:

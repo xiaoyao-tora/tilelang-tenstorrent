@@ -60,6 +60,51 @@ def test_loop_reconfigures_operands_without_restarting(arch, fused):
         assert re.search(r"pack_tile(?:_block|<true>)?\([^,]+, " + re.escape(output) + r",", cpp)
 
 
+@pytest.mark.parametrize("small", [True, False])
+def test_transposed_rhs_tile_addresses(small, tmp_path):
+    from testing.python.tenstorrent._support.streaming_replay import trace_kernel
+    from testing.python.tenstorrent._support.subtile import shared_gemm
+
+    if small:
+        program = shared_gemm((16, 32), (16, 32), (16, 16), transpose=True)
+        depth = 2
+        sections = [(0, 0, 2, 2)]
+    else:
+        program = mixed_gemm_program(160, transpose=True)
+        depth = 5
+        sections = [(row, col, 1, width) for row in range(5) for col, width in ((0, 4), (4, 1))]
+    events = trace_kernel(_compute(program, "wormhole_b0"), tmp_path)
+    assert [args[2:] for op, args in events if op == "matmul"] == [
+        ((row + i) * depth + k, (col + j) * depth + k, i * width + j, 1, 1, 1, depth)
+        for row, col, height, width in sections
+        for k in range(depth)
+        for i in range(height)
+        for j in range(width)
+    ]
+
+
+def test_reuse_bf16_product_across_reduction_and_broadcast():
+    cpp = _compute(get_workload("flash_attention.multicore").build(), "wormhole_b0")
+    # One QK and one PV product per iteration. Consume the stored scaled
+    # scores again after reducing them, without recomputing QK in the
+    # section that subtracts the broadcast row maximum.
+    assert cpp.count("matmul_block(") == 2
+    before, after = cpp.split("reduce_tile<PoolType::MAX", 1)
+    assert before.count("matmul_block(") == 1
+    assert after.rindex("sub_binary_tile(") < after.index("matmul_block(")
+
+
+def test_fence_last_product_before_narrowing_an_earlier_result():
+    cpp = _compute(get_workload("norm_qkv_projection.default").build(), "wormhole_b0")
+    # Three FP32 results are published before the first BF16 conversion.
+    # The pending pack belongs to V, while the next read is from Q.
+    tail = cpp[cpp.rindex("matmul_block(") :]
+    last_pack = re.search(r"pack_tile_block\([^,]+, ([^,]+),", tail)
+    narrow = re.search(r"init_sfpu\(([^,]+), (get_compile_time_arg_val\(\d+\))\);", tail)
+    assert last_pack and narrow and last_pack[1] != narrow[1]
+    assert tail[: narrow.start()].rstrip().endswith(f"pack_reconfig_data_format({narrow[2]});")
+
+
 def test_reject_unknown_startup_order(monkeypatch):
     pytest.importorskip("ttl")
     from tilelang.tenstorrent import ttlang_adapter

@@ -70,13 +70,14 @@ def test_nested_k_loops_and_multiple_update_sites():
     assert mod.attrs["tt.accumulator_families"][0].prototype.full_k_tiles == 2 * 3 + 2
 
 
-def _with_epilogue():
+def _with_epilogue(*, derived=False):
     @T.prim_func
     def gemm_epilogue(a: T.Tensor((64, 256), "bfloat16"), b: T.Tensor((256, 32), "bfloat16"), c: T.Tensor((64, 32), "bfloat16")):
         with T.Kernel(1, 1, threads=1):
             lhs = T.alloc_shared((32, 64), "bfloat16")
             rhs = T.alloc_shared((64, 32), "bfloat16")
             acc = T.alloc_fragment((32, 32), "bfloat16")
+            tmp = T.alloc_fragment((32, 32), "bfloat16")
             out = T.alloc_shared((32, 32), "bfloat16")
             for i in T.serial(2):
                 T.clear(acc)
@@ -84,8 +85,14 @@ def _with_epilogue():
                     T.copy(a[i * 32 : i * 32 + 32, k * 64 : k * 64 + 64], lhs)
                     T.copy(b[k * 64 : k * 64 + 64, :], rhs)
                     T.gemm(lhs, rhs, acc, clear_accum=False)
-                for row, col in T.Tiles(out):
-                    out[row, col] = acc[row, col] + acc[row, col]
+                if derived:
+                    for row, col in T.Tiles(tmp):
+                        tmp[row, col] = T.silu(acc[row, col])
+                    for row, col in T.Tiles(out):
+                        out[row, col] = tmp[row, col] + tmp[row, col]
+                else:
+                    for row, col in T.Tiles(out):
+                        out[row, col] = acc[row, col] + acc[row, col]
                 T.copy(out, c[i * 32 : i * 32 + 32, :])
 
     return _lower(gemm_epilogue)
@@ -113,6 +120,56 @@ def test_compute_value_cannot_materialize_in_sibling_loop():
     mod.update_func(gv, _with_core_statements(func, [first, other]))
     with pytest.raises(ValueError, match="GEMM materialization must share"):
         transform.VerifyTenstorrentDeviceIR()(mod)
+
+
+@pytest.mark.parametrize("cut", [3, 4, 5], ids=["before_result", "before_silu", "after_silu"])
+def test_compute_value_cannot_escape_to_sibling_loop(cut):
+    mod = _with_epilogue(derived=True)
+    transform._verify_streaming_gemm(mod)
+    gv = mod.get_global_var("main_trisc")
+    func = mod[gv]
+    (blocks,) = _core_statements(func)
+    body = list(blocks.body.seq)
+    first = _loop(blocks.loop_var, blocks.extent, *body[:cut])
+    other = _loop(tirx.Var("other", "int32"), blocks.extent, *body[cut:])
+    mod.update_func(gv, _with_core_statements(func, [first, other]))
+    message = "loop state result" if cut == 3 else "not dominated"
+    with pytest.raises(ValueError, match=message):
+        transform.VerifyTenstorrentDeviceIR()(mod)
+
+
+@pytest.mark.parametrize(
+    "load,cut",
+    [(True, 4), (True, 5), (False, 2), (False, 3), (False, 4)],
+    ids=["before_load", "before_load_completion", "before_store", "before_store_completion", "before_release"],
+)
+def test_tensor_copy_cannot_span_sibling_loops(load, cut):
+    mod = _lower(_nested_gemm(2, 3, 4))
+    transform._verify_streaming_gemm(mod)
+    gv = mod.get_global_var("main_ncrisc")
+    func = mod[gv]
+    (mi,) = _core_statements(func)
+    ni = mi.body
+    k, *writeback = ni.body.seq
+    # Split the B load in K or the output store in N. Keep the trip count
+    # and the Tensor address valid in the new loop.
+    loop = k if load else ni
+    body = list(loop.body.seq)
+    other = tirx.Var("other", "int32")
+    tail = []
+    for stmt in body[cut:]:
+        call = stmt.value
+        attrs = dict(call.annotations)
+        if "tt.starts" in attrs:
+            attrs["tt.starts"] = [tirx.stmt_functor.substitute(start, {loop.loop_var: other}) for start in attrs["tt.starts"]]
+        tail.append(tirx.Evaluate(tirx.Call(call.dtype, call.op, call.args, attrs, call.span)))
+    first = _loop(loop.loop_var, loop.extent, *body[:cut])
+    second = _loop(other, loop.extent, *tail)
+    inner = [_loop(ni.loop_var, ni.extent, first, second, *writeback)] if load else [first, second]
+    mod.update_func(gv, _with_core_statements(func, [_loop(mi.loop_var, mi.extent, *inner)]))
+    for verify in (transform.VerifyTenstorrentDeviceIR(), transform._verify_streaming_gemm):
+        with pytest.raises(ValueError, match="Tensor copy and its DFB transaction must share"):
+            verify(mod)
 
 
 @pytest.mark.parametrize(

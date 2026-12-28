@@ -2,6 +2,7 @@
 
 import pytest
 from tilelang.tenstorrent import device_ir as D
+from tilelang.tenstorrent import language as T
 
 from testing.python.tenstorrent._support.collective_cases import make_collective as _make_collective
 from testing.python.tenstorrent._support.device_ir_roundtrip import lower_and_roundtrip
@@ -38,3 +39,27 @@ def test_collective_records_cover_each_group(arch, kind, group, rounds):
         assert (int(record.dst_begin.x), int(record.dst_begin.y)) == dst
         assert (int(record.dst_end.x), int(record.dst_end.y)) == (dst[0] + 1, dst[1] + 1)
         assert [int(extent) for extent in record.occurrence_extents] == [rounds]
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_all_reduce_keeps_local_fragment_contribution(arch):
+    group = T.comm.CoreRange((0, 0), (2, 1))
+
+    @T.prim_func
+    def main(x: T.Tensor((2, 32, 32), "float32"), y: T.Tensor((2, 32, 32), "float32")):
+        with T.Kernel(2, 1, threads=1) as (rank, _):
+            src = T.alloc_shared((32, 32), "float32")
+            frag = T.alloc_fragment((32, 32), "float32")
+            local = T.alloc_shared((32, 32), "float32")
+            result = T.alloc_shared((32, 32), "float32")
+            T.copy(x[rank, :, :], src)
+            for i, j in T.Tiles(frag):
+                frag[i, j] = src[i, j] + T.float32(1.0)
+            T.copy(frag, local)
+            T.comm.all_reduce(src=local, dst=result, group=group, op="sum")
+            T.copy(result, y[rank, :, :])
+
+    device = lower_and_roundtrip(main, symbol="main", arch=arch).device
+    trisc = next(f for f in device.functions.values() if str(f.attrs["tt.kernel_slot"]) == "trisc")
+    source = trisc.script()
+    assert source.index("dfb_local_copy(") < source.index("dfb_collective_reduce(")

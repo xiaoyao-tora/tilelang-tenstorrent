@@ -24,10 +24,13 @@ def test_vector_copy_uses_one_page_index(arch, start):
     artifact, adapter = compile_numeric(main, arch)
     assert [arg.shape for arg in adapter.tensor_abi] == [(64 + start,), (64,)]
     with artifact.context:
-        reader = next(f for f in artifact.body.operations if f.sym_name.value.endswith("_ncrisc"))
-        views = [op for op in reader.body.blocks[0].operations if op.operation.name == "ttl.tensor_slice"]
-        assert all(len(view.operands) == 2 for view in views)
-        assert [int(view.operands[1].owner.attributes["value"]) for view in views] == [start // 32, 0]
+        # A single-reader native copy goes directly from the reader CB to
+        # the writer. Both tensor slices must still use a single page index.
+        for slot, expected in (("_ncrisc", start // 32), ("_brisc", 0)):
+            function = next(f for f in artifact.body.operations if f.sym_name.value.endswith(slot))
+            (view,) = [op for op in function.body.blocks[0].operations if op.operation.name == "ttl.tensor_slice"]
+            assert len(view.operands) == 2
+            assert int(view.operands[1].owner.attributes["value"]) == expected
 
 
 @pytest.mark.parametrize("tile", [(16, 32), (32, 16), (16, 16), (8, 32), (4, 32), (2, 32), (1, 32)])

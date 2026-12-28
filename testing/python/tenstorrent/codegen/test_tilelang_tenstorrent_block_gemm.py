@@ -55,7 +55,8 @@ def test_rectangular_gemm(arch, k, transpose_rhs, monkeypatch):
     assert plan.transpose_rhs == transpose_rhs
     assert (plan.m, plan.n, plan.k) == (1, 2, k // 32)
     assert artifact.inspect_source().count("ttl.tile_store") == 2
-    assert _compile(artifact, monkeypatch).count("matmul_block(") == 1
+    strided = arch == "wormhole_b0" and transpose_rhs and k > 32
+    assert _compile(artifact, monkeypatch).count("matmul_block(") == (2 if strided else 1)
 
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
@@ -171,14 +172,17 @@ def test_reject_corrupt_fused_schedule(monkeypatch, fault):
         _compile(artifact, monkeypatch)
 
 
-def test_check_every_guarded_gemm(monkeypatch):
-    artifact = _build(get_workload("tensor_parallel_linear.all_reduce").build())
+@pytest.mark.parametrize("mode", ["all_reduce", "all_gather"])
+def test_check_every_guarded_gemm(monkeypatch, mode):
+    artifact = _build(get_workload(f"tensor_parallel_linear.{mode}").build())
     verify = ttlang_adapter.verify_dst_gemm
 
     def corrupt(api, module, plan):
-        first, second = plan.blocks
-        assert first.slots == second.slots == 1
-        verify(api, module, replace(plan, blocks=(first, replace(second, k=2))))
+        # Both magnitude ranges on both ranks must cover the original K.
+        assert len(plan.blocks) == 4
+        assert all(block.slots == block.k == 1 for block in plan.blocks)
+        *prefix, last = plan.blocks
+        verify(api, module, replace(plan, blocks=(*prefix, replace(last, k=2))))
 
     monkeypatch.setattr(ttlang_adapter, "verify_dst_gemm", corrupt)
     with pytest.raises(RuntimeError, match="incorrect physical CB format or size"):

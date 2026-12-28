@@ -106,6 +106,12 @@ def test_prebuilt_module_compile_runs_verified_pipeline_and_packages(monkeypatch
     bindings = object()
     configurations = []
     monkeypatch.setattr(ttlang_adapter, "run_wormhole_passes", lambda *args, **kwargs: configurations.append((args, kwargs)))
+    rhs_lowerings = []
+    monkeypatch.setattr(
+        ttlang_adapter,
+        "lower_strided_rhs_blocks",
+        lambda mod, api: rhs_lowerings.append((mod, api, len(pipelines), mod.operation.verify_count)),
+    )
     abi = (SimpleNamespace(effect="input"), SimpleNamespace(effect="output"))
     result = ttlang_adapter._compile_prebuilt_module(
         ttl_api,
@@ -120,12 +126,16 @@ def test_prebuilt_module_compile_runs_verified_pipeline_and_packages(monkeypatch
     )
 
     assert result == "compiled"
-    assert module.operation.verify_count == 3
+    assert module.operation.verify_count == 4
     assert manager.verifier is True
     assert manager.ran is module.operation
     assert "ttl-to-ttkernel-pipeline" in pipelines[0][0]
     assert "lower-to-emitc=false" in pipelines[0][0]
-    assert pipelines[1][0] == "builtin.module(lower-affine,convert-ttkernel-to-emitc,canonicalize)"
+    assert [pipeline for pipeline, _ in pipelines[1:]] == [
+        "builtin.module(lower-affine)",
+        "builtin.module(convert-ttkernel-to-emitc,canonicalize)",
+    ]
+    assert rhs_lowerings == [(module, bindings, 2, 3)]
     assert configurations == [((module, bindings), {"full_fp32_k_tiles": None})]
     assert "matmul-full-fp32=false" in pipelines[0][0]
     assert "unsafe-assume-allocation-groups=false" in pipelines[0][0]
