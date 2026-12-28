@@ -179,6 +179,16 @@ python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements.txt -r requirements-dev.txt
 ```
 
+For development, install the commit and push checks once per clone with
+the environment active. The first run downloads the hook environments.
+
+```bash
+maint/scripts/setup_dev_hooks.sh
+```
+
+See [Lint Check](CONTRIBUTING.md#lint-check) for verification, troubleshooting
+and running the same checks on a branch before opening a pull request.
+
 For a new environment, install TTNN and the exact cp312 manylinux 2.34
 TT-Lang wheel for the pinned commit together. Use the following commands
 from the repository root in this development workspace.

@@ -6,7 +6,7 @@ cmake>=3.26
 cython>=3.1.0
 ninja
 packaging
-pre-commit>=4.0.0
+pre-commit>=4.0.0,<5
 scikit-build-core
 setuptools>=61
 wheel
