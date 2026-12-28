@@ -84,13 +84,16 @@ Before contributing to TileLang, please follow the instructions below to setup.
     uv pip install --requirements requirements-dev.txt
     ```
 
-3. Setup the [`pre-commit`](https://pre-commit.com) hooks:
+3. Install the [`pre-commit`](https://pre-commit.com) hooks once per clone with
+   the development environment active. The first run downloads the hook
+   environments and installs both `pre-commit` and `pre-push`.
 
     ```bash
-    pre-commit install --install-hooks
+    maint/scripts/setup_dev_hooks.sh
     ```
 
-Then you are ready to rock. Thanks for contributing to TileLang!
+    Run the script again if you replace the Python environment. Git worktrees
+    attached to the same clone share the installed hooks.
 
 ## Install Develop Version
 
@@ -110,11 +113,44 @@ We also recommend installing TileLang in a more manual way for better control ov
 
 ## Lint Check
 
-To check the linting, run:
+The commit hook checks staged files. The push hook checks files changed by
+the outgoing commits. Both run the formatters and lint checks in
+[`.pre-commit-config.yaml`](.pre-commit-config.yaml). If a hook edits files,
+review `git diff`, stage the fixes, and commit them before pushing again.
+The compiler build and test suite run separately in CI.
+
+To validate the configuration and check both installed hook scripts without
+changing them, run the following command from the repository root.
 
 ```bash
-pre-commit run --all-files
+maint/scripts/setup_dev_hooks.sh --check
 ```
+
+For a Tenstorrent pull request targeting `dev/main`, check the full branch
+diff from a clean working tree. Use the remote that hosts the target branch
+if it differs from `origin`.
+
+```bash
+git fetch origin dev/main
+python -m pre_commit run --from-ref origin/dev/main --to-ref HEAD --show-diff-on-failure
+```
+
+To check all tracked files, run the following command.
+
+```bash
+python -m pre_commit run --all-files
+```
+
+### Troubleshooting hooks
+
+- If Python cannot find `pre_commit` or rejects the configured stages, activate
+  the development environment, install `requirements-dev.txt` and rerun the
+  setup script. Use `python -m pre_commit --version` to verify the active copy.
+- If Git uses a custom hook directory, inspect
+  `git config --show-origin --get core.hooksPath` before integrating with
+  the existing hook manager. The setup script leaves that setting intact.
+- If an environment download fails, check access to the hook repositories
+  and package index, then rerun the script.
 
 ## Test Locally
 

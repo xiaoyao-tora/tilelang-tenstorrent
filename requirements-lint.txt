@@ -1,5 +1,5 @@
-# Format and lint requirements
-pre-commit
-clang-format==21.1.8
-codespell[toml]==2.4.1
-ruff==0.14.14
+# Keep standalone tools in sync with .pre-commit-config.yaml.
+pre-commit>=4.0.0,<5
+clang-format==22.1.8
+codespell[toml]==2.4.3
+ruff==0.16.1
